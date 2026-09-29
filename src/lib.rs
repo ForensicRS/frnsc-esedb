@@ -21,6 +21,11 @@
 pub mod ese;
 pub mod srum;
 
+/// Synthetic ESE databases built from the on-disk layout, for tests and readiness checks.
+/// Hidden from docs and not part of the stable API.
+#[doc(hidden)]
+pub mod fixtures;
+
 // Re-export key types at crate root for ergonomic imports.
 pub use ese::column::{ColumnDef, ColumnType, ColumnValue, OwnedColumnValue};
 pub use ese::db::{EseDb, Row, RowIter, Table};

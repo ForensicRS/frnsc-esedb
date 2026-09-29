@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `fixtures` (`#[doc(hidden)]`, not part of the stable API) — synthetic ESE databases built byte by
+  byte from the on-disk layout, modelled on `frnsc-ntfs::fixtures`. `EseDbBuilder`/`TableBuilder`/
+  `Record` assemble a file header page, an `MSysObjects` catalog at page 4, and one `ROOT | LEAF`
+  page per table; `fixtures::srum::srum_database()` shapes that as a SRUM database
+  (`SruDbIdMapTable` with two app and two user ids, `NetworkUsage`, `PushNotification`).
+  - **Why:** `SrumDatabase` is built from a concrete `EseDb`, so there is no test double to inject.
+    `SrumParserFactory`'s happy path was therefore only reachable through the gitignored
+    `artifacts/sru/SRUDB.dat` and skipped wherever that is absent. It is now asserted
+    unconditionally, over the same `ParseContext::new` + `testing::collect_run` path a real run
+    uses: the row's own `TimeStamp` in `@timestamp`, the raw `srum.app_id`/`srum.user_id` beside
+    the resolved values, no resolved field at all for an id `SruDbIdMapTable` does not cover, one
+    record per user carrying that user's own SID, and an omitted `PayloadSize` staying absent
+    rather than reading as zero.
+  - **This is a reader fixture, not a reproduction of what `esent.dll` writes.** No fixed-column
+    null bitmap (this crate's `decode_record` does not read one), no branch pages, no space or
+    long-value trees, no log set, and zero page/file-header checksums, since nothing here verifies
+    either. It shows the reader and everything above it agree on real bytes; only a real sample
+    shows this crate agrees with Windows, so the `artifacts/` tests stay exactly as they are.
+  - `Record::encode` **refuses** a fixed region with a gap or a wrong-length value instead of
+    emitting a record whose later columns are silently shifted, and refuses a column id outside its
+    band or absent from the schema. A fixture bug of that shape is indistinguishable from a parser
+    bug at the assertion site.
+  - `fixtures::srum::srum_database_with_unreadable_table` builds a table the catalog still lists
+    but whose root data page is past the end of the file — the "present but unreadable" case, which
+    nothing could previously construct. `a_present_but_unreadable_table_is_ok_with_zero_rows_not_missing`
+    pins today's behaviour (`Ok` with zero rows and `pages_unreadable == 1`, *not*
+    `DataAccess(Missing)`), so the change that finally tells it apart from an absent table has a
+    test it must break.
+
 - `srum::parser::SrumParserFactory` (re-exported as `frnsc_esedb::srum::SrumParserFactory`) — an
   `ArtifactParserFactory` over the `WindowsSystemResourceUsageMonitorDatabaseFile` artifact
   definition, wrapping `SrumDatabase::timeline`. `EseFormatFactory` answers "these bytes are an
