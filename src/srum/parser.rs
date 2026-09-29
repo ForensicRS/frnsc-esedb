@@ -1,0 +1,1113 @@
+//! [`ArtifactParserFactory`] over the `WindowsSystemResourceUsageMonitorDatabaseFile` artifact
+//! definition, wrapping [`SrumDatabase::timeline`].
+//!
+//! Where [`crate::EseFormatFactory`] answers "these bytes are an ESE database, mount them", this
+//! answers "find every SRUM database this evidence has, and emit its events". A pipeline
+//! registers both.
+//!
+//! # Why one `TimelineBuilder` per table
+//!
+//! [`crate::srum::timeline::TimelineBuilder::iter`] selects every requested table up front and
+//! `?`-propagates the first failure, so one unreadable table would cost the whole database. This
+//! parser therefore drives one single-table builder per table in [`TABLES`]. That is what makes
+//! `timeline.rs`'s `tolerate_missing` split *observable* instead of merely internal:
+//!
+//! * a table that is absent — SRUM's table set varies across Windows builds — contributes no
+//!   events and no error, because `tolerate_missing` turned it into an empty stream;
+//! * a table that exists but cannot be read is exactly one `Err` item, and the remaining tables
+//!   are still read.
+//!
+//! Collapsing those two into one is the defect `tolerate_missing` exists to prevent; collapsing
+//! them back together here by calling `.with_all().iter()` once would reintroduce it at the
+//! parser level.
+
+use std::collections::BTreeMap;
+
+use forensic_rs::prelude::*;
+
+use crate::ese::db::EseDb;
+use crate::srum::index::{AppEntry, SrumIdIndex};
+use crate::srum::timeline::{TimelineBuilder, TimelineEvent};
+use crate::srum::SrumDatabase;
+
+/// Registration id of [`SrumParserFactory`], in the `ParserRegistry`/`AccessRequirements`
+/// namespace.
+pub const PARSER_ID: &str = "windows.srum";
+
+/// The ForensicArtifacts definition this parser reads.
+pub const DEFINITION: &str = "WindowsSystemResourceUsageMonitorDatabaseFile";
+
+/// Which artifact-catalog definition matched the file a record came from. Local to this crate
+/// pending a `forensic_rs::dictionary` constant; see the workspace `FINDINGS.md`.
+pub const ARTIFACT_DEFINITION: &str = "artifact.definition";
+
+/// Selects one table on a [`TimelineBuilder`].
+type SelectTable = fn(TimelineBuilder<'_>) -> TimelineBuilder<'_>;
+
+/// Every SRUM table this parser reads, one at a time, in a fixed order so a run's output order
+/// is deterministic. Sorted by label.
+pub const TABLES: &[(&str, SelectTable)] = &[
+    ("AppResourceUsage", |b| b.with_app_resource()),
+    ("AppTimeline", |b| b.with_app_timeline()),
+    ("EnergyEstimator", |b| b.with_energy_estimator()),
+    ("EnergyUsage", |b| b.with_energy_usage()),
+    ("EnergyUsageLongTerm", |b| b.with_energy_usage_lt()),
+    ("NetworkConnectivity", |b| b.with_network_connectivity()),
+    ("NetworkUsage", |b| b.with_network_usage()),
+    ("PushNotification", |b| b.with_push_notifications()),
+];
+
+/// Emits one [`ForensicData`] per SRUM event of every `SRUDB.dat` the run's [`ArtifactCatalog`]
+/// locates.
+///
+/// Stateless (`&self`): the open database, its ID index and the registered sources all live
+/// inside the [`ParserRun::Push`] closure [`Self::open`] returns — the timeline iterators borrow
+/// the open [`SrumDatabase`], so the whole borrow chain has to stay in one stack frame.
+///
+/// # Requires an artifact catalog
+///
+/// The database is located exclusively through [`ParseContext::resolve_artifact`] over
+/// [`DEFINITION`]; there is deliberately no local glob list here to drift from the knowledge
+/// base. A run with no catalog cannot be served and [`Self::can_parse`] returns `false`.
+///
+/// # What a record carries
+///
+/// Every integer foreign key is kept verbatim (`srum.app_id`, `srum.user_id`) beside whatever
+/// `SruDbIdMapTable` resolved it to, and an id the map does not cover simply has no resolved
+/// field — never a guessed one. `@timestamp` is the row's own `TimeStamp` column, the moment
+/// SRUM sampled the counters.
+///
+/// The `AppTimeline` per-second activity bitmaps are deliberately **not** flattened into
+/// records: they are blobs with no `Field` representation, and a record set carrying thirteen of
+/// them per row would be unusable. Every aggregate seconds counter beside them *is* carried, and
+/// the bitmaps stay reachable through [`SrumDatabase::app_timeline`].
+pub struct SrumParserFactory {
+    descriptor: ParserDescriptor,
+}
+
+impl Default for SrumParserFactory {
+    fn default() -> Self {
+        Self {
+            descriptor: ParserDescriptor::new(
+                PARSER_ID,
+                "SRUM",
+                "Emits one record per System Resource Usage Monitor (SRUDB.dat) event across \
+                 every SRUM table present: application resource and focus usage, network usage \
+                 and connectivity, energy usage and push notifications",
+                env!("CARGO_PKG_VERSION"),
+            )
+            // Never left empty: empty means "every artifact".
+            .with_artifacts(vec![Artifact::Windows(WindowsArtifacts::SRU)])
+            .with_requirements(vec![Requirement::Artifact(ArtifactRef::from_static(
+                DEFINITION,
+            ))]),
+        }
+    }
+}
+
+impl SrumParserFactory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl ArtifactParserFactory for SrumParserFactory {
+    fn descriptor(&self) -> &ParserDescriptor {
+        &self.descriptor
+    }
+
+    /// Both a filesystem to read and a catalog to locate the database with. Deliberately does
+    /// not resolve the definition here: that walks the evidence, and [`Self::open`] would only
+    /// have to walk it again.
+    fn can_parse(&self, ctx: &ParseContext<'_>) -> bool {
+        ctx.vfs().is_some() && ctx.sources().catalog().is_some()
+    }
+
+    fn open(&self, ctx: &ParseContext<'_>) -> ForensicResult<ParserRun> {
+        let fs = ctx.vfs().cloned().ok_or_else(|| {
+            ForensicError::missing_data(
+                "FileSystem source required",
+                CompactString::const_new(PARSER_ID),
+            )
+        })?;
+        if ctx.sources().catalog().is_none() {
+            return Err(ForensicError::missing_data(
+                "ArtifactCatalog required: this parser locates SRUDB.dat by artifact definition \
+                 name, never by a local glob list",
+                CompactString::const_new(PARSER_ID),
+            ));
+        }
+        let host = ctx.host().to_string();
+        let acquisition = ctx.acquisition();
+        let cancellation = ctx.cancellation().clone();
+
+        // Problems first, so they are not buried after thousands of records.
+        let mut head: Vec<ForensicResult<ForensicData>> = Vec::new();
+        // `?`, not a head item: with a single definition, a catalog that does not know it means
+        // the run is misconfigured, which is exactly what an `open()` failure reports.
+        let resolution = ctx.resolve_artifact(DEFINITION)?;
+        // A directory that could not be listed is not "the database is absent": it is a hole in
+        // the evidence, and it stays visible as its own item.
+        head.extend(resolution.errors.into_iter().map(Err));
+        // Likewise a source of the definition that never became a search pattern at all: that
+        // part of the definition was not examined, which is not the same as "not found".
+        // `notes` below are only how the patterns were built (which fallback was used, ...), so
+        // those are for the engineer — every record already carries the path it really came from.
+        head.extend(resolution.unresolved.into_iter().map(|u| {
+            Err(ForensicError::other(
+                "catalog",
+                format!(
+                    "{DEFINITION}: source {:?} was not searched: {}",
+                    u.source, u.reason
+                ),
+            ))
+        }));
+        for note in &resolution.notes {
+            debug!("{PARSER_ID}: {DEFINITION}: {note}");
+        }
+
+        // Keyed by path so emission order does not depend on the filesystem's walk order, and
+        // so one registered source stands for exactly one real database file.
+        let mut targets: BTreeMap<FPathBuf, SourceHandle> = BTreeMap::new();
+        for file in resolution.files {
+            if file.directory {
+                debug!("{PARSER_ID}: ignoring directory {}", file.path);
+                continue;
+            }
+            targets
+                .entry(file.path.clone())
+                .or_insert_with(|| ctx.register_source(SourceKey::Path(file.path.as_str().to_string())));
+        }
+
+        Ok(ParserRun::push(move |out| {
+            for item in head {
+                if out.emit(item).is_stop() {
+                    return Ok(());
+                }
+            }
+            for (path, source) in targets {
+                if cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                // Plain locals: `db` owns the open database and the timeline iterators below
+                // borrow it, so the whole chain lives and dies in this frame.
+                let db = match open_srum(fs.as_ref(), path.as_path()) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        if out.emit(Err(e)).is_stop() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
+                for (table, select) in TABLES.iter().copied() {
+                    if cancellation.is_cancelled() {
+                        return Ok(());
+                    }
+                    // One builder per table: see this module's header for why the whole-database
+                    // `with_all().iter()` shortcut is not used.
+                    let events = match select(db.timeline()).iter() {
+                        Ok(events) => events,
+                        Err(e) => {
+                            // The table exists but could not be read. A table that is simply
+                            // absent never reaches here — `tolerate_missing` already turned it
+                            // into an empty stream.
+                            let e = ForensicError::other(
+                                "srum table",
+                                format!("{path}: reading {table} failed: {e}"),
+                            );
+                            if out.emit(Err(e)).is_stop() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                    };
+                    for event in events {
+                        if cancellation.is_cancelled() {
+                            return Ok(());
+                        }
+                        let data = to_forensic_data(
+                            &host,
+                            path.as_path(),
+                            &db.index,
+                            &source,
+                            acquisition,
+                            event,
+                        );
+                        if out.emit(Ok(data)).is_stop() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }))
+    }
+}
+
+/// Opens the SRUM database at `path`. Every failure carries the path, so an `Err` item names the
+/// database it came from.
+///
+/// Reads through [`EseDb::from_virtual_file`] rather than the run's `MountResolver`: this crate
+/// owns the format, so the parser is self-sufficient and works on a run that configured no
+/// resolver. A caller that already has a mounted [`EseDb`] should use
+/// [`SrumDatabase::from_db`] directly.
+fn open_srum(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<SrumDatabase> {
+    let owned = FPathBuf::from(path.as_str());
+    let file = fs.open(path).map_err(|e| e.with_path(owned.clone()))?;
+    let db = EseDb::from_virtual_file(file).map_err(|e| e.with_path(owned.clone()))?;
+    SrumDatabase::from_db(db).map_err(|e| e.with_path(owned))
+}
+
+/// Which SRUM table an event came from, derived from the event itself so the field can never
+/// disagree with the payload beside it.
+fn table_label(event: &TimelineEvent) -> &'static str {
+    match event {
+        TimelineEvent::AppResource(_) => "AppResourceUsage",
+        TimelineEvent::AppTimeline(_) => "AppTimeline",
+        TimelineEvent::NetworkUsage(_) => "NetworkUsage",
+        TimelineEvent::NetworkConnectivity(_) => "NetworkConnectivity",
+        TimelineEvent::EnergyUsage(_) => "EnergyUsage",
+        TimelineEvent::EnergyUsageLt(_) => "EnergyUsageLongTerm",
+        TimelineEvent::EnergyEstimator(_) => "EnergyEstimator",
+        TimelineEvent::PushNotification(_) => "PushNotification",
+    }
+}
+
+/// `SruDbIdMapTable`'s classification of an app identity blob.
+fn app_kind(entry: &AppEntry) -> &'static str {
+    match entry {
+        AppEntry::Path(_) => "path",
+        AppEntry::Temporal { .. } => "temporal",
+        AppEntry::StoreApp(_) => "store_app",
+    }
+}
+
+fn set_i64(data: &mut ForensicData, key: &'static str, value: Option<i64>) {
+    if let Some(value) = value {
+        data.set(key, value);
+    }
+}
+
+/// A missing timestamp stays missing.
+fn set_time(data: &mut ForensicData, key: &'static str, value: Option<ForensicTimestamp>) {
+    if let Some(value) = value {
+        data.set(key, value);
+    }
+}
+
+/// One SRUM event as a record.
+///
+/// `index` resolves the `AppId`/`UserId` foreign keys. The raw integers are always written; a
+/// resolved value is written only when the map actually covers the id.
+pub(crate) fn to_forensic_data(
+    host: &str,
+    path: &FPath,
+    index: &SrumIdIndex,
+    source: &SourceHandle,
+    acquisition: Acquisition,
+    event: TimelineEvent,
+) -> ForensicData {
+    let provenance = source.mint(acquisition, Recovery::Allocated);
+    let mut data = ForensicData::new(host, Artifact::Windows(WindowsArtifacts::SRU), provenance);
+    data.set(ARTIFACT_PATH, path.as_str().to_string());
+    data.set(ARTIFACT_DEFINITION, DEFINITION);
+    data.set("srum.table", table_label(&event));
+    // The row's own `TimeStamp` column: when SRUM sampled these counters. A real event time,
+    // which is why it goes in `@timestamp`.
+    data.set(TIMESTAMP, event.timestamp());
+
+    if let Some(app_id) = event.app_id() {
+        data.set("srum.app_id", app_id);
+        if let Some(entry) = index.app.get(&app_id) {
+            data.set("srum.app.kind", app_kind(entry));
+            // The identity string as `SruDbIdMapTable` stored it, kept beside anything split
+            // out of it below.
+            data.set("srum.app.identity", entry.to_string());
+            data.set(PROCESS_NAME, entry.name().to_string());
+            match entry {
+                // A kernel device path (`\Device\HarddiskVolume2\...`). Not rewritten to a
+                // drive letter here: that needs a `VolumeMap`, which is a separate resolve step.
+                AppEntry::Path(p) => data.set(PROCESS_EXECUTABLE, p.clone()),
+                AppEntry::Temporal { timestamp, id, .. } => {
+                    // The raw `YYYY/MM/DD:HH:MM:SS` string exactly as the blob carried it. Not
+                    // parsed into a `@timestamp`-shaped value: it is the app instance's own
+                    // label, not this event's time.
+                    data.set("srum.app.temporal.timestamp_raw", timestamp.clone());
+                    data.set("srum.app.temporal.instance_id", *id);
+                }
+                AppEntry::StoreApp(_) => {}
+            }
+        }
+    }
+    if let Some(user_id) = event.user_id() {
+        data.set("srum.user_id", user_id);
+        // One record per user, carrying that user's own SID — ids are never merged.
+        if let Some(sid) = index.user.get(&user_id) {
+            data.set(USER_ID, sid.clone());
+        }
+    }
+
+    match event {
+        TimelineEvent::AppResource(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(&mut data, "srum.app_resource.flags", r.flags);
+            set_i64(
+                &mut data,
+                "srum.app_resource.foreground_cycle_time",
+                r.foreground_cycle_time,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.background_cycle_time",
+                r.background_cycle_time,
+            );
+            set_i64(&mut data, "srum.app_resource.face_time", r.face_time);
+            set_i64(
+                &mut data,
+                "srum.app_resource.foreground_context_switches",
+                r.foreground_context_switches,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.background_context_switches",
+                r.background_context_switches,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.foreground_bytes_read",
+                r.foreground_bytes_read,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.foreground_bytes_written",
+                r.foreground_bytes_written,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.foreground_num_read_ops",
+                r.foreground_num_read_ops,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.foreground_num_write_ops",
+                r.foreground_num_write_ops,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.foreground_num_flushes",
+                r.foreground_num_flushes,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.background_bytes_read",
+                r.background_bytes_read,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.background_bytes_written",
+                r.background_bytes_written,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.background_num_read_ops",
+                r.background_num_read_ops,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.background_num_write_ops",
+                r.background_num_write_ops,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_resource.background_num_flushes",
+                r.background_num_flushes,
+            );
+        }
+        TimelineEvent::AppTimeline(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(&mut data, "srum.app_timeline.flags", r.flags);
+            set_time(&mut data, "srum.app_timeline.end_time", r.end_time);
+            set_i64(&mut data, "srum.app_timeline.in_focus_s", r.in_focus_s);
+            set_i64(
+                &mut data,
+                "srum.app_timeline.psm_foreground_s",
+                r.psm_foreground_s,
+            );
+            set_i64(&mut data, "srum.app_timeline.user_input_s", r.user_input_s);
+            set_i64(
+                &mut data,
+                "srum.app_timeline.comp_rendered_s",
+                r.comp_rendered_s,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_timeline.comp_dirtied_s",
+                r.comp_dirtied_s,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_timeline.comp_propagated_s",
+                r.comp_propagated_s,
+            );
+            set_i64(&mut data, "srum.app_timeline.audio_in_s", r.audio_in_s);
+            set_i64(&mut data, "srum.app_timeline.audio_out_s", r.audio_out_s);
+            set_i64(&mut data, "srum.app_timeline.cycles", r.cycles);
+            set_i64(&mut data, "srum.app_timeline.cycles_wob", r.cycles_wob);
+            set_i64(&mut data, "srum.app_timeline.disk_raw", r.disk_raw);
+            set_i64(
+                &mut data,
+                "srum.app_timeline.network_tail_raw",
+                r.network_tail_raw,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_timeline.network_bytes_raw",
+                r.network_bytes_raw,
+            );
+            set_i64(&mut data, "srum.app_timeline.mbb_tail_raw", r.mbb_tail_raw);
+            set_i64(
+                &mut data,
+                "srum.app_timeline.mbb_bytes_raw",
+                r.mbb_bytes_raw,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_timeline.display_required_s",
+                r.display_required_s,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_timeline.keyboard_input_s",
+                r.keyboard_input_s,
+            );
+            set_i64(
+                &mut data,
+                "srum.app_timeline.mouse_input_s",
+                r.mouse_input_s,
+            );
+        }
+        TimelineEvent::NetworkUsage(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(
+                &mut data,
+                "srum.network_usage.interface_luid",
+                r.interface_luid,
+            );
+            set_i64(
+                &mut data,
+                "srum.network_usage.l2_profile_id",
+                r.l2_profile_id,
+            );
+            set_i64(
+                &mut data,
+                "srum.network_usage.l2_profile_flags",
+                r.l2_profile_flags,
+            );
+            set_i64(&mut data, "srum.network_usage.bytes_sent", r.bytes_sent);
+            set_i64(
+                &mut data,
+                "srum.network_usage.bytes_received",
+                r.bytes_received,
+            );
+            // ECS aliases: SRUM counts from the local host's point of view, which is exactly
+            // what `source.bytes`/`destination.bytes` mean. The raw columns stay above.
+            set_i64(&mut data, SOURCE_BYTES, r.bytes_sent);
+            set_i64(&mut data, DESTINATION_BYTES, r.bytes_received);
+        }
+        TimelineEvent::NetworkConnectivity(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(
+                &mut data,
+                "srum.network_connectivity.interface_luid",
+                r.interface_luid,
+            );
+            set_i64(
+                &mut data,
+                "srum.network_connectivity.l2_profile_id",
+                r.l2_profile_id,
+            );
+            set_i64(
+                &mut data,
+                "srum.network_connectivity.l2_profile_flags",
+                r.l2_profile_flags,
+            );
+            set_i64(
+                &mut data,
+                "srum.network_connectivity.connected_time_s",
+                r.connected_time,
+            );
+            set_time(
+                &mut data,
+                "srum.network_connectivity.connect_start_time",
+                r.connect_start_time,
+            );
+        }
+        TimelineEvent::EnergyUsage(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            // The battery state transition's own time, distinct from the row's sample time in
+            // `@timestamp`. Never substituted for it.
+            set_time(
+                &mut data,
+                "srum.energy_usage.event_timestamp",
+                r.event_timestamp,
+            );
+            set_i64(
+                &mut data,
+                "srum.energy_usage.state_transition",
+                r.state_transition,
+            );
+            set_i64(
+                &mut data,
+                "srum.energy_usage.designed_capacity_mwh",
+                r.designed_capacity,
+            );
+            set_i64(
+                &mut data,
+                "srum.energy_usage.full_charged_capacity_mwh",
+                r.full_charged_capacity,
+            );
+            set_i64(
+                &mut data,
+                "srum.energy_usage.charge_level_mwh",
+                r.charge_level,
+            );
+            set_i64(&mut data, "srum.energy_usage.cycle_count", r.cycle_count);
+            set_i64(
+                &mut data,
+                "srum.energy_usage.configuration_hash",
+                r.configuration_hash,
+            );
+        }
+        TimelineEvent::EnergyUsageLt(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.active_ac_time_s",
+                r.active_ac_time,
+            );
+            set_i64(&mut data, "srum.energy_usage_lt.cs_ac_time_s", r.cs_ac_time);
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.active_dc_time_s",
+                r.active_dc_time,
+            );
+            set_i64(&mut data, "srum.energy_usage_lt.cs_dc_time_s", r.cs_dc_time);
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.active_discharge_time_s",
+                r.active_discharge_time,
+            );
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.cs_discharge_time_s",
+                r.cs_discharge_time,
+            );
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.active_energy_mwh",
+                r.active_energy,
+            );
+            set_i64(&mut data, "srum.energy_usage_lt.cs_energy_mwh", r.cs_energy);
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.designed_capacity_mwh",
+                r.designed_capacity,
+            );
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.full_charged_capacity_mwh",
+                r.full_charged_capacity,
+            );
+            set_i64(&mut data, "srum.energy_usage_lt.cycle_count", r.cycle_count);
+            set_i64(
+                &mut data,
+                "srum.energy_usage_lt.configuration_hash",
+                r.configuration_hash,
+            );
+        }
+        TimelineEvent::EnergyEstimator(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(&mut data, "srum.energy_estimator.flags", r.flags);
+            set_time(
+                &mut data,
+                "srum.energy_estimator.start_time",
+                r.start_time,
+            );
+            set_time(&mut data, "srum.energy_estimator.end_time", r.end_time);
+            set_i64(&mut data, "srum.energy_estimator.usage_uwh", r.usage);
+        }
+        TimelineEvent::PushNotification(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(
+                &mut data,
+                "srum.push_notification.notification_type",
+                r.notification_type,
+            );
+            set_i64(
+                &mut data,
+                "srum.push_notification.payload_size",
+                r.payload_size,
+            );
+            set_i64(
+                &mut data,
+                "srum.push_notification.network_type",
+                r.network_type,
+            );
+        }
+    }
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use forensic_rs::prelude::testing::{collect_run, InMemoryVirtualFileSystem, TestingRegistry};
+    use forensic_rs::traits::registry::RegValue;
+
+    use super::*;
+    use crate::srum::tables::{NetworkUsage, PushNotification};
+
+    const NT: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    const SRU_DIR: &str = "Windows/System32/sru";
+    const FIXTURE: &str = "./artifacts/sru/SRUDB.dat";
+
+    /// The real `WindowsSystemResourceUsageMonitorDatabaseFile` source, restated as an in-test
+    /// catalog: this crate cannot depend on `frnsc-artifacts` (that would invert the dependency
+    /// — the catalog crate is downstream), and a pinned copy also fails loudly here if the
+    /// definition's path ever changes.
+    fn catalog() -> Arc<dyn ArtifactCatalog> {
+        let def = ArtifactDefinition {
+            name: Cow::Borrowed(DEFINITION),
+            aliases: Cow::Borrowed(&[]),
+            doc: Cow::Borrowed(""),
+            sources: Cow::Owned(vec![SourceEntry {
+                source: ArtifactSource::File {
+                    paths: Cow::Borrowed(&[Cow::Borrowed(
+                        r"%%environ_systemroot%%\System32\sru\SRUDB.dat",
+                    )]),
+                    separator: Separator::Backslash,
+                },
+                supported_os: Cow::Borrowed(&[]),
+            }]),
+            supported_os: Cow::Borrowed(&[Os::Windows]),
+            urls: Cow::Borrowed(&[]),
+        };
+        Arc::new(SliceCatalog::new(vec![def]).unwrap())
+    }
+
+    /// `%%environ_systemroot%%` resolves through the host profile, so the registry has to carry
+    /// a `SystemRoot`.
+    fn registry() -> Arc<dyn Registry> {
+        let mut reg = TestingRegistry::empty();
+        reg.add_value(NT, "SystemRoot", RegValue::new_sz(r"C:\Windows"));
+        Arc::new(reg)
+    }
+
+    fn sources(vfs: InMemoryVirtualFileSystem, with_catalog: bool) -> TriageSources {
+        let mut builder = TriageSources::builder()
+            .vfs(Arc::new(vfs))
+            .registry(registry())
+            .acquisition(Acquisition::ImageRead);
+        if with_catalog {
+            builder = builder.catalog(catalog());
+        }
+        builder.build()
+    }
+
+    fn run(sources: &TriageSources) -> Vec<ForensicResult<ForensicData>> {
+        let triage = TriageContext::new("TEST-HOST", "default");
+        let cancellation = CancellationToken::new();
+        let ctx = ParseContext::new(sources, &triage, &cancellation);
+        let parser = SrumParserFactory::new();
+        assert!(parser.can_parse(&ctx));
+        collect_run(parser.open(&ctx).unwrap()).unwrap()
+    }
+
+    fn field<'a>(data: &'a ForensicData, key: &str) -> Option<&'a str> {
+        data.field_as_str(key)
+    }
+
+    fn index() -> SrumIdIndex {
+        let mut index = SrumIdIndex::default();
+        index.app.insert(
+            7,
+            AppEntry::Path(r"\Device\HarddiskVolume2\Windows\System32\svchost.exe".to_string()),
+        );
+        index.app.insert(
+            8,
+            AppEntry::Temporal {
+                name: "msedge.exe".to_string(),
+                timestamp: "2024/05/01:22:21:50".to_string(),
+                id: 0x3f2312,
+            },
+        );
+        index.user.insert(3, "S-1-5-21-1-2-3-1001".to_string());
+        index.user.insert(4, "S-1-5-21-1-2-3-1002".to_string());
+        index
+    }
+
+    /// Mints against a real store, the way a run does.
+    fn handle() -> (ProvenanceStore, SourceHandle) {
+        let store = ProvenanceStore::new();
+        let handle = store.register_source(SourceKey::Path(format!("{SRU_DIR}/SRUDB.dat")));
+        (store, handle)
+    }
+
+    #[test]
+    fn declares_the_definition_as_a_requirement() {
+        let parser = SrumParserFactory::new();
+        let declared: Vec<&str> = parser
+            .descriptor()
+            .requirements
+            .iter()
+            .filter_map(|r| match r {
+                Requirement::Artifact(a) => Some(a.name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(declared, vec![DEFINITION]);
+        assert_eq!(
+            parser.descriptor().artifacts.as_ref(),
+            &[Artifact::Windows(WindowsArtifacts::SRU)]
+        );
+    }
+
+    #[test]
+    fn every_table_is_selected_exactly_once_and_labels_match_the_events() {
+        // The per-table loop only preserves `tolerate_missing`'s split if it actually covers
+        // every table `with_all()` would have.
+        let labels: Vec<&str> = TABLES.iter().map(|(label, _)| *label).collect();
+        let mut sorted = labels.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(labels, sorted, "TABLES must be sorted and free of duplicates");
+        assert_eq!(labels.len(), 8, "SRUM has eight tables in TableFlags::ALL");
+
+        // A label a record carries always comes from the event, never from the loop.
+        let event = TimelineEvent::NetworkUsage(NetworkUsage {
+            auto_inc_id: 1,
+            timestamp: ForensicTimestamp::from_unix_secs(1_700_000_000),
+            app_id: 7,
+            user_id: 3,
+            interface_luid: None,
+            l2_profile_id: None,
+            l2_profile_flags: None,
+            bytes_sent: None,
+            bytes_received: None,
+        });
+        assert!(labels.contains(&table_label(&event)));
+    }
+
+    #[test]
+    fn keeps_the_raw_foreign_keys_beside_what_the_id_map_resolved() {
+        let (store, source) = handle();
+        let index = index();
+        let event = TimelineEvent::NetworkUsage(NetworkUsage {
+            auto_inc_id: 42,
+            timestamp: ForensicTimestamp::from_unix_secs(1_700_000_000),
+            app_id: 7,
+            user_id: 3,
+            interface_luid: Some(1234),
+            l2_profile_id: Some(5),
+            l2_profile_flags: Some(0),
+            bytes_sent: Some(100),
+            bytes_received: Some(200),
+        });
+        let path = FPathBuf::from(format!("{SRU_DIR}/SRUDB.dat"));
+        let data = to_forensic_data(
+            "TEST-HOST",
+            path.as_path(),
+            &index,
+            &source,
+            Acquisition::ImageRead,
+            event,
+        );
+
+        assert_eq!(field(&data, ARTIFACT_HOST), Some("TEST-HOST"));
+        assert_eq!(field(&data, "srum.table"), Some("NetworkUsage"));
+        assert_eq!(field(&data, ARTIFACT_DEFINITION), Some(DEFINITION));
+        assert_eq!(field(&data, ARTIFACT_PATH), Some(path.as_str()));
+        assert_eq!(
+            data.field_as_date(TIMESTAMP),
+            Some(&ForensicTimestamp::from_unix_secs(1_700_000_000))
+        );
+
+        // Raw keys kept verbatim next to the resolved values.
+        assert_eq!(data.field_as_i64("srum.app_id"), Some(7));
+        assert_eq!(data.field_as_i64("srum.user_id"), Some(3));
+        assert_eq!(
+            field(&data, PROCESS_EXECUTABLE),
+            Some(r"\Device\HarddiskVolume2\Windows\System32\svchost.exe")
+        );
+        assert_eq!(field(&data, PROCESS_NAME), Some("svchost.exe"));
+        assert_eq!(field(&data, "srum.app.kind"), Some("path"));
+        assert_eq!(field(&data, USER_ID), Some("S-1-5-21-1-2-3-1001"));
+
+        // Every raw column, plus the ECS aliases beside them rather than instead of them.
+        assert_eq!(data.field_as_i64("srum.network_usage.bytes_sent"), Some(100));
+        assert_eq!(
+            data.field_as_i64("srum.network_usage.bytes_received"),
+            Some(200)
+        );
+        assert_eq!(data.field_as_i64(SOURCE_BYTES), Some(100));
+        assert_eq!(data.field_as_i64(DESTINATION_BYTES), Some(200));
+        assert_eq!(data.field_as_i64("srum.auto_inc_id"), Some(42));
+
+        assert_ne!(data.confidence(&store), Confidence::Unknown);
+    }
+
+    #[test]
+    fn an_unresolvable_id_gets_no_resolved_field_rather_than_a_guess() {
+        let (_store, source) = handle();
+        let event = TimelineEvent::PushNotification(PushNotification {
+            auto_inc_id: 1,
+            timestamp: ForensicTimestamp::from_unix_secs(1_700_000_000),
+            app_id: 999,
+            user_id: 998,
+            notification_type: Some(3),
+            payload_size: None,
+            network_type: None,
+        });
+        let data = to_forensic_data(
+            "TEST-HOST",
+            FPath::new("x/SRUDB.dat"),
+            // An empty map: nothing resolves.
+            &SrumIdIndex::default(),
+            &source,
+            Acquisition::ImageRead,
+            event,
+        );
+        assert_eq!(data.field_as_i64("srum.app_id"), Some(999));
+        assert_eq!(data.field_as_i64("srum.user_id"), Some(998));
+        assert!(data.field(PROCESS_EXECUTABLE).is_none());
+        assert!(data.field(PROCESS_NAME).is_none());
+        assert!(data.field("srum.app.kind").is_none());
+        assert!(data.field(USER_ID).is_none());
+        // A column absent from the row stays absent; it is never written as a zero.
+        assert!(data.field("srum.push_notification.payload_size").is_none());
+        assert_eq!(
+            data.field_as_i64("srum.push_notification.notification_type"),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn two_users_stay_two_records_each_with_its_own_sid() {
+        let (_store, source) = handle();
+        let index = index();
+        let mut sids = Vec::new();
+        for user_id in [3i64, 4] {
+            let event = TimelineEvent::PushNotification(PushNotification {
+                auto_inc_id: user_id,
+                timestamp: ForensicTimestamp::from_unix_secs(1_700_000_000),
+                app_id: 7,
+                user_id,
+                notification_type: None,
+                payload_size: None,
+                network_type: None,
+            });
+            let data = to_forensic_data(
+                "TEST-HOST",
+                FPath::new("x/SRUDB.dat"),
+                &index,
+                &source,
+                Acquisition::ImageRead,
+                event,
+            );
+            sids.push(field(&data, USER_ID).map(str::to_string));
+        }
+        assert_eq!(
+            sids,
+            vec![
+                Some("S-1-5-21-1-2-3-1001".to_string()),
+                Some("S-1-5-21-1-2-3-1002".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn the_temporal_app_timestamp_stays_a_raw_string_not_an_event_time() {
+        let (_store, source) = handle();
+        let event = TimelineEvent::PushNotification(PushNotification {
+            auto_inc_id: 1,
+            timestamp: ForensicTimestamp::from_unix_secs(1_700_000_000),
+            app_id: 8,
+            user_id: 3,
+            notification_type: None,
+            payload_size: None,
+            network_type: None,
+        });
+        let data = to_forensic_data(
+            "TEST-HOST",
+            FPath::new("x/SRUDB.dat"),
+            &index(),
+            &source,
+            Acquisition::ImageRead,
+            event,
+        );
+        assert_eq!(field(&data, "srum.app.kind"), Some("temporal"));
+        assert_eq!(
+            field(&data, "srum.app.temporal.timestamp_raw"),
+            Some("2024/05/01:22:21:50")
+        );
+        assert_eq!(
+            data.field_as_i64("srum.app.temporal.instance_id"),
+            Some(0x3f2312)
+        );
+        // `@timestamp` is still the row's own sample time, never the app label's.
+        assert_eq!(
+            data.field_as_date(TIMESTAMP),
+            Some(&ForensicTimestamp::from_unix_secs(1_700_000_000))
+        );
+    }
+
+    #[test]
+    fn a_corrupt_database_is_one_err_item() {
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{SRU_DIR}/SRUDB.dat"), vec![0xAAu8; 8192]);
+        let items = run(&sources(vfs, true));
+        assert_eq!(items.len(), 1, "one Err item for the one unreadable database");
+        let Err(err) = &items[0] else {
+            panic!("expected an Err item, not a record");
+        };
+        assert!(
+            err.to_string().contains("SRUDB.dat"),
+            "the error must name the database it came from: {err}"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_database_does_not_stop_the_next_one() {
+        // With no `SystemRoot` in the registry, `%%environ_systemroot%%` degrades to a search
+        // pattern, which is exactly the real case where more than one SRUDB.dat resolves: a
+        // `Windows.old` upgrade leftover beside the live system root. Each has to be attempted
+        // and reported on its own.
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{SRU_DIR}/SRUDB.dat"), vec![0xAAu8; 8192])
+            .with_file("Windows.old/System32/sru/SRUDB.dat", vec![0u8; 4096]);
+        let sources = TriageSources::builder()
+            .vfs(Arc::new(vfs))
+            .registry(Arc::new(TestingRegistry::empty()))
+            .catalog(catalog())
+            .acquisition(Acquisition::ImageRead)
+            .build();
+        let items = run(&sources);
+
+        let paths: Vec<String> = items
+            .iter()
+            .map(|i| match i {
+                Err(e) => e.to_string(),
+                Ok(d) => field(d, ARTIFACT_PATH).unwrap_or_default().to_string(),
+            })
+            .collect();
+        assert_eq!(
+            items.len(),
+            2,
+            "both databases must be attempted, not just the first: {paths:?}"
+        );
+        assert!(items.iter().all(|i| i.is_err()), "{paths:?}");
+        assert!(
+            paths.iter().any(|p| p.contains("Windows.old")),
+            "the second database must still be reached: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn a_truncated_database_is_one_err_item_and_never_panics() {
+        for len in [0usize, 1, 4, 12, 512, 4095] {
+            let vfs = InMemoryVirtualFileSystem::new()
+                .with_file(format!("{SRU_DIR}/SRUDB.dat"), vec![0u8; len]);
+            let items = run(&sources(vfs, true));
+            assert_eq!(items.len(), 1, "{len}-byte database");
+            assert!(items[0].is_err(), "{len}-byte database must be an Err item");
+        }
+    }
+
+    #[test]
+    fn a_missing_database_is_not_an_error() {
+        let items = run(&sources(InMemoryVirtualFileSystem::new(), true));
+        assert!(
+            items.is_empty(),
+            "a host with no SRUM database produces neither records nor errors: {items:?}"
+        );
+    }
+
+    #[test]
+    fn without_a_catalog_the_parser_declines_instead_of_guessing_paths() {
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{SRU_DIR}/SRUDB.dat"), vec![0u8; 8192]);
+        let sources = sources(vfs, false);
+        let triage = TriageContext::new("TEST-HOST", "default");
+        let cancellation = CancellationToken::new();
+        let ctx = ParseContext::new(&sources, &triage, &cancellation);
+        let parser = SrumParserFactory::new();
+        assert!(!parser.can_parse(&ctx));
+        assert!(parser.open(&ctx).is_err());
+    }
+
+    #[test]
+    fn cancellation_stops_before_any_database_is_opened() {
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{SRU_DIR}/SRUDB.dat"), vec![0xAAu8; 8192]);
+        let sources = sources(vfs, true);
+        let triage = TriageContext::new("TEST-HOST", "default");
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let ctx = ParseContext::new(&sources, &triage, &cancellation);
+        let items = collect_run(SrumParserFactory::new().open(&ctx).unwrap()).unwrap();
+        assert!(items.is_empty());
+    }
+
+    /// End to end on the real fixture. `artifacts/` is gitignored, so this skips (rather than
+    /// fails) wherever it isn't present — the crate's established pattern.
+    #[test]
+    fn real_fixture_yields_records_with_per_file_provenance() {
+        let Ok(bytes) = std::fs::read(FIXTURE) else {
+            eprintln!("SKIP: fixture '{FIXTURE}' unavailable");
+            return;
+        };
+        let vfs =
+            InMemoryVirtualFileSystem::new().with_file(format!("{SRU_DIR}/SRUDB.dat"), bytes);
+        let sources = sources(vfs, true);
+        let items = run(&sources);
+
+        let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
+        assert!(
+            !records.is_empty(),
+            "the real SRUM fixture must yield records; errors: {:?}",
+            items.iter().filter_map(|i| i.as_ref().err()).collect::<Vec<_>>()
+        );
+        for record in &records {
+            assert_eq!(
+                field(record, ARTIFACT_PATH),
+                Some(format!("{SRU_DIR}/SRUDB.dat").as_str())
+            );
+            assert!(
+                record.field_as_date(TIMESTAMP).is_some(),
+                "every SRUM record carries its own sample time"
+            );
+            assert!(
+                record.field_as_i64("srum.app_id").is_some(),
+                "the raw AppId is always kept"
+            );
+        }
+        // Table order is the fixed `TABLES` order, so output is reproducible run to run.
+        let mut seen: Vec<&str> = Vec::new();
+        for record in &records {
+            if let Some(table) = field(record, "srum.table") {
+                if seen.last() != Some(&table) {
+                    seen.push(table);
+                }
+            }
+        }
+        let expected: Vec<&str> = TABLES
+            .iter()
+            .map(|(label, _)| *label)
+            .filter(|label| seen.contains(label))
+            .collect();
+        assert_eq!(seen, expected, "tables must be emitted in TABLES order");
+    }
+}

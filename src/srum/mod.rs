@@ -20,12 +20,14 @@
 
 pub mod enrichment;
 pub mod index;
+pub mod parser;
 pub mod tables;
 pub mod timeline;
 pub mod volume;
 
 pub use enrichment::{SrumEnrichment, WinEventEnrichment};
 pub use index::{AppEntry, SrumIdIndex};
+pub use parser::SrumParserFactory;
 pub use timeline::{TableFlags, TimelineBuilder, TimelineEvent};
 pub use volume::VolumeMap;
 

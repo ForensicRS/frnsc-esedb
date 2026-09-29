@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `srum::parser::SrumParserFactory` (re-exported as `frnsc_esedb::srum::SrumParserFactory`) — an
+  `ArtifactParserFactory` over the `WindowsSystemResourceUsageMonitorDatabaseFile` artifact
+  definition, wrapping `SrumDatabase::timeline`. `EseFormatFactory` answers "these bytes are an
+  ESE database"; this answers "find every SRUM database this evidence has" — a pipeline registers
+  both.
+  - **Drives one single-table `TimelineBuilder` per table** rather than one `with_all().iter()`,
+    which is what makes `timeline.rs`'s `tolerate_missing` split *observable*: a table that is
+    absent contributes no events and no error, while a table that exists but cannot be read is
+    exactly one `Err` item and the remaining tables are still read. The whole-database shortcut
+    would have collapsed those two back together at the parser level — the precise defect
+    `tolerate_missing` exists to prevent.
+  - Every integer foreign key is kept verbatim (`srum.app_id`, `srum.user_id`) beside whatever
+    `SruDbIdMapTable` resolved it to; an id the map does not cover gets no resolved field rather
+    than a guessed one. One record per user, carrying that user's own SID.
+  - `@timestamp` is the row's own `TimeStamp` column. A column absent from a row stays absent,
+    never written as a zero, and `EnergyUsage`'s `event_timestamp` is never substituted for the
+    sample time.
+  - Requires an `ArtifactCatalog`: `can_parse` returns `false` without one rather than falling
+    back to a local glob list that would drift from the knowledge base.
+  - The `AppTimeline` per-second activity bitmaps are deliberately not flattened into records
+    (`Field` has no bytes variant, and thirteen blobs per row would be unusable); every aggregate
+    seconds counter beside them *is* carried, and the bitmaps stay reachable through
+    `SrumDatabase::app_timeline`.
 - **Transaction log / checkpoint / flush-map / reserved-log parsing** (`src/ese/log/`): `LogFile` (log file header + data sectors), `CheckpointFile` (`.chk`), `FlushMap` (`.jfm`, header only), and `EseLogSet` (directory discovery of a complete file set, grouped by shared `signLog` rather than by filename, since a database's log-set base name — e.g. `SRU` for `SRUDB.dat` — is not derivable from the database's own filename).
 - `LogSector`/`SectorClass` (`Live`/`Shadow`/`Stale`/`Unwritten`/`Unrecognized`): every log data sector self-identifies its own position, which distinguishes a torn-write shadow copy from residual data left behind by a recycled generation. **Verified against `artifacts/sru/`**: `SRU.log` carries 32 KiB of residual generation-180 data past its own write frontier, and `SRUtmp.log` holds a *complete* generation 181 whose archived file no longer exists.
 - `EseLogSet::report()` — a log-set integrity report (`LogSetReport`) with a `#[non_exhaustive]` `LogAnomaly` enum. Every variant carries observed-vs-expected values (never prose) and a `benign_explanation()` stating, in the type itself, the innocent explanation an examiner should rule out first.
