@@ -15,11 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ESE database"; this answers "find every SRUM database this evidence has" — a pipeline registers
   both.
   - **Drives one single-table `TimelineBuilder` per table** rather than one `with_all().iter()`,
-    which is what makes `timeline.rs`'s `tolerate_missing` split *observable*: a table that is
-    absent contributes no events and no error, while a table that exists but cannot be read is
-    exactly one `Err` item and the remaining tables are still read. The whole-database shortcut
-    would have collapsed those two back together at the parser level — the precise defect
-    `tolerate_missing` exists to prevent.
+    so a table's failure is scoped to that table instead of costing the whole database, and
+    cancellation is checked per table. `TABLES` carries a `TableFlags` bit per entry (not a
+    closure), so a test can prove the entries cover exactly `TableFlags::ALL` with no duplicates.
+  - **Known limitation, do not read more into the per-table loop than this:** it does *not*
+    currently make `timeline.rs`'s `tolerate_missing` split observable at the parser boundary. An
+    absent table contributes no events and no error — but so does a table that is present with a
+    corrupt B-tree, because `EseDb::table()`'s only failure is `DataAccess(Missing)` (the variant
+    `tolerate_missing` swallows) and page-level corruption is absorbed inside `RowIter::next`,
+    which counts it in `TreeStats::pages_unparsable` and walks on. The parser's per-table `Err`
+    arm is therefore unreachable today and kept as defensive structure. Surfacing
+    `pages_unparsable` — and building the synthetic ESE fixture needed to test a corrupt-but-
+    present table — is tracked as FOR-12.
   - Every integer foreign key is kept verbatim (`srum.app_id`, `srum.user_id`) beside whatever
     `SruDbIdMapTable` resolved it to; an id the map does not cover gets no resolved field rather
     than a guessed one. One record per user, carrying that user's own SID.

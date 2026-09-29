@@ -170,6 +170,18 @@ impl<'a> TimelineBuilder<'a> {
         self
     }
 
+    /// Select tables by raw [`TableFlags`] bits.
+    ///
+    /// The `with_*` methods above are the readable way to select a known table. This is for a
+    /// caller that holds a flag as *data* — `srum::parser` drives one builder per table from a
+    /// table of `(label, flag)` pairs, which is what lets a test prove those pairs cover exactly
+    /// [`TableFlags::ALL`] with no duplicates. Doing the same with one `fn(TimelineBuilder)`
+    /// selector per table would need an open database just to observe which table was picked.
+    pub(crate) fn with_flags(mut self, flags: u8) -> Self {
+        self.flags.0 |= flags;
+        self
+    }
+
     /// Lazy iterator — chains all selected tables sequentially.
     /// Events are **not** guaranteed to be in timestamp order; use
     /// [`sorted`](Self::sorted) if ordering matters.

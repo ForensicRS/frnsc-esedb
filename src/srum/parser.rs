@@ -9,17 +9,40 @@
 //!
 //! [`crate::srum::timeline::TimelineBuilder::iter`] selects every requested table up front and
 //! `?`-propagates the first failure, so one unreadable table would cost the whole database. This
-//! parser therefore drives one single-table builder per table in [`TABLES`]. That is what makes
-//! `timeline.rs`'s `tolerate_missing` split *observable* instead of merely internal:
+//! parser therefore drives one single-table builder per table in [`TABLES`]: a failure is scoped
+//! to the table that caused it, and the loop gives a cancellation check per table rather than
+//! per database.
+//!
+//! ## What that does *not* currently buy, and why the `Err` arm is still here
+//!
+//! It would be natural to read the loop as making `timeline.rs`'s `tolerate_missing` split
+//! (absent table vs. unreadable table) observable at the parser boundary. **Today it does not**,
+//! and the difference matters enough to write down:
 //!
 //! * a table that is absent — SRUM's table set varies across Windows builds — contributes no
-//!   events and no error, because `tolerate_missing` turned it into an empty stream;
-//! * a table that exists but cannot be read is exactly one `Err` item, and the remaining tables
-//!   are still read.
+//!   events and no error, because `tolerate_missing` turned it into an empty stream. This part
+//!   is real.
+//! * a table that exists but whose B-tree cannot be read **also** contributes no events and no
+//!   error. [`crate::ese::db::EseDb::table`]'s only failure is `DataAccess(Missing)`, which is
+//!   exactly the variant `tolerate_missing` swallows, so the `with_flags(..).iter()` call below
+//!   cannot return `Err` for any input. Page-level corruption is absorbed further down, inside
+//!   [`crate::RowIter::next`], which logs a `debug!`, counts the page in
+//!   [`crate::ese::tree::TreeStats::pages_unparsable`] and walks on.
 //!
-//! Collapsing those two into one is the defect `tolerate_missing` exists to prevent; collapsing
-//! them back together here by calling `.with_all().iter()` once would reintroduce it at the
-//! parser level.
+//! So the two cases are presently **indistinguishable in this parser's output**. The `Err` arm
+//! below is unreachable and kept as defensive structure: it becomes live the moment a table
+//! accessor gains a failure mode other than "missing", and removing it would mean re-deriving
+//! the reasoning when that happens.
+//!
+//! Making the distinction real needs the `pages_unparsable` counter — which `RowIter` already
+//! maintains and nothing reads — plumbed out through `timeline.rs` so a non-zero count after a
+//! table is drained becomes an `Err` item beside that table's records. That is tracked as
+//! FOR-12, together with the synthetic ESE fixture builder needed to actually *test* a
+//! corrupt-but-present table; implementing the detection without that fixture would just be a
+//! second untested claim. Until then, do not describe this loop as separating the two cases.
+//!
+//! What still holds regardless: calling `.with_all().iter()` once instead would make one table's
+//! failure cost the whole database, so the per-table loop is the right shape to build on.
 
 use std::collections::BTreeMap;
 
@@ -27,7 +50,7 @@ use forensic_rs::prelude::*;
 
 use crate::ese::db::EseDb;
 use crate::srum::index::{AppEntry, SrumIdIndex};
-use crate::srum::timeline::{TimelineBuilder, TimelineEvent};
+use crate::srum::timeline::{TableFlags, TimelineEvent};
 use crate::srum::SrumDatabase;
 
 /// Registration id of [`SrumParserFactory`], in the `ParserRegistry`/`AccessRequirements`
@@ -41,20 +64,23 @@ pub const DEFINITION: &str = "WindowsSystemResourceUsageMonitorDatabaseFile";
 /// pending a `forensic_rs::dictionary` constant; see the workspace `FINDINGS.md`.
 pub const ARTIFACT_DEFINITION: &str = "artifact.definition";
 
-/// Selects one table on a [`TimelineBuilder`].
-type SelectTable = fn(TimelineBuilder<'_>) -> TimelineBuilder<'_>;
-
 /// Every SRUM table this parser reads, one at a time, in a fixed order so a run's output order
 /// is deterministic. Sorted by label.
-pub const TABLES: &[(&str, SelectTable)] = &[
-    ("AppResourceUsage", |b| b.with_app_resource()),
-    ("AppTimeline", |b| b.with_app_timeline()),
-    ("EnergyEstimator", |b| b.with_energy_estimator()),
-    ("EnergyUsage", |b| b.with_energy_usage()),
-    ("EnergyUsageLongTerm", |b| b.with_energy_usage_lt()),
-    ("NetworkConnectivity", |b| b.with_network_connectivity()),
-    ("NetworkUsage", |b| b.with_network_usage()),
-    ("PushNotification", |b| b.with_push_notifications()),
+///
+/// Each entry is `(label, TableFlags bit)` rather than a `fn(TimelineBuilder) -> TimelineBuilder`
+/// selector, so that which table an entry picks is *data* a test can inspect: see
+/// `every_table_is_selected_exactly_once_and_labels_match_the_events`. With closures, two entries
+/// both calling `with_network_usage()` would need an open database to detect — and it would mean
+/// one table silently never read.
+pub const TABLES: &[(&str, u8)] = &[
+    ("AppResourceUsage", TableFlags::APP_RESOURCE),
+    ("AppTimeline", TableFlags::APP_TIMELINE),
+    ("EnergyEstimator", TableFlags::ENERGY_ESTIMATOR),
+    ("EnergyUsage", TableFlags::ENERGY_USAGE),
+    ("EnergyUsageLongTerm", TableFlags::ENERGY_LT),
+    ("NetworkConnectivity", TableFlags::NET_CONNECTIVITY),
+    ("NetworkUsage", TableFlags::NETWORK_USAGE),
+    ("PushNotification", TableFlags::PUSH_NOTIFICATION),
 ];
 
 /// Emits one [`ForensicData`] per SRUM event of every `SRUDB.dat` the run's [`ArtifactCatalog`]
@@ -200,18 +226,22 @@ impl ArtifactParserFactory for SrumParserFactory {
                         continue;
                     }
                 };
-                for (table, select) in TABLES.iter().copied() {
+                for (table, flag) in TABLES.iter().copied() {
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
                     // One builder per table: see this module's header for why the whole-database
                     // `with_all().iter()` shortcut is not used.
-                    let events = match select(db.timeline()).iter() {
+                    let events = match db.timeline().with_flags(flag).iter() {
                         Ok(events) => events,
                         Err(e) => {
-                            // The table exists but could not be read. A table that is simply
-                            // absent never reaches here — `tolerate_missing` already turned it
-                            // into an empty stream.
+                            // UNREACHABLE TODAY, deliberately kept — see this module's header.
+                            // The only failure a table accessor can produce is
+                            // `DataAccess(Missing)`, which `tolerate_missing` has already turned
+                            // into an empty stream, and page-level corruption is absorbed inside
+                            // `RowIter::next`. So a corrupt-but-present table currently arrives
+                            // here as `Ok(empty)`, not as `Err`. This arm goes live when a table
+                            // accessor gains a non-missing failure mode (FOR-12).
                             let e = ForensicError::other(
                                 "srum table",
                                 format!("{path}: reading {table} failed: {e}"),
@@ -668,6 +698,8 @@ mod tests {
     use forensic_rs::traits::registry::RegValue;
 
     use super::*;
+    use crate::fixtures::srum as fx;
+    use crate::fixtures::srum::{srum_database, srum_database_without};
     use crate::srum::tables::{NetworkUsage, PushNotification};
 
     const NT: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -777,14 +809,41 @@ mod tests {
 
     #[test]
     fn every_table_is_selected_exactly_once_and_labels_match_the_events() {
-        // The per-table loop only preserves `tolerate_missing`'s split if it actually covers
-        // every table `with_all()` would have.
+        // The per-table loop is only equivalent to `with_all()` if it actually covers every
+        // table `with_all()` would have. Labels alone cannot show that: eight distinct labels
+        // whose *selectors* collide would read one table twice and another never, and the
+        // difference between those two runs is silently missing evidence.
         let labels: Vec<&str> = TABLES.iter().map(|(label, _)| *label).collect();
         let mut sorted = labels.clone();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(labels, sorted, "TABLES must be sorted and free of duplicates");
         assert_eq!(labels.len(), 8, "SRUM has eight tables in TableFlags::ALL");
+
+        // What actually matters: the selected tables are distinct and together are exactly
+        // `TableFlags::ALL`.
+        let mut union = 0u8;
+        for (label, flag) in TABLES.iter().copied() {
+            assert_ne!(flag, 0, "{label} selects no table at all");
+            assert_eq!(
+                flag.count_ones(),
+                1,
+                "{label} must select exactly one table, not {flag:#010b}"
+            );
+            assert_eq!(
+                union & flag,
+                0,
+                "{label} selects a table an earlier entry already selected ({flag:#010b}); one \
+                 table would be read twice and another never read"
+            );
+            union |= flag;
+        }
+        assert_eq!(
+            union,
+            TableFlags::ALL,
+            "TABLES must cover every table `with_all()` would select; missing {:#010b}",
+            TableFlags::ALL & !union
+        );
 
         // A label a record carries always comes from the event, never from the loop.
         let event = TimelineEvent::NetworkUsage(NetworkUsage {
@@ -1059,6 +1118,177 @@ mod tests {
         let ctx = ParseContext::new(&sources, &triage, &cancellation);
         let items = collect_run(SrumParserFactory::new().open(&ctx).unwrap()).unwrap();
         assert!(items.is_empty());
+    }
+
+    // ── End to end on the synthetic database ─────────────────────────────────
+    //
+    // Unconditional: these drive the whole stack (ESE bytes → `Catalog` → `EseDb` → `Row` →
+    // `SrumDatabase` → this factory) over `fixtures::srum`, so the happy path is asserted on
+    // every machine rather than skipped wherever `artifacts/` is absent. The real-fixture test
+    // below stays exactly as it is: only a real sample can show this crate agrees with Windows.
+
+    /// Puts the synthetic database where the catalog definition says `SRUDB.dat` lives.
+    fn synthetic_sources(bytes: Vec<u8>) -> TriageSources {
+        sources(
+            InMemoryVirtualFileSystem::new().with_file(format!("{SRU_DIR}/SRUDB.dat"), bytes),
+            true,
+        )
+    }
+
+    /// Every record the synthetic database yields, with any `Err` item turned into a panic naming
+    /// it: a run over this fixture has nothing to fail on, so an error here is a real regression,
+    /// not a case to tolerate.
+    fn synthetic_records(bytes: Vec<u8>) -> Vec<ForensicData> {
+        let items = run(&synthetic_sources(bytes));
+        let errors: Vec<String> = items
+            .iter()
+            .filter_map(|i| i.as_ref().err())
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errors.is_empty(), "the synthetic database must yield no errors: {errors:?}");
+        items.into_iter().filter_map(Result::ok).collect()
+    }
+
+    #[test]
+    fn the_synthetic_database_yields_one_record_per_row_in_tables_order() {
+        let records = synthetic_records(srum_database().unwrap());
+        assert_eq!(
+            records.len(),
+            fx::NETWORK_USAGE_ROWS + fx::PUSH_NOTIFICATION_ROWS,
+            "one record per row of the two tables this fixture has"
+        );
+        // `TABLES` is sorted, so NetworkUsage precedes PushNotification — and every record's
+        // label comes from the event, never from the loop.
+        let tables: Vec<&str> = records.iter().filter_map(|r| field(r, "srum.table")).collect();
+        assert_eq!(tables, vec!["NetworkUsage", "NetworkUsage", "NetworkUsage", "PushNotification", "PushNotification"]);
+
+        for record in &records {
+            assert_eq!(field(record, ARTIFACT_HOST), Some("TEST-HOST"));
+            assert_eq!(field(record, ARTIFACT_DEFINITION), Some(DEFINITION));
+            assert_eq!(field(record, ARTIFACT_PATH), Some(format!("{SRU_DIR}/SRUDB.dat").as_str()));
+        }
+    }
+
+    #[test]
+    fn every_record_carries_the_rows_own_timestamp_column() {
+        let records = synthetic_records(srum_database().unwrap());
+        let times: Vec<Option<&ForensicTimestamp>> =
+            records.iter().map(|r| r.field_as_date(TIMESTAMP)).collect();
+        let expected: Vec<ForensicTimestamp> = [
+            fx::TS_NETWORK_1,
+            fx::TS_NETWORK_2,
+            fx::TS_NETWORK_3,
+            fx::TS_PUSH_1,
+            fx::TS_PUSH_2,
+        ]
+        .iter()
+        .map(|&ole| ForensicTimestamp::try_from_ole_date(ole).unwrap())
+        .collect();
+        assert_eq!(times, expected.iter().map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_synthetic_database_keeps_the_raw_ids_beside_what_the_map_resolved() {
+        let records = synthetic_records(srum_database().unwrap());
+        let first = &records[0];
+        // Raw foreign keys, verbatim.
+        assert_eq!(first.field_as_i64("srum.app_id"), Some(i64::from(fx::APP_ID_PATH)));
+        assert_eq!(first.field_as_i64("srum.user_id"), Some(i64::from(fx::USER_ID_A)));
+        // …and the resolved values beside them, not instead of them.
+        assert_eq!(field(first, "srum.app.kind"), Some("path"));
+        assert_eq!(field(first, PROCESS_EXECUTABLE), Some(fx::APP_PATH));
+        assert_eq!(field(first, PROCESS_NAME), Some("svchost.exe"));
+        assert_eq!(field(first, USER_ID), Some(fx::SID_A));
+        // Raw counters, plus the ECS aliases beside them.
+        assert_eq!(first.field_as_i64("srum.network_usage.bytes_sent"), Some(4_096));
+        assert_eq!(first.field_as_i64("srum.network_usage.bytes_received"), Some(8_192));
+        assert_eq!(first.field_as_i64(SOURCE_BYTES), Some(4_096));
+        assert_eq!(first.field_as_i64(DESTINATION_BYTES), Some(8_192));
+
+        // The temporal identity's own label stays a raw string, never a `@timestamp`.
+        let second = &records[1];
+        assert_eq!(field(second, "srum.app.kind"), Some("temporal"));
+        assert_eq!(
+            field(second, "srum.app.temporal.timestamp_raw"),
+            Some("2024/05/01:22:21:50")
+        );
+        assert_eq!(second.field_as_i64("srum.app.temporal.instance_id"), Some(0x3f2312));
+    }
+
+    #[test]
+    fn an_id_the_synthetic_map_does_not_cover_gets_no_resolved_field() {
+        let records = synthetic_records(srum_database().unwrap());
+        let unmapped = &records[2];
+        assert_eq!(unmapped.field_as_i64("srum.app_id"), Some(i64::from(fx::APP_ID_UNMAPPED)));
+        assert_eq!(unmapped.field_as_i64("srum.user_id"), Some(i64::from(fx::USER_ID_UNMAPPED)));
+        assert!(unmapped.field("srum.app.kind").is_none());
+        assert!(unmapped.field("srum.app.identity").is_none());
+        assert!(unmapped.field(PROCESS_NAME).is_none());
+        assert!(unmapped.field(PROCESS_EXECUTABLE).is_none());
+        assert!(unmapped.field(USER_ID).is_none(), "a SID must never be guessed");
+    }
+
+    #[test]
+    fn two_users_in_one_table_stay_two_records_each_with_its_own_sid() {
+        let records = synthetic_records(srum_database().unwrap());
+        let by_user: Vec<(Option<i64>, Option<&str>)> = records
+            .iter()
+            .map(|r| (r.field_as_i64("srum.user_id"), field(r, USER_ID)))
+            .collect();
+        assert_eq!(
+            by_user,
+            vec![
+                (Some(i64::from(fx::USER_ID_A)), Some(fx::SID_A)),
+                (Some(i64::from(fx::USER_ID_B)), Some(fx::SID_B)),
+                (Some(i64::from(fx::USER_ID_UNMAPPED)), None),
+                (Some(i64::from(fx::USER_ID_A)), Some(fx::SID_A)),
+                (Some(i64::from(fx::USER_ID_B)), Some(fx::SID_B)),
+            ],
+            "each record carries its own user's SID; the two are never merged"
+        );
+    }
+
+    #[test]
+    fn a_column_absent_from_a_row_stays_absent_rather_than_zero() {
+        let records = synthetic_records(srum_database().unwrap());
+        let with_payload = &records[3];
+        let without_payload = &records[4];
+        assert_eq!(with_payload.field_as_i64("srum.push_notification.payload_size"), Some(640));
+        assert!(
+            without_payload.field("srum.push_notification.payload_size").is_none(),
+            "a PayloadSize the row does not carry must be absent, not 0: {:?}",
+            without_payload.field("srum.push_notification.payload_size")
+        );
+        // The columns the row *does* carry are still there, so this is absence, not a failed row.
+        assert_eq!(
+            without_payload.field_as_i64("srum.push_notification.notification_type"),
+            Some(4)
+        );
+        assert_eq!(without_payload.field_as_i64("srum.push_notification.network_type"), Some(2));
+    }
+
+    /// The `tolerate_missing` split, from the parser's side: a table this database does not have
+    /// contributes neither events nor an error, while every other table is still read.
+    #[test]
+    fn a_table_the_database_does_not_have_contributes_no_events_and_no_error() {
+        // The default fixture already omits six of the eight tables; removing NetworkUsage makes
+        // it seven, and the count has to drop by exactly that table's rows.
+        let full = synthetic_records(srum_database().unwrap());
+        let items = run(&synthetic_sources(
+            srum_database_without(fx::NETWORK_USAGE_TABLE).unwrap(),
+        ));
+        let errors: Vec<String> =
+            items.iter().filter_map(|i| i.as_ref().err()).map(|e| e.to_string()).collect();
+        assert!(
+            errors.is_empty(),
+            "an absent table is not a failure: it must produce no Err item at all: {errors:?}"
+        );
+        let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
+        assert_eq!(records.len(), full.len() - fx::NETWORK_USAGE_ROWS);
+        assert!(
+            records.iter().all(|r| field(r, "srum.table") == Some("PushNotification")),
+            "the remaining table must still be read"
+        );
     }
 
     /// End to end on the real fixture. `artifacts/` is gitignored, so this skips (rather than
