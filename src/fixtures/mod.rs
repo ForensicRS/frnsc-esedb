@@ -643,6 +643,16 @@ mod tst {
         // An id the schema does not have at all.
         let err = Record::new().long(1, 1).long(9, 2).encode(&columns).expect_err("must be refused");
         assert!(err.to_string().contains("not in this table's schema"), "{err}");
+        // A variable id above the 128..=255 band.
+        let err = Record::new()
+            .variable(300, b"x".to_vec())
+            .encode(&columns)
+            .expect_err("must be refused");
+        assert!(err.to_string().contains("variable ids are 128..=255"), "{err}");
+        // A tagged id below the >= 256 band.
+        let err =
+            Record::new().tagged(100, vec![0u8]).encode(&columns).expect_err("must be refused");
+        assert!(err.to_string().contains("must be >= 256"), "{err}");
     }
 
     /// A one-table database with one fixed, one variable and one tagged column: the whole record

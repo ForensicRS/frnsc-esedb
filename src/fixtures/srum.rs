@@ -17,7 +17,7 @@
 //! the parser skips. The column *ids* and types, by contrast, are this fixture's own choice — see
 //! [`super`] on what a reader fixture does and does not prove.
 
-use forensic_rs::err::ForensicResult;
+use forensic_rs::err::{ForensicError, ForensicResult};
 
 use super::{EseDbBuilder, Record, TableBuilder};
 use crate::ese::column::ColumnType;
@@ -98,16 +98,24 @@ pub fn app_blob(identity: &str) -> Vec<u8> {
 ///
 /// The identifier authority is 48-bit by the SID format, so only the low six bytes of `authority`
 /// are written — which is also all `parse_sid` reads back. At most 255 sub-authorities fit in the
-/// format's one-byte count; a longer slice is written truncated to 255 with a count that matches it,
-/// so the blob stays internally consistent (Windows itself allows at most 15).
-pub fn sid_blob(authority: u64, sub_authorities: &[u32]) -> Vec<u8> {
-    let sub_authorities = &sub_authorities[..sub_authorities.len().min(u8::MAX as usize)];
-    let mut out = vec![BLOB_KIND, 1, sub_authorities.len() as u8];
+/// format's one-byte count; a longer slice is refused rather than silently written truncated to a
+/// different, shorter SID (Windows itself allows at most 15, so this is not expected to trigger).
+pub fn sid_blob(authority: u64, sub_authorities: &[u32]) -> ForensicResult<Vec<u8>> {
+    let count = u8::try_from(sub_authorities.len()).map_err(|_| {
+        ForensicError::invalid_format(
+            "ESE fixture",
+            format!(
+                "a SID has at most 255 sub-authorities, got {}",
+                sub_authorities.len()
+            ),
+        )
+    })?;
+    let mut out = vec![BLOB_KIND, 1, count];
     out.extend_from_slice(&authority.to_be_bytes()[2..]);
     for sub in sub_authorities {
         out.extend_from_slice(&sub.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -128,8 +136,16 @@ fn id_map_table() -> TableBuilder {
     .with_rows([
         id_map_row(ID_TYPE_APP, APP_ID_PATH, app_blob(APP_PATH)),
         id_map_row(ID_TYPE_APP, APP_ID_TEMPORAL, app_blob(APP_TEMPORAL)),
-        id_map_row(ID_TYPE_USER, USER_ID_A, sid_blob(5, &[21, 1, 2, 3, 1001])),
-        id_map_row(ID_TYPE_USER, USER_ID_B, sid_blob(5, &[21, 1, 2, 3, 1002])),
+        id_map_row(
+            ID_TYPE_USER,
+            USER_ID_A,
+            sid_blob(5, &[21, 1, 2, 3, 1001]).expect("5 sub-authorities fits in a SID"),
+        ),
+        id_map_row(
+            ID_TYPE_USER,
+            USER_ID_B,
+            sid_blob(5, &[21, 1, 2, 3, 1002]).expect("5 sub-authorities fits in a SID"),
+        ),
         // No entry for APP_ID_UNMAPPED or USER_ID_UNMAPPED, on purpose.
     ])
 }
@@ -381,6 +397,13 @@ mod tst {
             0,
             "an unreadable table currently looks exactly like an absent one from here up"
         );
+    }
+
+    #[test]
+    fn a_sid_with_too_many_sub_authorities_is_refused() {
+        let too_many = vec![1u32; 256];
+        let err = sid_blob(5, &too_many).expect_err("256 sub-authorities must be refused");
+        assert!(err.to_string().contains("at most 255 sub-authorities"), "{err}");
     }
 
     #[test]
