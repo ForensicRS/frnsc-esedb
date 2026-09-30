@@ -187,9 +187,12 @@ impl<'a> TimelineBuilder<'a> {
     /// [`sorted`](Self::sorted) if ordering matters.
     ///
     /// A table that doesn't exist in this database (SRUM's table set varies
-    /// across Windows builds) is treated as empty; any other error (a
-    /// corrupt B-tree, an unreadable page) propagates instead of being
-    /// silently dropped.
+    /// across Windows builds) is treated as empty. Today that is the only
+    /// failure mode a table accessor can produce — a corrupt B-tree or an
+    /// unreadable page is absorbed inside the row cursor and never reaches
+    /// this call, so it does *not* currently propagate as an `Err` here.
+    /// Surfacing that case is tracked as FOR-16; until it lands, do not read
+    /// `Ok` from this method as "no corruption in any selected table".
     pub fn iter(self) -> ForensicResult<impl Iterator<Item = TimelineEvent> + 'a> {
         let db = self.db;
         let flags = self.flags;
