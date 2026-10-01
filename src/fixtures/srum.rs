@@ -39,8 +39,9 @@ pub const PUSH_NOTIFICATION_TABLE: &str = PUSH_NOTIFICATION;
 const ID_TYPE_APP: i32 = 0;
 /// `IdType` for a binary Windows SID.
 const ID_TYPE_USER: i32 = 3;
-/// First byte of every `IdBlob`: the only blob format `SrumIdIndex::load` accepts.
-const BLOB_KIND: u8 = 1;
+/// The tagged-data flags byte a real `IdBlob` carries (variable size). It belongs to the record
+/// format, not the blob: the reader strips it.
+const VARIABLE_SIZE: u8 = 0x01;
 
 /// An app id the map resolves to a kernel device path.
 pub const APP_ID_PATH: i32 = 2;
@@ -84,16 +85,16 @@ pub const PUSH_NOTIFICATION_ROWS: usize = 2;
 // Blobs
 // ---------------------------------------------------------------------------
 
-/// An app-identity `IdBlob`: the format byte, then the identity as UTF-16LE with the NUL
-/// terminator a real blob carries (`decode_utf16_blob` strips it).
+/// An app-identity `IdBlob`: the identity as UTF-16LE with the NUL terminator a real blob carries
+/// (`decode_utf16_blob` strips it).
 pub fn app_blob(identity: &str) -> Vec<u8> {
-    let mut out = vec![BLOB_KIND];
+    let mut out: Vec<u8> = Vec::new();
     out.extend(identity.encode_utf16().flat_map(u16::to_le_bytes));
     out.extend_from_slice(&[0, 0]);
     out
 }
 
-/// A user `IdBlob`: the format byte, then a binary Windows SID
+/// A user `IdBlob`: a binary Windows SID
 /// (`[revision u8][sub-authority count u8][authority 6 bytes big-endian][sub-authorities u32 LE]`).
 ///
 /// The identifier authority is 48-bit by the SID format, so only the low six bytes of `authority`
@@ -110,7 +111,7 @@ pub fn sid_blob(authority: u64, sub_authorities: &[u32]) -> ForensicResult<Vec<u
             ),
         )
     })?;
-    let mut out = vec![BLOB_KIND, 1, count];
+    let mut out = vec![1, count];
     out.extend_from_slice(&authority.to_be_bytes()[2..]);
     for sub in sub_authorities {
         out.extend_from_slice(&sub.to_le_bytes());
@@ -154,7 +155,7 @@ fn id_map_row(id_type: i32, id_index: i32, blob: Vec<u8>) -> Record {
     Record::new()
         .long(1, id_type)
         .long(2, id_index)
-        .tagged(256, blob)
+        .tagged_with_flags(256, VARIABLE_SIZE, blob)
 }
 
 fn network_usage_table() -> TableBuilder {

@@ -235,7 +235,15 @@ impl<'a> ColumnValue<'a> {
             ColumnType::Binary => ColumnValue::Binary(data),
             ColumnType::LongText => ColumnValue::LongText(data.to_vec()),
             ColumnType::LongBinary => ColumnValue::LongBinary(data.to_vec()),
-            _ => ColumnValue::Binary(data),
+            // A fixed-size type stored as a tagged column (UAL's `Day1`..`Day366` are tagged
+            // UnsignedShorts) is still that type when its data has that size. Any other size is
+            // kept as bytes, never coerced.
+            _ => match coltyp.fixed_size() {
+                Some(size) if size == data.len() => {
+                    Self::from_fixed(coltyp, data).unwrap_or(ColumnValue::Binary(data))
+                }
+                _ => ColumnValue::Binary(data),
+            },
         }
     }
 }
@@ -304,33 +312,44 @@ impl TableSchema {
     /// values are stored in the table's long-value B-tree.  Pass `None` when
     /// iterating the catalog itself (MSysObjects has no LV tree).
     ///
-    /// Columns not present in this schema are silently skipped.
-    /// Fixed columns with IDs beyond `last_fixed_column_id` are returned as `Nil`.
+    /// Columns not present in this schema are silently skipped. A fixed column with an id beyond
+    /// `last_fixed_column_id`, or flagged in the null bitmap, is `Nil`; so is a variable column
+    /// beyond `last_variable_column_id` or flagged NULL in its offset, and a tagged column the
+    /// record has no descriptor for.
     pub fn decode_record<'a>(
         &self,
         entry: &'a crate::ese::page::entries::table_value::TableValueEntry<'a>,
         lv_store: Option<&crate::ese::lv::LongValueStore>,
     ) -> Vec<(String, ColumnValue<'a>)> {
+        use crate::ese::page::entries::table_value::{TAGGED_COMPRESSED, TAGGED_LONG_VALUE};
+
         let hdr = &entry.header;
         let rec = &entry.data;
+        let last_fixed = hdr.last_fixed_column_id as u16;
 
-        // Step 1: compute the total byte size of fixed-size columns that are
-        // present in this record.  We need this to locate the start of
-        // variable-size data within `pre_tagged_data`.
+        // The fixed data is the present fixed columns' bytes, back to back, followed by the null
+        // bitmap: one bit per fixed column up to `last_fixed_column_id`.
         let fixed_data_size: usize = self
             .columns
             .iter()
-            .filter(|c| c.is_fixed() && c.id <= hdr.last_fixed_column_id as u16)
+            .filter(|c| c.is_fixed() && c.id <= last_fixed)
             .filter_map(|c| c.col_type.fixed_size())
             .sum();
-
         let fixed_data = &rec.pre_tagged_data[..fixed_data_size.min(rec.pre_tagged_data.len())];
-        let var_data = &rec.pre_tagged_data[fixed_data_size.min(rec.pre_tagged_data.len())..];
+        let null_bitmap = rec
+            .pre_tagged_data
+            .get(fixed_data_size..)
+            .unwrap_or_default();
+        let fixed_is_null = |id: u16| {
+            let bit = (id - 1) as usize;
+            null_bitmap
+                .get(bit / 8)
+                .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+        };
 
-        // Pre-compute byte offset of each fixed column within fixed_data.
         let mut fixed_offset = 0usize;
-        let mut fixed_offsets: std::collections::HashMap<u16, usize> =
-            std::collections::HashMap::new();
+        let mut fixed_offsets: std::collections::BTreeMap<u16, usize> =
+            std::collections::BTreeMap::new();
         for col in self.columns.iter().filter(|c| c.is_fixed()) {
             fixed_offsets.insert(col.id, fixed_offset);
             if let Some(sz) = col.col_type.fixed_size() {
@@ -338,90 +357,75 @@ impl TableSchema {
             }
         }
 
-        // Pre-decode variable column offsets (cumulative from start of var_data).
         let offsets = rec.var_column_offsets;
         let num_var = offsets.len() / 2;
+        let var_offset = |idx: usize| u16::from_le_bytes([offsets[idx * 2], offsets[idx * 2 + 1]]);
 
         let mut result = Vec::with_capacity(self.columns.len());
 
         for col in &self.columns {
             let value = if col.is_fixed() {
-                if col.id > hdr.last_fixed_column_id as u16 {
+                if col.id > last_fixed || fixed_is_null(col.id) {
                     ColumnValue::Nil
                 } else {
-                    let off = match fixed_offsets.get(&col.id) {
-                        Some(&o) => o,
-                        None => {
-                            result.push((col.name.clone(), ColumnValue::Nil));
-                            continue;
-                        }
-                    };
+                    let off = fixed_offsets.get(&col.id).copied().unwrap_or(usize::MAX);
                     let sz = col.col_type.fixed_size().unwrap_or(0);
-                    let end = off + sz;
-                    if end > fixed_data.len() {
-                        ColumnValue::Nil
-                    } else {
-                        ColumnValue::from_fixed(col.col_type, &fixed_data[off..end])
-                            .unwrap_or(ColumnValue::Nil)
+                    match fixed_data.get(off..off.saturating_add(sz)) {
+                        Some(bytes) => {
+                            ColumnValue::from_fixed(col.col_type, bytes).unwrap_or(ColumnValue::Nil)
+                        }
+                        None => ColumnValue::Nil,
                     }
                 }
             } else if col.is_variable() {
-                if col.id > hdr.last_variable_column_id as u16 {
+                // Variable column index within the offset array (0-based, col ID 128 = index 0).
+                let idx = (col.id - 128) as usize;
+                if col.id > hdr.last_variable_column_id as u16 || idx >= num_var {
                     ColumnValue::Nil
                 } else {
-                    // Variable column index within the offset array (0-based, col ID 128 = index 0).
-                    let idx = (col.id - 128) as usize;
-                    if idx >= num_var || offsets.len() < (idx + 1) * 2 {
-                        ColumnValue::Nil
+                    let raw = var_offset(idx);
+                    let end = (raw & 0x7FFF) as usize;
+                    let start = if idx == 0 {
+                        0
                     } else {
-                        let raw = u16::from_le_bytes([offsets[idx * 2], offsets[idx * 2 + 1]]);
-                        let is_null = (raw & 0x8000) != 0;
-                        let end = (raw & 0x7FFF) as usize;
-                        let start = if idx == 0 {
-                            0
-                        } else {
-                            let prev_raw = u16::from_le_bytes([
-                                offsets[(idx - 1) * 2],
-                                offsets[(idx - 1) * 2 + 1],
-                            ]);
-                            (prev_raw & 0x7FFF) as usize
-                        };
-                        if !is_null && end > start && end <= var_data.len() {
-                            ColumnValue::from_variable(col.col_type, &var_data[start..end])
-                        } else {
-                            // Inline variable data is absent or out-of-range.  Some ESE
-                            // writers store variable-column data in the overflow region
-                            // (after variable_data_offset) with a u16 length prefix per
-                            // non-null column, ordered by column ID.
-                            overflow_var_col(rec.raw_overflow, idx, col.col_type)
+                        (var_offset(idx - 1) & 0x7FFF) as usize
+                    };
+                    match rec.var_data.get(start..end) {
+                        Some(bytes) if raw & 0x8000 == 0 && end > start => {
+                            ColumnValue::from_variable(col.col_type, bytes)
                         }
+                        _ => ColumnValue::Nil,
                     }
                 }
             } else {
-                // Tagged columns (id >= 256).
                 match rec.tagged_columns.iter().find(|tc| tc.id == col.id) {
                     Some(tc) => {
-                        // If this is a LongText/LongBinary column with a 4-byte LVID
-                        // reference, resolve from the LV store when one is available.
+                        let flags = tc.type_flags.unwrap_or(0);
                         let is_lv_type =
                             matches!(col.col_type, ColumnType::LongText | ColumnType::LongBinary);
-                        if is_lv_type && tc.data.len() == 4 {
-                            if let Some(store) = lv_store {
-                                let lvid = u32::from_le_bytes([
-                                    tc.data[0], tc.data[1], tc.data[2], tc.data[3],
-                                ]);
-                                match store.get(lvid) {
-                                    Some(lv_data) => {
-                                        if col.col_type == ColumnType::LongText {
+                        if flags & TAGGED_COMPRESSED != 0 {
+                            // This crate doesn't decompress: the bytes stay bytes, never text read
+                            // out of compressed data.
+                            ColumnValue::Binary(tc.data)
+                        } else if is_lv_type
+                            && tc.data.len() == 4
+                            && (flags & TAGGED_LONG_VALUE != 0 || tc.type_flags.is_none())
+                        {
+                            // A 4-byte long-value id: the value is in the table's LV tree.
+                            match lv_store {
+                                Some(store) => {
+                                    let lvid = u32::from_le_bytes([
+                                        tc.data[0], tc.data[1], tc.data[2], tc.data[3],
+                                    ]);
+                                    match store.get(lvid) {
+                                        Some(lv_data) if col.col_type == ColumnType::LongText => {
                                             ColumnValue::LongText(lv_data.to_vec())
-                                        } else {
-                                            ColumnValue::LongBinary(lv_data.to_vec())
                                         }
+                                        Some(lv_data) => ColumnValue::LongBinary(lv_data.to_vec()),
+                                        None => ColumnValue::Nil,
                                     }
-                                    None => ColumnValue::Nil,
                                 }
-                            } else {
-                                ColumnValue::from_variable(col.col_type, tc.data)
+                                None => ColumnValue::from_variable(col.col_type, tc.data),
                             }
                         } else {
                             ColumnValue::from_variable(col.col_type, tc.data)
@@ -601,34 +605,18 @@ impl fmt::Display for OwnedColumnValue {
 /// (>50 % of second bytes in consecutive u16 pairs are zero), otherwise
 /// interprets as UTF-8 with lossy replacement.
 pub fn bytes_to_string(bytes: &[u8]) -> String {
-    // Long-text values in User Access Logging databases (and, it seems, any long value written
-    // uncompressed into a compressible column) start with a 0x01 byte before UTF-16LE text: every
-    // one of the 58 in plaso's two UAL samples does. Without the byte the rest has even length
-    // and reads as the text it is; with it, it was decoded as garbage UTF-8.
-    if let Some(rest) = bytes.strip_prefix(&[0x01]) {
-        if is_likely_utf16le(rest) {
-            return utf16le_to_string(rest);
-        }
-    }
     if is_likely_utf16le(bytes) {
         let pairs: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
+        // The terminator a long value carries is not part of the text; a NUL inside it is kept.
         String::from_utf16_lossy(&pairs)
+            .trim_end_matches('\0')
+            .to_string()
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     }
-}
-
-/// UTF-16LE text, ending at its first NUL (the terminator long values carry).
-fn utf16le_to_string(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    String::from_utf16_lossy(&units[..end])
 }
 
 fn is_likely_utf16le(bytes: &[u8]) -> bool {
@@ -672,36 +660,22 @@ fn format_guid(b: &[u8; 16]) -> String {
 
 /// Decode the `var_idx`-th variable column from the overflow region.
 ///
-/// When variable-column data cannot fit in the inline `pre_tagged_data` region
-/// (common in ESE revision 20 databases), each variable column is stored in
-/// the overflow/tagged area as a length-prefixed blob: `[len: u16 LE][bytes]`,
-/// in column-ID order starting at index 0.
-fn overflow_var_col<'a>(overflow: &'a [u8], var_idx: usize, coltyp: ColumnType) -> ColumnValue<'a> {
-    let mut pos = 0usize;
-    for i in 0..=var_idx {
-        if pos + 2 > overflow.len() {
-            return ColumnValue::Nil;
-        }
-        let len = u16::from_le_bytes([overflow[pos], overflow[pos + 1]]) as usize;
-        pos += 2;
-        if pos + len > overflow.len() {
-            return ColumnValue::Nil;
-        }
-        if i == var_idx {
-            if len == 0 {
-                return ColumnValue::Nil;
-            }
-            return ColumnValue::from_variable(coltyp, &overflow[pos..pos + len]);
-        }
-        pos += len;
-    }
-    ColumnValue::Nil
-}
-
 // ─── Tests ───────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tst {
     use super::ColumnType;
+
+    #[test]
+    fn a_tagged_fixed_size_column_decodes_as_its_type() {
+        let day = super::ColumnValue::from_variable(ColumnType::UnsignedShort, &[59, 0]);
+        assert!(
+            matches!(day, super::ColumnValue::UnsignedShort(59)),
+            "{day:?}"
+        );
+        // The wrong size stays bytes: nothing is coerced.
+        let odd = super::ColumnValue::from_variable(ColumnType::UnsignedShort, &[1, 2, 3]);
+        assert!(matches!(odd, super::ColumnValue::Binary(_)), "{odd:?}");
+    }
 
     #[test]
     fn fixed_sizes_are_correct() {

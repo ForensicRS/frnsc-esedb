@@ -120,17 +120,13 @@ impl SrumIdIndex {
                 Some(v) => v,
                 None => continue,
             };
-            let blob = match row.get_bytes("IdBlob") {
-                Some(v) => v,
-                None => continue,
+            // The blob itself: the reader has already removed the tagged-data flags byte this
+            // used to check for (and drop the blob without), which also cost every identity
+            // stored as a long value, since that has no such byte.
+            let data = match row.get_bytes("IdBlob") {
+                Some(v) if !v.is_empty() => v,
+                _ => continue,
             };
-            let (kind, data) = match blob.split_first() {
-                Some(v) => v,
-                None => continue,
-            };
-            if *kind != 1 {
-                continue; // unknown blob format — skip silently
-            }
 
             match IdType::from_i64(typ) {
                 IdType::App => {

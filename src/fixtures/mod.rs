@@ -22,9 +22,9 @@
 //!   `is_root`, so such a page is dispatched as a leaf and its tag 0 is read as a leaf page's
 //!   common page key rather than as a [`crate::ese::page::root::RootHeader`].
 //! * No space tree, no long-value tree, no secondary indexes, and no transaction-log set.
-//! * No fixed-column null bitmap. This crate's [`crate::ese::column::TableSchema::decode_record`]
-//!   splits a record's `pre_tagged_data` at the summed size of the present fixed columns and reads
-//!   variable data immediately after it, so a fixture that inserted a bitmap there would not decode.
+//! * Records use the real layout (fixed data, its null bitmap, the variable offset array, the
+//!   variable data, the tagged region), with every bitmap bit clear: a fixture expresses an
+//!   absent fixed column by ending the fixed region before it, never by a NULL bit.
 //! * Page and file-header checksums are left zero: nothing in this crate verifies either, so
 //!   forging them would assert nothing.
 //!
@@ -90,6 +90,8 @@ pub struct Record {
     fixed: BTreeMap<u16, Vec<u8>>,
     variable: BTreeMap<u16, Vec<u8>>,
     tagged: BTreeMap<u16, Vec<u8>>,
+    /// Data-type flags bytes of tagged columns that carry one (see [`Self::tagged_with_flags`]).
+    tagged_flags: BTreeMap<u16, u8>,
 }
 
 impl Record {
@@ -114,6 +116,13 @@ impl Record {
     pub fn tagged(mut self, id: u16, bytes: impl Into<Vec<u8>>) -> Self {
         self.tagged.insert(id, bytes.into());
         self
+    }
+
+    /// Set tagged column `id` to `bytes`, preceded by the data-type flags byte `flags` and with
+    /// the descriptor's bit 14 set, as a real record writes e.g. UAL's long text (`flags` 0x01).
+    pub fn tagged_with_flags(mut self, id: u16, flags: u8, bytes: impl Into<Vec<u8>>) -> Self {
+        self.tagged_flags.insert(id, flags);
+        self.tagged(id, bytes)
     }
 
     pub fn long(self, id: u16, value: i32) -> Self {
@@ -141,8 +150,8 @@ impl Record {
     /// ```text
     /// [0]    last_fixed_column_id
     /// [1]    last_variable_column_id   (127 = none)
-    /// [2..4] variable_data_offset      (start of the tagged region)
-    /// [4..]  fixed data, variable data, variable offset array, tagged region
+    /// [2..4] variable_data_offset      (offset of the variable offset array)
+    /// [4..]  fixed data, null bitmap, variable offset array, variable data, tagged region
     /// ```
     ///
     /// Fails rather than producing a record whose columns are silently shifted: a fixed column
@@ -244,14 +253,18 @@ impl Record {
             var_offsets.extend_from_slice(&end.to_le_bytes());
         }
 
-        let tagged = encode_tagged(&self.tagged)?;
+        let tagged = encode_tagged(&self.tagged, &self.tagged_flags)?;
 
-        let variable_data_offset = 4 + fixed_data.len() + var_data.len() + var_offsets.len();
+        // One bit per fixed column up to `last_fixed`, all clear: every present column has a value.
+        let null_bitmap = vec![0u8; (last_fixed as usize).div_ceil(8)];
+        let variable_data_offset = 4 + fixed_data.len() + null_bitmap.len();
         let offset = u16::try_from(variable_data_offset).map_err(|_| {
             ForensicError::invalid_format("ESE fixture", "record is too large for one page")
         })?;
 
-        let mut out = Vec::with_capacity(variable_data_offset + tagged.len());
+        let mut out = Vec::with_capacity(
+            variable_data_offset + var_offsets.len() + var_data.len() + tagged.len(),
+        );
         out.push(u8::try_from(last_fixed).map_err(|_| {
             ForensicError::invalid_format("ESE fixture", "fixed column ids must be <= 127")
         })?);
@@ -260,8 +273,9 @@ impl Record {
         })?);
         out.extend_from_slice(&offset.to_le_bytes());
         out.extend_from_slice(&fixed_data);
-        out.extend_from_slice(&var_data);
+        out.extend_from_slice(&null_bitmap);
         out.extend_from_slice(&var_offsets);
+        out.extend_from_slice(&var_data);
         out.extend_from_slice(&tagged);
         Ok(out)
     }
@@ -270,7 +284,10 @@ impl Record {
 /// The tagged region: `n` four-byte descriptors (`[column id u16][flags << 14 | data offset u16]`)
 /// followed by each column's bytes, contiguously. The first descriptor's offset field is what
 /// `parse_tagged_columns` derives `n` from, so it must equal `n * 4`.
-fn encode_tagged(tagged: &BTreeMap<u16, Vec<u8>>) -> ForensicResult<Vec<u8>> {
+fn encode_tagged(
+    tagged: &BTreeMap<u16, Vec<u8>>,
+    flags: &BTreeMap<u16, u8>,
+) -> ForensicResult<Vec<u8>> {
     if tagged.is_empty() {
         return Ok(Vec::new());
     }
@@ -294,8 +311,16 @@ fn encode_tagged(tagged: &BTreeMap<u16, Vec<u8>>) -> ForensicResult<Vec<u8>> {
                     "tagged data exceeds the 14-bit descriptor offset the format allows",
                 )
             })?;
+        let raw = if flags.contains_key(&id) {
+            raw | 0x4000
+        } else {
+            raw
+        };
         descriptors.extend_from_slice(&id.to_le_bytes());
         descriptors.extend_from_slice(&raw.to_le_bytes());
+        if let Some(&byte) = flags.get(&id) {
+            data.push(byte);
+        }
         data.extend_from_slice(bytes);
     }
     descriptors.extend_from_slice(&data);

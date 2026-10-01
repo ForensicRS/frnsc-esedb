@@ -16,50 +16,56 @@ pub struct RecordHeader {
     pub last_fixed_column_id: u8,
     /// Highest variable-column ID present (IDs start at 128; 127 means none).
     pub last_variable_column_id: u8,
-    /// Byte offset from the record start to the START of tagged-column data.
-    /// Equivalently, the end of all variable data (including the offset array).
+    /// Byte offset from the record start to the variable-column offset array, which follows the
+    /// fixed data and its null bitmap.
     pub variable_data_offset: u16,
 }
 
 /// Raw byte regions of an ESE data record.
 ///
-/// ESE record layout:
+/// ESE record layout (libesedb, "Data definition"):
 /// ```text
 /// [0]      last_fixed_column_id
-/// [1]      last_variable_column_id  (128 = first var col id; 127 = no var cols)
-/// [2-3]    variable_data_offset     (LE u16; byte offset to start of tagged data)
-/// [4 ..    variable_data_offset - num_var*2]  → pre_tagged_data
-///          (contains fixed-size data then variable-size data; schema needed to split)
-/// [variable_data_offset - num_var*2 ..
-///          variable_data_offset]              → var_column_offsets
-///          (num_var × u16 LE, cumulative byte offsets from start of variable data)
-/// [variable_data_offset ..]                  → tagged data (and/or variable overflow)
+/// [1]      last_variable_column_id   (127 = no variable columns)
+/// [2-3]    variable_data_offset      (LE u16; offset of the variable offset array)
+/// [4 ..]   fixed data, then the fixed-column null bitmap: ceil(last_fixed_column_id / 8) bytes,
+///          bit (id - 1) set when column `id` is NULL
+/// [variable_data_offset ..]          num_var × u16 LE end offsets, cumulative from the start of
+///                                    the variable data; bit 15 set when that column is NULL
+/// [.. + num_var*2 ..]                variable data
+/// [.. + last end offset ..]          tagged descriptors, then tagged data
 /// ```
 ///
 /// Use `TableSchema::decode_record` for schema-aware decoding.
 #[derive(Debug, Clone)]
 pub struct RecordData<'a> {
-    /// Combined fixed + variable bytes (schema needed to split at `fixed_data_size`).
+    /// The fixed data followed by its null bitmap (`[4 .. variable_data_offset]`).
     pub pre_tagged_data: &'a [u8],
-    /// Variable-column offset array (num_var × u16 LE, cumulative).
+    /// Variable-column end offsets (num_var × u16 LE, cumulative; bit 15 = NULL).
     pub var_column_offsets: &'a [u8],
+    /// The variable data the offsets index into.
+    pub var_data: &'a [u8],
     /// Tagged column entries (decoded descriptors; see `TaggedColumn`).
     pub tagged_columns: Vec<TaggedColumn<'a>>,
-    /// Raw bytes at `variable_data_offset` through end of record.  Used to
-    /// extract variable-column overflow data when the inline variable region
-    /// is empty (some ESE writers store variable data here with a u16
-    /// length-prefix per column rather than in the pre_tagged region).
-    pub raw_overflow: &'a [u8],
 }
+
+/// Tagged-data type flag: the data is compressed.
+pub const TAGGED_COMPRESSED: u8 = 0x02;
+/// Tagged-data type flag: the data is a 4-byte long-value id, the value itself in the LV tree.
+pub const TAGGED_LONG_VALUE: u8 = 0x04;
+/// Tagged-data type flag: the column holds several values.
+pub const TAGGED_MULTI_VALUE: u8 = 0x08;
 
 /// One tagged column value decoded from the tagged descriptor array.
 #[derive(Debug, Clone)]
 pub struct TaggedColumn<'a> {
     /// Column identifier (≥ 256).
     pub id: u16,
-    /// ESE tagged-column flags (bit 0 = multi-value, bit 1 = long-value).
-    pub flags: u8,
-    /// Raw column bytes.
+    /// The data-type flags byte, when the descriptor says the data starts with one (bit 14 of
+    /// its offset field): `0x01` variable size, [`TAGGED_COMPRESSED`], [`TAGGED_LONG_VALUE`],
+    /// [`TAGGED_MULTI_VALUE`], ... `None` when the data has no such byte.
+    pub type_flags: Option<u8>,
+    /// The column's bytes, after the flags byte when there is one.
     pub data: &'a [u8],
 }
 
@@ -84,41 +90,32 @@ impl<'a> TableValueEntry<'a> {
             variable_data_offset: variable_data_offset as u16,
         };
 
-        // Number of variable-size columns present.
         let num_var: usize = if last_variable_column_id >= 128 {
             (last_variable_column_id - 127) as usize
         } else {
             0
         };
 
-        // The variable offset array occupies the `num_var * 2` bytes immediately
-        // before `variable_data_offset` in the record.
-        let var_offsets_start = variable_data_offset.saturating_sub(num_var * 2);
-
-        if variable_data_offset > data.len() {
+        let offsets_end = variable_data_offset + num_var * 2;
+        if variable_data_offset < 4 || offsets_end > data.len() {
             return Err(ForensicError::invalid_format(
                 "ESE",
-                "TableValueEntry: variable_data_offset exceeds record length",
+                "TableValueEntry: the variable offset array runs past the record",
             ));
         }
+        let pre_tagged_data = &data[4..variable_data_offset];
+        let var_column_offsets = &data[variable_data_offset..offsets_end];
+        // The last offset is where the variable data ends, NULL or not (bit 15 is the flag).
+        let var_len = var_column_offsets
+            .chunks_exact(2)
+            .last()
+            .map(|c| (u16::from_le_bytes([c[0], c[1]]) & 0x7FFF) as usize)
+            .unwrap_or(0);
+        let var_end = (offsets_end + var_len).min(data.len());
+        let var_data = &data[offsets_end..var_end];
 
-        // Everything from byte 4 up to (but not including) the offset array is
-        // the combined fixed + variable data that only the schema can split.
-        let pre_tagged_start = 4usize;
-        let pre_tagged_end = var_offsets_start.max(pre_tagged_start).min(data.len());
-        let pre_tagged_data = &data[pre_tagged_start..pre_tagged_end];
-
-        let var_column_offsets =
-            &data[var_offsets_start.min(data.len())..variable_data_offset.min(data.len())];
-
-        let raw_overflow = if variable_data_offset < data.len() {
-            &data[variable_data_offset..]
-        } else {
-            &data[..0]
-        };
-
-        let tagged_columns = if variable_data_offset < data.len() {
-            Self::parse_tagged_columns(&data[variable_data_offset..])
+        let tagged_columns = if var_end < data.len() {
+            Self::parse_tagged_columns(&data[var_end..])
         } else {
             Vec::new()
         };
@@ -128,8 +125,8 @@ impl<'a> TableValueEntry<'a> {
             data: RecordData {
                 pre_tagged_data,
                 var_column_offsets,
+                var_data,
                 tagged_columns,
-                raw_overflow,
             },
         })
     }
@@ -156,8 +153,9 @@ impl<'a> TableValueEntry<'a> {
             }
             let col_id = u16::from_le_bytes([block[base], block[base + 1]]);
             let off_raw = u16::from_le_bytes([block[base + 2], block[base + 3]]);
-            // High 2 bits are flags; low 14 bits are the data offset within the block.
-            let flags = (off_raw >> 14) as u8;
+            // Bit 14: the data starts with a data-type flags byte. Low 14 bits: the data offset
+            // within the block.
+            let has_type_flags = off_raw & 0x4000 != 0;
             let data_offset = (off_raw & 0x3FFF) as usize;
 
             let data_end = if i + 1 < num_tags {
@@ -173,10 +171,14 @@ impl<'a> TableValueEntry<'a> {
             } else {
                 &block[..0]
             };
+            let (type_flags, col_data) = match col_data.split_first() {
+                Some((&flags, rest)) if has_type_flags => (Some(flags), rest),
+                _ => (None, col_data),
+            };
 
             cols.push(TaggedColumn {
                 id: col_id,
-                flags,
+                type_flags,
                 data: col_data,
             });
         }
@@ -210,24 +212,41 @@ mod tst {
         assert!(entry.data.tagged_columns.is_empty());
     }
 
-    /// Record with one variable column (id 128) containing bytes [0x01, 0x02].
-    /// Layout:
-    ///   last_fixed = 0, last_var = 128 → num_var = 1
-    ///   variable_data_offset = 8 (start of tagged / end of var region)
-    ///   offset array at [6..8] = [0x02,0x00] → end_offset = 2 (relative to var data start)
-    ///   pre_tagged_data = data[4..6] = [0x01, 0x02]  (no fixed; var data only)
-    ///   var_data_start = 0 (within pre_tagged_data, since no fixed cols)
-    ///   column 128 data = pre_tagged_data[0..2] = [0x01, 0x02]
+    /// Record with one variable column (id 128) containing bytes [0x01, 0x02], in the real
+    /// layout: the offset array at `variable_data_offset`, the data after it.
+    ///   last_fixed = 0, last_var = 128 → num_var = 1, variable_data_offset = 4
+    ///   offset array at [4..6] = [0x02, 0x00] → the data ends 2 bytes into the variable data
+    ///   variable data at [6..8] = [0x01, 0x02]
     #[test]
     fn parse_variable_column() {
-        let data: &[u8] = &[0x00, 0x80, 0x08, 0x00, 0x01, 0x02, 0x02, 0x00];
+        let data: &[u8] = &[0x00, 0x80, 0x04, 0x00, 0x02, 0x00, 0x01, 0x02];
         let tag = make_tag(data);
         let page = crate::ese::page::Page::dummy();
         let entry = TableValueEntry::new(&page, tag).unwrap();
-        // Offset array = [0x02, 0x00]
         assert_eq!(&[0x02, 0x00], entry.data.var_column_offsets);
-        // pre_tagged_data = [0x01, 0x02]
-        assert_eq!(&[0x01, 0x02], entry.data.pre_tagged_data);
+        assert_eq!(&[0x01, 0x02], entry.data.var_data);
+        assert!(entry.data.pre_tagged_data.is_empty());
         assert!(entry.data.tagged_columns.is_empty());
+    }
+
+    /// The tagged region starts after the variable data; a descriptor with bit 14 set has a
+    /// data-type flags byte first, which is not part of the value. Shaped on a real UAL `CLIENTS`
+    /// record: column 256 (flags 0x01, UTF-16 text) and column 454 (a bare 2-byte count).
+    #[test]
+    fn tagged_columns_follow_the_variable_data_and_lose_their_flags_byte() {
+        let mut data = vec![0x00, 0x80, 0x04, 0x00, 0x02, 0x00, 0xAA, 0xBB];
+        data.extend([0x00, 0x01, 0x08, 0x40, 0xC6, 0x01, 0x0D, 0x00]);
+        data.extend([0x01, b'u', 0, b'1', 0]); // flags byte, then "u1"
+        data.extend([0x3E, 0x00]); // 62
+        let tag = make_tag(&data);
+        let page = crate::ese::page::Page::dummy();
+        let entry = TableValueEntry::new(&page, tag).unwrap();
+        assert_eq!(&[0xAA, 0xBB], entry.data.var_data);
+        let tagged = &entry.data.tagged_columns;
+        assert_eq!(tagged.len(), 2);
+        assert_eq!((tagged[0].id, tagged[0].type_flags), (256, Some(0x01)));
+        assert_eq!(tagged[0].data, &[b'u', 0, b'1', 0]);
+        assert_eq!((tagged[1].id, tagged[1].type_flags), (454, None));
+        assert_eq!(tagged[1].data, &[0x3E, 0x00]);
     }
 }
