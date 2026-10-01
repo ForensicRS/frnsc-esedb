@@ -44,8 +44,6 @@
 //! What still holds regardless: calling `.with_all().iter()` once instead would make one table's
 //! failure cost the whole database, so the per-table loop is the right shape to build on.
 
-use std::collections::BTreeMap;
-
 use forensic_rs::prelude::*;
 
 use crate::ese::db::EseDb;
@@ -88,9 +86,12 @@ pub const TABLES: &[(&str, u8)] = &[
 ///
 /// # Requires an artifact catalog
 ///
-/// The database is located exclusively through [`ParseContext::resolve_artifact`] over
-/// [`DEFINITION`]; there is deliberately no local glob list here to drift from the knowledge
-/// base. A run with no catalog cannot be served and [`Self::can_parse`] returns `false`.
+/// The database is located exclusively through [`ParseContext::locate_artifact_files`] over
+/// [`DEFINITION`]: at the location the definition names, or, on a collection with its own
+/// layout, by the file name it ends in (`SRUDB.dat`); every record says which in
+/// `artifact.located_by`. There is deliberately no local glob list here to drift from the
+/// knowledge base. A run with no catalog cannot be served and [`Self::can_parse`] returns
+/// `false`.
 ///
 /// # What a record carries
 ///
@@ -165,17 +166,28 @@ impl ArtifactParserFactory for SrumParserFactory {
 
         // Problems first, so they are not buried after thousands of records.
         let mut head: Vec<ForensicResult<ForensicData>> = Vec::new();
-        // `?`, not a head item: with a single definition, a catalog that does not know it means
-        // the run is misconfigured, which is exactly what an `open()` failure reports.
-        let resolution = ctx.resolve_artifact(DEFINITION)?;
+        // An `open()` failure, not a head item: with a single definition, a catalog that does
+        // not know it means the run is misconfigured.
+        if ctx
+            .sources()
+            .catalog()
+            .is_some_and(|catalog| catalog.get(DEFINITION).is_none())
+        {
+            return Err(ForensicError::other(
+                "catalog",
+                format!("unknown artifact definition: {DEFINITION}"),
+            ));
+        }
+        let located = ctx.locate_artifact_files(&[DEFINITION])?;
         // A directory that could not be listed is not "the database is absent": it is a hole in
         // the evidence, and it stays visible as its own item.
-        head.extend(resolution.errors.into_iter().map(Err));
+        head.extend(located.errors.into_iter().map(Err));
         // Likewise a source of the definition that never became a search pattern at all: that
         // part of the definition was not examined, which is not the same as "not found".
         // `notes` below are only how the patterns were built (which fallback was used, ...), so
-        // those are for the engineer — every record already carries the path it really came from.
-        head.extend(resolution.unresolved.into_iter().map(|u| {
+        // those are for the engineer — every record already carries the path it really came
+        // from, and how it was found.
+        head.extend(located.unresolved.into_iter().map(|u| {
             Err(ForensicError::other(
                 "catalog",
                 format!(
@@ -184,22 +196,20 @@ impl ArtifactParserFactory for SrumParserFactory {
                 ),
             ))
         }));
-        for note in &resolution.notes {
+        for note in &located.notes {
             debug!("{PARSER_ID}: {DEFINITION}: {note}");
         }
 
-        // Keyed by path so emission order does not depend on the filesystem's walk order, and
-        // so one registered source stands for exactly one real database file.
-        let mut targets: BTreeMap<FPathBuf, SourceHandle> = BTreeMap::new();
-        for file in resolution.files {
-            if file.directory {
-                debug!("{PARSER_ID}: ignoring directory {}", file.path);
-                continue;
-            }
-            targets.entry(file.path.clone()).or_insert_with(|| {
-                ctx.register_source(SourceKey::Path(file.path.as_str().to_string()))
-            });
-        }
+        // Sorted by path, each path once, so emission order does not depend on the filesystem's
+        // walk order, and one registered source stands for exactly one real database file.
+        let targets: Vec<(FPathBuf, FoundBy, SourceHandle)> = located
+            .files
+            .into_iter()
+            .map(|file| {
+                let source = ctx.register_source(SourceKey::Path(file.path.as_str().to_string()));
+                (file.path, file.found_by, source)
+            })
+            .collect();
 
         Ok(ParserRun::push(move |out| {
             for item in head {
@@ -207,7 +217,7 @@ impl ArtifactParserFactory for SrumParserFactory {
                     return Ok(());
                 }
             }
-            for (path, source) in targets {
+            for (path, found_by, source) in targets {
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
@@ -252,7 +262,7 @@ impl ArtifactParserFactory for SrumParserFactory {
                         if cancellation.is_cancelled() {
                             return Ok(());
                         }
-                        let data = to_forensic_data(
+                        let mut data = to_forensic_data(
                             &host,
                             path.as_path(),
                             &db.index,
@@ -260,6 +270,7 @@ impl ArtifactParserFactory for SrumParserFactory {
                             acquisition,
                             event,
                         );
+                        data.set(ARTIFACT_LOCATED_BY, found_by.as_str());
                         if out.emit(Ok(data)).is_stop() {
                             return Ok(());
                         }
@@ -1186,6 +1197,34 @@ mod tests {
                 field(record, ARTIFACT_PATH),
                 Some(format!("{SRU_DIR}/SRUDB.dat").as_str())
             );
+            assert_eq!(field(record, ARTIFACT_LOCATED_BY), Some("location"));
+        }
+    }
+
+    #[test]
+    fn a_collection_with_its_own_layout_is_read_by_the_definitions_file_name() {
+        // A triage tool that copies SRUM into its own folder, not under `System32\sru`.
+        const COPIED: &str = "LiveResponseData/CopiedFiles/srum/SRUDB.dat";
+        let items = run(&sources(
+            InMemoryVirtualFileSystem::new().with_file(COPIED, srum_database().unwrap()),
+            true,
+        ));
+        assert!(
+            items.iter().all(|i| i.is_ok()),
+            "unexpected error items: {:?}",
+            items
+                .iter()
+                .filter_map(|i| i.as_ref().err())
+                .collect::<Vec<_>>()
+        );
+        let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
+        assert_eq!(
+            records.len(),
+            fx::NETWORK_USAGE_ROWS + fx::PUSH_NOTIFICATION_ROWS
+        );
+        for record in records {
+            assert_eq!(field(record, ARTIFACT_PATH), Some(COPIED));
+            assert_eq!(field(record, ARTIFACT_LOCATED_BY), Some("file_name"));
         }
     }
 
