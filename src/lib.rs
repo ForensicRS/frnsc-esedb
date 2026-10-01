@@ -27,7 +27,7 @@ pub mod srum;
 pub mod fixtures;
 
 // Re-export key types at crate root for ergonomic imports.
-pub use ese::column::{ColumnDef, ColumnType, ColumnValue, OwnedColumnValue};
+pub use ese::column::{ColumnDef, ColumnType, ColumnValue, EseDateTime, OwnedColumnValue};
 pub use ese::db::{EseDb, Row, RowIter, Table};
 pub use ese::format::{EseFormatFactory, EseLogSetFactory};
 pub use ese::lgpos::Lgpos;

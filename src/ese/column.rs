@@ -102,6 +102,49 @@ impl ColumnType {
 }
 
 /// A typed column value decoded from an ESE data record.
+/// A `JET_coltypDateTime` value: the 8 bytes as stored, and their readings.
+///
+/// ESE defines the type as an OLE Automation date (an IEEE-754 double of days since 1899-12-30),
+/// which is [`Self::ole`]. Some databases store a Win32 `FILETIME` in the column instead (User
+/// Access Logging does), which [`Self::filetime`] reads. The bytes are kept either way, so a value
+/// whose OLE reading is out of range is still there, not absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EseDateTime {
+    raw: u64,
+}
+
+impl EseDateTime {
+    pub fn from_raw(raw: u64) -> Self {
+        Self { raw }
+    }
+
+    /// The 8 bytes as stored, little-endian.
+    pub fn raw(&self) -> u64 {
+        self.raw
+    }
+
+    /// The OLE Automation date the ESE specification defines; `None` when the double is not a
+    /// representable date.
+    pub fn ole(&self) -> Option<ForensicTimestamp> {
+        ForensicTimestamp::try_from_ole_date(f64::from_bits(self.raw)).ok()
+    }
+
+    /// The same bytes read as a Win32 `FILETIME`, for a database that stores one in a `DateTime`
+    /// column; `None` for zero.
+    pub fn filetime(&self) -> Option<ForensicTimestamp> {
+        (self.raw != 0).then(|| ForensicTimestamp::from_win_filetime(self.raw))
+    }
+}
+
+impl fmt::Display for EseDateTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.ole() {
+            Some(ts) => write!(f, "{ts}"),
+            None => write!(f, "0x{:016x}", self.raw),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ColumnValue<'a> {
     Nil,
@@ -112,7 +155,7 @@ pub enum ColumnValue<'a> {
     Currency(i64),
     IEEESingle(f32),
     IEEEDouble(f64),
-    DateTime(ForensicTimestamp),
+    DateTime(EseDateTime),
     /// Variable-length binary data stored inline (≤255 bytes).
     Binary(&'a [u8]),
     /// Variable-length text stored inline (≤255 bytes), raw bytes (encoding
@@ -160,13 +203,13 @@ impl<'a> ColumnValue<'a> {
             // and until now unnoticed, decoder bug) yields year 16419. An
             // out-of-range double degrades to `None` (column reads as absent)
             // rather than fabricating an epoch substitute.
-            ColumnType::DateTime => data
-                .get(..8)
-                .and_then(|b| {
-                    let ole_date = f64::from_le_bytes(b.try_into().unwrap());
-                    ForensicTimestamp::try_from_ole_date(ole_date).ok()
-                })
-                .map(ColumnValue::DateTime),
+            // The bytes are kept: `EseDateTime::ole` reads them as the OLE date, and is `None`
+            // when that is out of range rather than the column reading as absent.
+            ColumnType::DateTime => data.get(..8).map(|b| {
+                ColumnValue::DateTime(EseDateTime::from_raw(u64::from_le_bytes(
+                    b.try_into().unwrap(),
+                )))
+            }),
             ColumnType::UnsignedLong => data
                 .get(..4)
                 .map(|b| ColumnValue::UnsignedLong(u32::from_le_bytes(b.try_into().unwrap()))),
@@ -407,7 +450,7 @@ pub enum OwnedColumnValue {
     Currency(i64),
     IEEESingle(f32),
     IEEEDouble(f64),
-    DateTime(ForensicTimestamp),
+    DateTime(EseDateTime),
     Binary(Vec<u8>),
     /// Raw text bytes; use `Display` for a decoded string.
     Text(Vec<u8>),
@@ -506,8 +549,13 @@ impl OwnedColumnValue {
         }
     }
 
-    /// Return the `ForensicTimestamp` from a `DateTime` column.
+    /// The OLE Automation date of a `DateTime` column (see [`EseDateTime::ole`]).
     pub fn as_datetime(&self) -> Option<ForensicTimestamp> {
+        self.as_ese_datetime().and_then(|v| v.ole())
+    }
+
+    /// A `DateTime` column's value, with its raw bytes and both readings.
+    pub fn as_ese_datetime(&self) -> Option<EseDateTime> {
         match self {
             OwnedColumnValue::DateTime(v) => Some(*v),
             _ => None,
@@ -553,6 +601,15 @@ impl fmt::Display for OwnedColumnValue {
 /// (>50 % of second bytes in consecutive u16 pairs are zero), otherwise
 /// interprets as UTF-8 with lossy replacement.
 pub fn bytes_to_string(bytes: &[u8]) -> String {
+    // Long-text values in User Access Logging databases (and, it seems, any long value written
+    // uncompressed into a compressible column) start with a 0x01 byte before UTF-16LE text: every
+    // one of the 58 in plaso's two UAL samples does. Without the byte the rest has even length
+    // and reads as the text it is; with it, it was decoded as garbage UTF-8.
+    if let Some(rest) = bytes.strip_prefix(&[0x01]) {
+        if is_likely_utf16le(rest) {
+            return utf16le_to_string(rest);
+        }
+    }
     if is_likely_utf16le(bytes) {
         let pairs: Vec<u16> = bytes
             .chunks_exact(2)
@@ -562,6 +619,16 @@ pub fn bytes_to_string(bytes: &[u8]) -> String {
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     }
+}
+
+/// UTF-16LE text, ending at its first NUL (the terminator long values carry).
+fn utf16le_to_string(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
 }
 
 fn is_likely_utf16le(bytes: &[u8]) -> bool {
@@ -681,20 +748,39 @@ mod tst {
         let bytes = raw.to_le_bytes();
         let value = super::ColumnValue::from_fixed(ColumnType::DateTime, &bytes)
             .expect("DateTime column should decode");
-        let super::ColumnValue::DateTime(ts) = value else {
+        let super::ColumnValue::DateTime(dt) = value else {
             panic!("expected DateTime variant");
         };
+        let ts = dt.ole().expect("an in-range OLE date");
         assert_eq!(2020, ts.year());
         assert_eq!(10, ts.month());
         assert_eq!(13, ts.day());
     }
 
     #[test]
-    fn datetime_column_rejects_out_of_range_ole_date() {
+    fn datetime_column_keeps_an_out_of_range_ole_date_as_its_bytes() {
         // A bit pattern whose f64 interpretation is out of Timestamp128's
-        // representable range must degrade to `None`, not fabricate a
-        // clamped/epoch timestamp.
+        // representable range has no OLE reading -- never a clamped/epoch
+        // timestamp -- but the value itself is kept, not dropped.
         let bytes = f64::MAX.to_le_bytes();
-        assert!(super::ColumnValue::from_fixed(ColumnType::DateTime, &bytes).is_none());
+        let Some(super::ColumnValue::DateTime(dt)) =
+            super::ColumnValue::from_fixed(ColumnType::DateTime, &bytes)
+        else {
+            panic!("the column must decode to its bytes");
+        };
+        assert_eq!(dt.ole(), None);
+        assert_eq!(dt.raw(), f64::MAX.to_bits());
+    }
+
+    #[test]
+    fn a_filetime_in_a_datetime_column_is_readable_as_one() {
+        // User Access Logging stores FILETIMEs in DateTime columns: read as an
+        // OLE double they are a denormal near zero, i.e. 1899-12-30.
+        let filetime: u64 = 133_514_430_235_959_706; // 2024-02-03T14:10:23.5959706Z
+        let dt = super::EseDateTime::from_raw(filetime);
+        assert_eq!(dt.ole().map(|t| t.year()), Some(1899));
+        let ts = dt.filetime().unwrap();
+        assert_eq!((ts.year(), ts.month(), ts.day()), (2024, 2, 3));
+        assert_eq!(super::EseDateTime::from_raw(0).filetime(), None);
     }
 }

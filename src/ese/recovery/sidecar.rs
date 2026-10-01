@@ -107,7 +107,10 @@ fn column_field(value: &OwnedColumnValue) -> Option<forensic_rs::field::Field> {
         OwnedColumnValue::LongLong(v) => Field::I64(*v),
         OwnedColumnValue::IEEESingle(v) => Field::F64(*v as f64),
         OwnedColumnValue::IEEEDouble(v) => Field::F64(*v),
-        OwnedColumnValue::DateTime(v) => Field::Date(*v),
+        OwnedColumnValue::DateTime(v) => match v.ole() {
+            Some(ts) => Field::Date(ts),
+            None => Field::I64(v.raw() as i64),
+        },
         // GUID/Binary formatting (hex, GUID braces-and-dashes) already lives
         // in `OwnedColumnValue`'s own `Display` impl -- reuse it rather than
         // duplicate it here. `ambiguous_binary_type` is what keeps this from

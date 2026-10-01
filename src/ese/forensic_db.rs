@@ -192,7 +192,11 @@ fn to_value_ref(value: &OwnedColumnValue, col_type: Option<ColumnType>) -> Foren
         OwnedColumnValue::LongLong(v) => ForensicValueRef::I64(*v),
         OwnedColumnValue::IEEESingle(v) => ForensicValueRef::F64(*v as f64),
         OwnedColumnValue::IEEEDouble(v) => ForensicValueRef::F64(*v),
-        OwnedColumnValue::DateTime(v) => ForensicValueRef::DateTime(*v),
+        // The OLE date when it is one; otherwise the bytes as an integer, never a made-up date.
+        OwnedColumnValue::DateTime(v) => match v.ole() {
+            Some(ts) => ForensicValueRef::DateTime(ts),
+            None => ForensicValueRef::I64(v.raw() as i64),
+        },
         OwnedColumnValue::GUID(b) => ForensicValueRef::Guid(*b),
         OwnedColumnValue::Binary(b) | OwnedColumnValue::LongBinary(b) => {
             ForensicValueRef::Binary(Cow::Borrowed(b.as_slice()))
