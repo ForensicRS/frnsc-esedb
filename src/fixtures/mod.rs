@@ -176,11 +176,17 @@ impl Record {
 
         let last_fixed = self.fixed.keys().copied().max().unwrap_or(0);
         let mut fixed_data = Vec::new();
-        for col in columns.iter().filter(|c| c.is_fixed() && c.id <= last_fixed) {
+        for col in columns
+            .iter()
+            .filter(|c| c.is_fixed() && c.id <= last_fixed)
+        {
             let size = col.col_type.fixed_size().ok_or_else(|| {
                 ForensicError::invalid_format(
                     "ESE fixture",
-                    format!("column '{}' has no fixed size but a fixed id {}", col.name, col.id),
+                    format!(
+                        "column '{}' has no fixed size but a fixed id {}",
+                        col.name, col.id
+                    ),
                 )
             })?;
             let bytes = self.fixed.get(&col.id).ok_or_else(|| {
@@ -209,7 +215,11 @@ impl Record {
         }
 
         let last_variable = self.variable.keys().copied().max().unwrap_or(127);
-        let num_var = if last_variable >= 128 { (last_variable - 127) as usize } else { 0 };
+        let num_var = if last_variable >= 128 {
+            (last_variable - 127) as usize
+        } else {
+            0
+        };
         let mut var_data = Vec::new();
         let mut var_offsets = Vec::with_capacity(num_var * 2);
         // Empty when there are no variable columns: `last_variable` is then 127.
@@ -327,7 +337,12 @@ impl TableBuilder {
             })
             .collect();
         columns.sort_by_key(|c| c.id);
-        Self { name: name.to_owned(), columns, rows: Vec::new(), unreadable: false }
+        Self {
+            name: name.to_owned(),
+            columns,
+            rows: Vec::new(),
+            unreadable: false,
+        }
     }
 
     pub fn with_row(mut self, row: Record) -> Self {
@@ -422,7 +437,11 @@ impl EseDbBuilder {
         for (i, table) in self.tables.iter().enumerate() {
             let table_id = FIRST_TABLE_ID + i as u32;
             let data_page = FIRST_TABLE_PAGE + i as u32;
-            let fdp_page = if table.unreadable { past_the_end } else { data_page };
+            let fdp_page = if table.unreadable {
+                past_the_end
+            } else {
+                data_page
+            };
             catalog_rows.push(catalog_table_row(table_id, fdp_page, &table.name)?);
             for col in &table.columns {
                 catalog_rows.push(catalog_column_row(table_id, col)?);
@@ -480,7 +499,10 @@ fn catalog_table_row(table_id: u32, fdp_page: u32, name: &str) -> ForensicResult
         .long(1, CATALOG_OBJID)
         .short(2, 1)
         .long(3, i32::try_from(table_id).map_err(too_large("table id"))?)
-        .long(4, i32::try_from(fdp_page).map_err(too_large("page number"))?)
+        .long(
+            4,
+            i32::try_from(fdp_page).map_err(too_large("page number"))?,
+        )
         .long(5, 0)
         .long(6, 0)
         .long(7, 0)
@@ -496,8 +518,14 @@ fn catalog_column_row(table_id: u32, col: &ColumnDef) -> ForensicResult<Record> 
         .long(3, i32::from(col.id))
         .long(4, i32::from(col.col_type as u8))
         .long(5, 0)
-        .long(6, i32::try_from(col.flags).map_err(too_large("column flags"))?)
-        .long(7, i32::try_from(col.codepage).map_err(too_large("code page"))?)
+        .long(
+            6,
+            i32::try_from(col.flags).map_err(too_large("column flags"))?,
+        )
+        .long(
+            7,
+            i32::try_from(col.codepage).map_err(too_large("code page"))?,
+        )
         .variable(128, col.name.as_bytes().to_vec()))
 }
 
@@ -611,15 +639,39 @@ fn file_header() -> Vec<u8> {
     let put = |out: &mut Vec<u8>, offset: usize, value: u32| {
         out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     };
-    put(&mut out, std::mem::offset_of!(HeaderRpr, file_signature), ESE_HEADER_SIGNATURE);
+    put(
+        &mut out,
+        std::mem::offset_of!(HeaderRpr, file_signature),
+        ESE_HEADER_SIGNATURE,
+    );
     put(&mut out, std::mem::offset_of!(HeaderRpr, version), VERSION);
-    put(&mut out, std::mem::offset_of!(HeaderRpr, file_format_revision), REVISION);
-    put(&mut out, std::mem::offset_of!(HeaderRpr, creation_file_format_version), VERSION);
-    put(&mut out, std::mem::offset_of!(HeaderRpr, creation_file_format_revision), REVISION);
-    put(&mut out, std::mem::offset_of!(HeaderRpr, page_size), PAGE_SIZE as u32);
+    put(
+        &mut out,
+        std::mem::offset_of!(HeaderRpr, file_format_revision),
+        REVISION,
+    );
+    put(
+        &mut out,
+        std::mem::offset_of!(HeaderRpr, creation_file_format_version),
+        VERSION,
+    );
+    put(
+        &mut out,
+        std::mem::offset_of!(HeaderRpr, creation_file_format_revision),
+        REVISION,
+    );
+    put(
+        &mut out,
+        std::mem::offset_of!(HeaderRpr, page_size),
+        PAGE_SIZE as u32,
+    );
     // A clean shutdown with no required generations, so `requires_log_replay()` is false: a
     // fixture has no log set, and claiming it needs replay would be a lie about its own state.
-    put(&mut out, std::mem::offset_of!(HeaderRpr, state), crate::ese::header::DATABASE_CLEAN_SHUTDOWN);
+    put(
+        &mut out,
+        std::mem::offset_of!(HeaderRpr, state),
+        crate::ese::header::DATABASE_CLEAN_SHUTDOWN,
+    );
     put(&mut out, std::mem::offset_of!(HeaderRpr, dbid), 1);
     out
 }
@@ -638,20 +690,35 @@ mod tst {
         let columns = TableBuilder::new("Widgets", &[(1, ColumnType::Long, "Id")]).columns;
         // 200 is a variable id; setting it as a fixed one would raise last_fixed_column_id to 200
         // while contributing no bytes.
-        let err = Record::new().long(200, 1).encode(&columns).expect_err("must be refused");
+        let err = Record::new()
+            .long(200, 1)
+            .encode(&columns)
+            .expect_err("must be refused");
         assert!(err.to_string().contains("fixed ids are 1..=127"), "{err}");
         // An id the schema does not have at all.
-        let err = Record::new().long(1, 1).long(9, 2).encode(&columns).expect_err("must be refused");
-        assert!(err.to_string().contains("not in this table's schema"), "{err}");
+        let err = Record::new()
+            .long(1, 1)
+            .long(9, 2)
+            .encode(&columns)
+            .expect_err("must be refused");
+        assert!(
+            err.to_string().contains("not in this table's schema"),
+            "{err}"
+        );
         // A variable id above the 128..=255 band.
         let err = Record::new()
             .variable(300, b"x".to_vec())
             .encode(&columns)
             .expect_err("must be refused");
-        assert!(err.to_string().contains("variable ids are 128..=255"), "{err}");
+        assert!(
+            err.to_string().contains("variable ids are 128..=255"),
+            "{err}"
+        );
         // A tagged id below the >= 256 band.
-        let err =
-            Record::new().tagged(100, vec![0u8]).encode(&columns).expect_err("must be refused");
+        let err = Record::new()
+            .tagged(100, vec![0u8])
+            .encode(&columns)
+            .expect_err("must be refused");
         assert!(err.to_string().contains("must be >= 256"), "{err}");
     }
 
@@ -691,9 +758,15 @@ mod tst {
 
         let db = EseDb::from_bytes(bytes).expect("the fixture must parse as an ESE database");
         assert_eq!(db.table_names(), vec!["Widgets"]);
-        let table = db.table("widgets").expect("table lookup is case-insensitive");
+        let table = db
+            .table("widgets")
+            .expect("table lookup is case-insensitive");
         assert_eq!(
-            table.columns().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            table
+                .columns()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["Id", "Size", "Label", "Blob"]
         );
 
@@ -724,7 +797,12 @@ mod tst {
                         (256, ColumnType::Binary, "Blob"),
                     ],
                 )
-                .with_row(Record::new().long(1, 1).long_long(2, 5).tagged(256, vec![0xAA]))
+                .with_row(
+                    Record::new()
+                        .long(1, 1)
+                        .long_long(2, 5)
+                        .tagged(256, vec![0xAA]),
+                )
                 // `Size` is the highest fixed id, so dropping it lowers last_fixed_column_id;
                 // `Blob` simply gets no tagged descriptor.
                 .with_row(Record::new().long(1, 2)),
@@ -757,11 +835,17 @@ mod tst {
     fn a_gap_in_the_fixed_region_is_refused_rather_than_shifting_later_columns() {
         let columns = TableBuilder::new(
             "Widgets",
-            &[(1, ColumnType::Long, "Id"), (2, ColumnType::LongLong, "Size")],
+            &[
+                (1, ColumnType::Long, "Id"),
+                (2, ColumnType::LongLong, "Size"),
+            ],
         )
         .columns;
         // `Size` present but `Id` missing: `Id` is below last_fixed_column_id = 2.
-        let err = Record::new().long_long(2, 1).encode(&columns).expect_err("must be refused");
+        let err = Record::new()
+            .long_long(2, 1)
+            .encode(&columns)
+            .expect_err("must be refused");
         assert!(err.to_string().contains("Id"), "{err}");
     }
 
@@ -779,12 +863,12 @@ mod tst {
 
     #[test]
     fn removing_a_table_that_was_never_there_is_an_error() {
-        let builder = EseDbBuilder::new().with_table(TableBuilder::new(
-            "Widgets",
-            &[(1, ColumnType::Long, "Id")],
-        ));
+        let builder = EseDbBuilder::new()
+            .with_table(TableBuilder::new("Widgets", &[(1, ColumnType::Long, "Id")]));
         assert!(builder.clone().without_table("Gadgets").is_err());
-        let smaller = builder.without_table("widgets").expect("case-insensitive removal");
+        let smaller = builder
+            .without_table("widgets")
+            .expect("case-insensitive removal");
         assert!(smaller.table_names().is_empty());
     }
 

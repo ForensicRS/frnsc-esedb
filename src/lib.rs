@@ -31,5 +31,5 @@ pub use ese::column::{ColumnDef, ColumnType, ColumnValue, OwnedColumnValue};
 pub use ese::db::{EseDb, Row, RowIter, Table};
 pub use ese::format::{EseFormatFactory, EseLogSetFactory};
 pub use ese::lgpos::Lgpos;
+pub use ese::log::{EseLogSet, LogFile};
 pub use ese::signature::{ComputerName, LogTimestamp, Signature};
-pub use ese::log::{LogFile, EseLogSet};

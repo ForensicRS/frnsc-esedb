@@ -1,11 +1,11 @@
 use forensic_rs::err::{DataAccessError, ForensicError, ForensicResult};
 use forensic_rs::utils::time::ForensicTimestamp;
 
+use crate::srum::SrumDatabase;
 use crate::srum::tables::{
     AppResourceUsage, AppTimelineRecord, EnergyEstimator, EnergyUsage, EnergyUsageLt,
     NetworkConnectivity, NetworkUsage, PushNotification,
 };
-use crate::srum::SrumDatabase;
 
 // ---------------------------------------------------------------------------
 // TimelineEvent — one entry across all SRUM tables
@@ -78,15 +78,15 @@ impl TimelineEvent {
 pub struct TableFlags(u8);
 
 impl TableFlags {
-    pub const APP_RESOURCE: u8      = 1 << 0;
-    pub const APP_TIMELINE: u8      = 1 << 1;
-    pub const NETWORK_USAGE: u8     = 1 << 2;
-    pub const NET_CONNECTIVITY: u8  = 1 << 3;
-    pub const ENERGY_USAGE: u8      = 1 << 4;
-    pub const ENERGY_LT: u8         = 1 << 5;
-    pub const ENERGY_ESTIMATOR: u8  = 1 << 6;
+    pub const APP_RESOURCE: u8 = 1 << 0;
+    pub const APP_TIMELINE: u8 = 1 << 1;
+    pub const NETWORK_USAGE: u8 = 1 << 2;
+    pub const NET_CONNECTIVITY: u8 = 1 << 3;
+    pub const ENERGY_USAGE: u8 = 1 << 4;
+    pub const ENERGY_LT: u8 = 1 << 5;
+    pub const ENERGY_ESTIMATOR: u8 = 1 << 6;
     pub const PUSH_NOTIFICATION: u8 = 1 << 7;
-    pub const ALL: u8               = 0xFF;
+    pub const ALL: u8 = 0xFF;
 
     fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -129,7 +129,10 @@ pub struct TimelineBuilder<'a> {
 
 impl<'a> TimelineBuilder<'a> {
     pub(crate) fn new(db: &'a SrumDatabase) -> Self {
-        Self { db, flags: TableFlags(0) }
+        Self {
+            db,
+            flags: TableFlags(0),
+        }
     }
 
     pub fn with_app_resource(mut self) -> Self {
@@ -239,14 +242,48 @@ impl<'a> TimelineBuilder<'a> {
         };
 
         Ok(std::iter::empty::<TimelineEvent>()
-            .chain(app_res.into_iter().flatten().map(|r| TimelineEvent::AppResource(Box::new(r))))
-            .chain(app_tl.into_iter().flatten().map(|r| TimelineEvent::AppTimeline(Box::new(r))))
-            .chain(net_use.into_iter().flatten().map(TimelineEvent::NetworkUsage))
-            .chain(net_con.into_iter().flatten().map(TimelineEvent::NetworkConnectivity))
+            .chain(
+                app_res
+                    .into_iter()
+                    .flatten()
+                    .map(|r| TimelineEvent::AppResource(Box::new(r))),
+            )
+            .chain(
+                app_tl
+                    .into_iter()
+                    .flatten()
+                    .map(|r| TimelineEvent::AppTimeline(Box::new(r))),
+            )
+            .chain(
+                net_use
+                    .into_iter()
+                    .flatten()
+                    .map(TimelineEvent::NetworkUsage),
+            )
+            .chain(
+                net_con
+                    .into_iter()
+                    .flatten()
+                    .map(TimelineEvent::NetworkConnectivity),
+            )
             .chain(en_use.into_iter().flatten().map(TimelineEvent::EnergyUsage))
-            .chain(en_lt.into_iter().flatten().map(TimelineEvent::EnergyUsageLt))
-            .chain(en_est.into_iter().flatten().map(TimelineEvent::EnergyEstimator))
-            .chain(push.into_iter().flatten().map(TimelineEvent::PushNotification)))
+            .chain(
+                en_lt
+                    .into_iter()
+                    .flatten()
+                    .map(TimelineEvent::EnergyUsageLt),
+            )
+            .chain(
+                en_est
+                    .into_iter()
+                    .flatten()
+                    .map(TimelineEvent::EnergyEstimator),
+            )
+            .chain(
+                push.into_iter()
+                    .flatten()
+                    .map(TimelineEvent::PushNotification),
+            ))
     }
 
     /// Collect all events from the selected tables and sort by timestamp

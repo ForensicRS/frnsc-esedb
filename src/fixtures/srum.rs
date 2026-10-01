@@ -151,7 +151,10 @@ fn id_map_table() -> TableBuilder {
 }
 
 fn id_map_row(id_type: i32, id_index: i32, blob: Vec<u8>) -> Record {
-    Record::new().long(1, id_type).long(2, id_index).tagged(256, blob)
+    Record::new()
+        .long(1, id_type)
+        .long(2, id_index)
+        .tagged(256, blob)
 }
 
 fn network_usage_table() -> TableBuilder {
@@ -172,9 +175,25 @@ fn network_usage_table() -> TableBuilder {
     .with_rows([
         network_usage_row(1, TS_NETWORK_1, APP_ID_PATH, USER_ID_A, 1_234, 4_096, 8_192),
         // The second user, so the two SIDs have to stay on separate records.
-        network_usage_row(2, TS_NETWORK_2, APP_ID_TEMPORAL, USER_ID_B, 1_235, 512, 1_024),
+        network_usage_row(
+            2,
+            TS_NETWORK_2,
+            APP_ID_TEMPORAL,
+            USER_ID_B,
+            1_235,
+            512,
+            1_024,
+        ),
         // An app id and a user id the map does not cover.
-        network_usage_row(3, TS_NETWORK_3, APP_ID_UNMAPPED, USER_ID_UNMAPPED, 1_236, 7, 11),
+        network_usage_row(
+            3,
+            TS_NETWORK_3,
+            APP_ID_UNMAPPED,
+            USER_ID_UNMAPPED,
+            1_236,
+            7,
+            11,
+        ),
     ])
 }
 
@@ -270,8 +289,8 @@ mod tst {
     use forensic_rs::utils::time::ForensicTimestamp;
 
     use super::*;
-    use crate::srum::{AppEntry, SrumDatabase};
     use crate::EseDb;
+    use crate::srum::{AppEntry, SrumDatabase};
 
     fn open() -> SrumDatabase {
         let bytes = srum_database().expect("the SRUM fixture must build");
@@ -287,7 +306,11 @@ mod tst {
             other => panic!("expected a Path identity, got {other:?}"),
         }
         match db.index.resolve_app(i64::from(APP_ID_TEMPORAL)) {
-            Some(AppEntry::Temporal { name, timestamp, id }) => {
+            Some(AppEntry::Temporal {
+                name,
+                timestamp,
+                id,
+            }) => {
                 assert_eq!(name, "msedge.exe");
                 assert_eq!(timestamp, "2024/05/01:22:21:50");
                 assert_eq!(*id, 0x3f2312);
@@ -306,7 +329,10 @@ mod tst {
     #[test]
     fn network_usage_rows_carry_their_own_timestamp_and_counters() {
         let db = open();
-        let rows: Vec<_> = db.network_usage().expect("NetworkUsage must be readable").collect();
+        let rows: Vec<_> = db
+            .network_usage()
+            .expect("NetworkUsage must be readable")
+            .collect();
         assert_eq!(rows.len(), NETWORK_USAGE_ROWS);
         assert_eq!(
             rows[0].timestamp,
@@ -326,8 +352,10 @@ mod tst {
     #[test]
     fn the_push_notification_row_without_a_payload_size_reports_none() {
         let db = open();
-        let rows: Vec<_> =
-            db.push_notifications().expect("PushNotification must be readable").collect();
+        let rows: Vec<_> = db
+            .push_notifications()
+            .expect("PushNotification must be readable")
+            .collect();
         assert_eq!(rows.len(), PUSH_NOTIFICATION_ROWS);
         assert_eq!(rows[0].payload_size, Some(640));
         assert_eq!(
@@ -352,7 +380,10 @@ mod tst {
         ] {
             let err = missing.expect("this fixture has none of these tables");
             assert!(
-                matches!(err, ForensicError::DataAccess(DataAccessError::Missing { .. })),
+                matches!(
+                    err,
+                    ForensicError::DataAccess(DataAccessError::Missing { .. })
+                ),
                 "a table this fixture omits must report Missing, which is the only variant \
                  `tolerate_missing` turns into an empty stream: {err:?}"
             );
@@ -381,10 +412,20 @@ mod tst {
         let db = EseDb::from_bytes(bytes).expect("must parse");
 
         // The catalog still lists it, so `EseDb::table` succeeds: this is not `Missing`.
-        let rows = db.table(NETWORK_USAGE).expect("the catalog still lists the table").iter_rows();
-        assert_eq!(rows.stats().pages_unreadable, 0, "nothing is walked until the cursor is driven");
+        let rows = db
+            .table(NETWORK_USAGE)
+            .expect("the catalog still lists the table")
+            .iter_rows();
+        assert_eq!(
+            rows.stats().pages_unreadable,
+            0,
+            "nothing is walked until the cursor is driven"
+        );
         let mut rows = db.table(NETWORK_USAGE).unwrap().iter_rows();
-        assert!(rows.next().is_none(), "its root page is past the end of the file");
+        assert!(
+            rows.next().is_none(),
+            "its root page is past the end of the file"
+        );
         assert_eq!(
             rows.stats().pages_unreadable,
             1,
@@ -393,7 +434,9 @@ mod tst {
 
         let srum = SrumDatabase::from_db(db).expect("the id map is untouched");
         assert_eq!(
-            srum.network_usage().expect("not Missing: the table exists").count(),
+            srum.network_usage()
+                .expect("not Missing: the table exists")
+                .count(),
             0,
             "an unreadable table currently looks exactly like an absent one from here up"
         );
@@ -403,7 +446,10 @@ mod tst {
     fn a_sid_with_too_many_sub_authorities_is_refused() {
         let too_many = vec![1u32; 256];
         let err = sid_blob(5, &too_many).expect_err("256 sub-authorities must be refused");
-        assert!(err.to_string().contains("at most 255 sub-authorities"), "{err}");
+        assert!(
+            err.to_string().contains("at most 255 sub-authorities"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -413,7 +459,9 @@ mod tst {
         let srum = SrumDatabase::from_db(db).expect("the id map is still there");
         assert!(srum.network_usage().is_err(), "NetworkUsage was removed");
         assert_eq!(
-            srum.push_notifications().expect("PushNotification is untouched").count(),
+            srum.push_notifications()
+                .expect("PushNotification is untouched")
+                .count(),
             PUSH_NOTIFICATION_ROWS
         );
     }

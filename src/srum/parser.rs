@@ -49,9 +49,9 @@ use std::collections::BTreeMap;
 use forensic_rs::prelude::*;
 
 use crate::ese::db::EseDb;
+use crate::srum::SrumDatabase;
 use crate::srum::index::{AppEntry, SrumIdIndex};
 use crate::srum::timeline::{TableFlags, TimelineEvent};
-use crate::srum::SrumDatabase;
 
 /// Registration id of [`SrumParserFactory`], in the `ParserRegistry`/`AccessRequirements`
 /// namespace.
@@ -196,9 +196,9 @@ impl ArtifactParserFactory for SrumParserFactory {
                 debug!("{PARSER_ID}: ignoring directory {}", file.path);
                 continue;
             }
-            targets
-                .entry(file.path.clone())
-                .or_insert_with(|| ctx.register_source(SourceKey::Path(file.path.as_str().to_string())));
+            targets.entry(file.path.clone()).or_insert_with(|| {
+                ctx.register_source(SourceKey::Path(file.path.as_str().to_string()))
+            });
         }
 
         Ok(ParserRun::push(move |out| {
@@ -655,11 +655,7 @@ pub(crate) fn to_forensic_data(
         TimelineEvent::EnergyEstimator(r) => {
             data.set("srum.auto_inc_id", r.auto_inc_id);
             set_i64(&mut data, "srum.energy_estimator.flags", r.flags);
-            set_time(
-                &mut data,
-                "srum.energy_estimator.start_time",
-                r.start_time,
-            );
+            set_time(&mut data, "srum.energy_estimator.start_time", r.start_time);
             set_time(&mut data, "srum.energy_estimator.end_time", r.end_time);
             set_i64(&mut data, "srum.energy_estimator.usage_uwh", r.usage);
         }
@@ -690,7 +686,7 @@ mod tests {
     use std::borrow::Cow;
     use std::sync::Arc;
 
-    use forensic_rs::prelude::testing::{collect_run, InMemoryVirtualFileSystem, TestingRegistry};
+    use forensic_rs::prelude::testing::{InMemoryVirtualFileSystem, TestingRegistry, collect_run};
     use forensic_rs::traits::registry::RegValue;
 
     use super::*;
@@ -813,7 +809,10 @@ mod tests {
         let mut sorted = labels.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(labels, sorted, "TABLES must be sorted and free of duplicates");
+        assert_eq!(
+            labels, sorted,
+            "TABLES must be sorted and free of duplicates"
+        );
         assert_eq!(labels.len(), 8, "SRUM has eight tables in TableFlags::ALL");
 
         // What actually matters: the selected tables are distinct and together are exactly
@@ -902,7 +901,10 @@ mod tests {
         assert_eq!(field(&data, USER_ID), Some("S-1-5-21-1-2-3-1001"));
 
         // Every raw column, plus the ECS aliases beside them rather than instead of them.
-        assert_eq!(data.field_as_i64("srum.network_usage.bytes_sent"), Some(100));
+        assert_eq!(
+            data.field_as_i64("srum.network_usage.bytes_sent"),
+            Some(100)
+        );
         assert_eq!(
             data.field_as_i64("srum.network_usage.bytes_received"),
             Some(200)
@@ -1024,7 +1026,11 @@ mod tests {
         let vfs = InMemoryVirtualFileSystem::new()
             .with_file(format!("{SRU_DIR}/SRUDB.dat"), vec![0xAAu8; 8192]);
         let items = run(&sources(vfs, true));
-        assert_eq!(items.len(), 1, "one Err item for the one unreadable database");
+        assert_eq!(
+            items.len(),
+            1,
+            "one Err item for the one unreadable database"
+        );
         let Err(err) = &items[0] else {
             panic!("expected an Err item, not a record");
         };
@@ -1141,7 +1147,10 @@ mod tests {
             .filter_map(|i| i.as_ref().err())
             .map(|e| e.to_string())
             .collect();
-        assert!(errors.is_empty(), "the synthetic database must yield no errors: {errors:?}");
+        assert!(
+            errors.is_empty(),
+            "the synthetic database must yield no errors: {errors:?}"
+        );
         items.into_iter().filter_map(Result::ok).collect()
     }
 
@@ -1155,13 +1164,28 @@ mod tests {
         );
         // `TABLES` is sorted, so NetworkUsage precedes PushNotification — and every record's
         // label comes from the event, never from the loop.
-        let tables: Vec<&str> = records.iter().filter_map(|r| field(r, "srum.table")).collect();
-        assert_eq!(tables, vec!["NetworkUsage", "NetworkUsage", "NetworkUsage", "PushNotification", "PushNotification"]);
+        let tables: Vec<&str> = records
+            .iter()
+            .filter_map(|r| field(r, "srum.table"))
+            .collect();
+        assert_eq!(
+            tables,
+            vec![
+                "NetworkUsage",
+                "NetworkUsage",
+                "NetworkUsage",
+                "PushNotification",
+                "PushNotification"
+            ]
+        );
 
         for record in &records {
             assert_eq!(field(record, ARTIFACT_HOST), Some("TEST-HOST"));
             assert_eq!(field(record, ARTIFACT_DEFINITION), Some(DEFINITION));
-            assert_eq!(field(record, ARTIFACT_PATH), Some(format!("{SRU_DIR}/SRUDB.dat").as_str()));
+            assert_eq!(
+                field(record, ARTIFACT_PATH),
+                Some(format!("{SRU_DIR}/SRUDB.dat").as_str())
+            );
         }
     }
 
@@ -1188,16 +1212,28 @@ mod tests {
         let records = synthetic_records(srum_database().unwrap());
         let first = &records[0];
         // Raw foreign keys, verbatim.
-        assert_eq!(first.field_as_i64("srum.app_id"), Some(i64::from(fx::APP_ID_PATH)));
-        assert_eq!(first.field_as_i64("srum.user_id"), Some(i64::from(fx::USER_ID_A)));
+        assert_eq!(
+            first.field_as_i64("srum.app_id"),
+            Some(i64::from(fx::APP_ID_PATH))
+        );
+        assert_eq!(
+            first.field_as_i64("srum.user_id"),
+            Some(i64::from(fx::USER_ID_A))
+        );
         // …and the resolved values beside them, not instead of them.
         assert_eq!(field(first, "srum.app.kind"), Some("path"));
         assert_eq!(field(first, PROCESS_EXECUTABLE), Some(fx::APP_PATH));
         assert_eq!(field(first, PROCESS_NAME), Some("svchost.exe"));
         assert_eq!(field(first, USER_ID), Some(fx::SID_A));
         // Raw counters, plus the ECS aliases beside them.
-        assert_eq!(first.field_as_i64("srum.network_usage.bytes_sent"), Some(4_096));
-        assert_eq!(first.field_as_i64("srum.network_usage.bytes_received"), Some(8_192));
+        assert_eq!(
+            first.field_as_i64("srum.network_usage.bytes_sent"),
+            Some(4_096)
+        );
+        assert_eq!(
+            first.field_as_i64("srum.network_usage.bytes_received"),
+            Some(8_192)
+        );
         assert_eq!(first.field_as_i64(SOURCE_BYTES), Some(4_096));
         assert_eq!(first.field_as_i64(DESTINATION_BYTES), Some(8_192));
 
@@ -1208,20 +1244,32 @@ mod tests {
             field(second, "srum.app.temporal.timestamp_raw"),
             Some("2024/05/01:22:21:50")
         );
-        assert_eq!(second.field_as_i64("srum.app.temporal.instance_id"), Some(0x3f2312));
+        assert_eq!(
+            second.field_as_i64("srum.app.temporal.instance_id"),
+            Some(0x3f2312)
+        );
     }
 
     #[test]
     fn an_id_the_synthetic_map_does_not_cover_gets_no_resolved_field() {
         let records = synthetic_records(srum_database().unwrap());
         let unmapped = &records[2];
-        assert_eq!(unmapped.field_as_i64("srum.app_id"), Some(i64::from(fx::APP_ID_UNMAPPED)));
-        assert_eq!(unmapped.field_as_i64("srum.user_id"), Some(i64::from(fx::USER_ID_UNMAPPED)));
+        assert_eq!(
+            unmapped.field_as_i64("srum.app_id"),
+            Some(i64::from(fx::APP_ID_UNMAPPED))
+        );
+        assert_eq!(
+            unmapped.field_as_i64("srum.user_id"),
+            Some(i64::from(fx::USER_ID_UNMAPPED))
+        );
         assert!(unmapped.field("srum.app.kind").is_none());
         assert!(unmapped.field("srum.app.identity").is_none());
         assert!(unmapped.field(PROCESS_NAME).is_none());
         assert!(unmapped.field(PROCESS_EXECUTABLE).is_none());
-        assert!(unmapped.field(USER_ID).is_none(), "a SID must never be guessed");
+        assert!(
+            unmapped.field(USER_ID).is_none(),
+            "a SID must never be guessed"
+        );
     }
 
     #[test]
@@ -1249,9 +1297,14 @@ mod tests {
         let records = synthetic_records(srum_database().unwrap());
         let with_payload = &records[3];
         let without_payload = &records[4];
-        assert_eq!(with_payload.field_as_i64("srum.push_notification.payload_size"), Some(640));
+        assert_eq!(
+            with_payload.field_as_i64("srum.push_notification.payload_size"),
+            Some(640)
+        );
         assert!(
-            without_payload.field("srum.push_notification.payload_size").is_none(),
+            without_payload
+                .field("srum.push_notification.payload_size")
+                .is_none(),
             "a PayloadSize the row does not carry must be absent, not 0: {:?}",
             without_payload.field("srum.push_notification.payload_size")
         );
@@ -1260,7 +1313,10 @@ mod tests {
             without_payload.field_as_i64("srum.push_notification.notification_type"),
             Some(4)
         );
-        assert_eq!(without_payload.field_as_i64("srum.push_notification.network_type"), Some(2));
+        assert_eq!(
+            without_payload.field_as_i64("srum.push_notification.network_type"),
+            Some(2)
+        );
     }
 
     /// The `tolerate_missing` split, from the parser's side: a table this database does not have
@@ -1273,8 +1329,11 @@ mod tests {
         let items = run(&synthetic_sources(
             srum_database_without(fx::NETWORK_USAGE_TABLE).unwrap(),
         ));
-        let errors: Vec<String> =
-            items.iter().filter_map(|i| i.as_ref().err()).map(|e| e.to_string()).collect();
+        let errors: Vec<String> = items
+            .iter()
+            .filter_map(|i| i.as_ref().err())
+            .map(|e| e.to_string())
+            .collect();
         assert!(
             errors.is_empty(),
             "an absent table is not a failure: it must produce no Err item at all: {errors:?}"
@@ -1282,7 +1341,9 @@ mod tests {
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert_eq!(records.len(), full.len() - fx::NETWORK_USAGE_ROWS);
         assert!(
-            records.iter().all(|r| field(r, "srum.table") == Some("PushNotification")),
+            records
+                .iter()
+                .all(|r| field(r, "srum.table") == Some("PushNotification")),
             "the remaining table must still be read"
         );
     }
@@ -1295,8 +1356,7 @@ mod tests {
             eprintln!("SKIP: fixture '{FIXTURE}' unavailable");
             return;
         };
-        let vfs =
-            InMemoryVirtualFileSystem::new().with_file(format!("{SRU_DIR}/SRUDB.dat"), bytes);
+        let vfs = InMemoryVirtualFileSystem::new().with_file(format!("{SRU_DIR}/SRUDB.dat"), bytes);
         let sources = sources(vfs, true);
         let items = run(&sources);
 
@@ -1304,7 +1364,10 @@ mod tests {
         assert!(
             !records.is_empty(),
             "the real SRUM fixture must yield records; errors: {:?}",
-            items.iter().filter_map(|i| i.as_ref().err()).collect::<Vec<_>>()
+            items
+                .iter()
+                .filter_map(|i| i.as_ref().err())
+                .collect::<Vec<_>>()
         );
         for record in &records {
             assert_eq!(

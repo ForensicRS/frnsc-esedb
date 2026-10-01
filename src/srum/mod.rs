@@ -106,7 +106,9 @@ impl SrumDatabase {
 
     /// Network session durations per app — table `{DD6636C4-…}`.
     pub fn network_connectivity(&self) -> ForensicResult<NetworkConnectivityIter<'_>> {
-        Ok(NetworkConnectivityIter::new(self.db.rows(NET_CONNECTIVITY_GUID)?))
+        Ok(NetworkConnectivityIter::new(
+            self.db.rows(NET_CONNECTIVITY_GUID)?,
+        ))
     }
 
     /// Battery state transitions — table `{FEE4E14F-…E37}`.
@@ -121,12 +123,16 @@ impl SrumDatabase {
 
     /// Per-app energy estimates in µWh — table `{7ACBBAA3-…}`.
     pub fn energy_estimator(&self) -> ForensicResult<EnergyEstimatorIter<'_>> {
-        Ok(EnergyEstimatorIter::new(self.db.rows(ENERGY_ESTIMATOR_GUID)?))
+        Ok(EnergyEstimatorIter::new(
+            self.db.rows(ENERGY_ESTIMATOR_GUID)?,
+        ))
     }
 
     /// Push notification events — table `{D10CA2FE-…FA86}`.
     pub fn push_notifications(&self) -> ForensicResult<PushNotificationIter<'_>> {
-        Ok(PushNotificationIter::new(self.db.rows(PUSH_NOTIFICATION_GUID)?))
+        Ok(PushNotificationIter::new(
+            self.db.rows(PUSH_NOTIFICATION_GUID)?,
+        ))
     }
 
     // -----------------------------------------------------------------------
