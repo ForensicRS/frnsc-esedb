@@ -20,6 +20,7 @@
 
 pub mod ese;
 pub mod srum;
+pub mod ual;
 
 /// Synthetic ESE databases built from the on-disk layout, for tests and readiness checks.
 /// Hidden from docs and not part of the stable API.

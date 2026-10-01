@@ -34,6 +34,7 @@
 //! tests over `artifacts/` stay exactly where they are.
 
 pub mod srum;
+pub mod ual;
 
 use std::collections::BTreeMap;
 
