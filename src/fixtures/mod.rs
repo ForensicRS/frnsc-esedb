@@ -660,6 +660,12 @@ const _: () = assert!(std::mem::size_of::<HeaderRpr>() <= PAGE_SIZE);
 /// caller reads are set; the rest stay zero, which is also what `Signature::from_buff` reads as a
 /// never-written signature and `LogTimestamp` as `Unset`.
 fn file_header() -> Vec<u8> {
+    file_header_with(PAGE_SIZE as u32, REVISION)
+}
+
+/// [`file_header`] for another page size and format revision, for tests of a single page (the
+/// rest of this module writes 4 KiB pages only).
+pub(crate) fn file_header_with(page_size: u32, revision: u32) -> Vec<u8> {
     let mut out = vec![0u8; PAGE_SIZE];
     // In bounds for every field by the assertion above.
     let put = |out: &mut Vec<u8>, offset: usize, value: u32| {
@@ -674,7 +680,7 @@ fn file_header() -> Vec<u8> {
     put(
         &mut out,
         std::mem::offset_of!(HeaderRpr, file_format_revision),
-        REVISION,
+        revision,
     );
     put(
         &mut out,
@@ -684,12 +690,12 @@ fn file_header() -> Vec<u8> {
     put(
         &mut out,
         std::mem::offset_of!(HeaderRpr, creation_file_format_revision),
-        REVISION,
+        revision,
     );
     put(
         &mut out,
         std::mem::offset_of!(HeaderRpr, page_size),
-        PAGE_SIZE as u32,
+        page_size,
     );
     // A clean shutdown with no required generations, so `requires_log_replay()` is false: a
     // fixture has no log set, and claiming it needs replay would be a lie about its own state.

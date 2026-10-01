@@ -7,7 +7,7 @@ use root::RootPage;
 
 use super::{
     header::Header,
-    tag::{Tag, TagData, TagReader},
+    tag::{Tag, TagData, TagReader, large_page_tags},
 };
 
 pub mod branch;
@@ -379,7 +379,7 @@ pub struct Page<'a> {
 }
 
 impl<'p> Page<'p> {
-    pub fn new(data: Cow<'p, [u8]>, page_number: u32, header: &Header) -> ForensicResult<Self> {
+    pub fn new(mut data: Cow<'p, [u8]>, page_number: u32, header: &Header) -> ForensicResult<Self> {
         let page_size = header.page_size as usize;
         if data.len() != page_size {
             return Err(ForensicError::invalid_format(
@@ -398,8 +398,8 @@ impl<'p> Page<'p> {
         let tag_table_fits = (page_header.header_size as usize)
             .checked_add((page_header.available_page_tag as usize).saturating_mul(4))
             .is_some_and(|end| end <= page_size);
-        let tags =
-            if !page_header.is_empty_flag() && page_header.available_page_tag > 1 && tag_table_fits
+        let mut tags =
+            if !page_header.is_empty_flag() && page_header.available_page_tag > 0 && tag_table_fits
             {
                 let mut tags = Vec::with_capacity(page_header.available_page_tag as usize);
                 let tag_reader = TagReader::new(header.page_size, header.file_format_revision);
@@ -426,6 +426,21 @@ impl<'p> Page<'p> {
             } else {
                 Vec::new()
             };
+        // On a 16 or 32 KiB page the tag flags are the top 3 bits of each value's first 16-bit
+        // word, which are not part of the value: move them into the tag and clear them, as
+        // libesedb does. Tag 0 (the page's common key) has no such word. Left in place, they read
+        // as a key size of 0x8000 or more, and every entry of the page failed its bounds check.
+        if large_page_tags(header.file_format_revision, header.page_size) {
+            let header_size = page_header.header_size as usize;
+            for tag in tags.iter_mut().skip(1) {
+                let at = header_size + tag.value_offset as usize + 1;
+                if tag.value_size >= 2 && at < data.len() {
+                    let bytes = data.to_mut();
+                    tag.tag_flags = bytes[at] >> 5;
+                    bytes[at] &= 0x1F;
+                }
+            }
+        }
 
         Ok(Self {
             header: page_header,
@@ -535,6 +550,17 @@ impl<'p> Page<'p> {
         }
     }
 
+    /// [`Self::dummy`] as a 32 KiB page of format revision 0x14, whose records use the large-page
+    /// layout.
+    #[cfg(test)]
+    pub fn dummy_large() -> Page<'static> {
+        let mut page = Self::dummy();
+        page.data = Cow::Owned(vec![0u8; 32_768]);
+        page.header.revision = 0x14;
+        page.header.header_size = 80;
+        page
+    }
+
     pub fn valid_page(&self) -> bool {
         if self.header.page_flags >= 0x340032 {
             return false;
@@ -567,7 +593,7 @@ mod tst {
     };
     use std::borrow::Cow;
 
-    use super::{Page, PageHeader};
+    use super::{Header, LEAF_PAGE_FLAG, Page, PageHeader, ROOT_PAGE_FLAG};
 
     /// Getting info from `esentutl.exe /ms .\artifacts\SystemIdentity.mdb /p1`
     #[test]
@@ -642,6 +668,62 @@ mod tst {
             }
             let _tree_page = page.process_page().unwrap();
         }
+    }
+
+    /// A 32 KiB page of format revision 0x14 holding tag 0 (the page's common key) and two
+    /// values, whose flags are the top 3 bits of their first 16-bit word, as Windows writes them
+    /// (`WebCacheV01.dat`).
+    fn large_page(first_words: [u16; 3]) -> (Vec<u8>, Header) {
+        const SIZE: usize = 32_768;
+        let header =
+            Header::from_buff(&crate::fixtures::file_header_with(SIZE as u32, 0x14)).unwrap();
+        let mut page = vec![0u8; SIZE];
+        page[34..36].copy_from_slice(&3u16.to_le_bytes());
+        page[36..40].copy_from_slice(&(ROOT_PAGE_FLAG | LEAF_PAGE_FLAG).to_le_bytes());
+        let mut offset = 0u16;
+        for (n, word) in first_words.into_iter().enumerate() {
+            let value: Vec<u8> = word.to_le_bytes().into_iter().chain([0xAA, 0xBB]).collect();
+            let at = 80 + offset as usize;
+            page[at..at + value.len()].copy_from_slice(&value);
+            let tag = SIZE - (n + 1) * 4;
+            page[tag..tag + 2].copy_from_slice(&(value.len() as u16).to_le_bytes());
+            page[tag + 2..tag + 4].copy_from_slice(&offset.to_le_bytes());
+            offset += value.len() as u16;
+        }
+        (page, header)
+    }
+
+    #[test]
+    fn a_large_page_keeps_its_tag_flags_in_the_value_and_they_are_moved_out() {
+        // Tag 1: common-key flag (0x4) over a key size of 12; tag 2: no flags, size 7. Tag 0's
+        // first word is key bytes, high bits and all.
+        let (bytes, header) = large_page([0x807F, (0x4 << 13) | 12, 7]);
+        let page = Page::new(Cow::Owned(bytes), 1, &header).unwrap();
+        assert_eq!(page.tags.len(), 3);
+        assert_eq!((page.tags[1].tag_flags, page.tags[2].tag_flags), (0x4, 0));
+        assert_eq!(
+            &page.get_tag_data(1).unwrap()[0..2],
+            &12u16.to_le_bytes(),
+            "the flags are not key size"
+        );
+        assert_eq!(&page.get_tag_data(2).unwrap()[0..2], &7u16.to_le_bytes());
+        assert_eq!(
+            &page.get_tag_data(0).unwrap()[0..2],
+            &0x807Fu16.to_le_bytes(),
+            "tag 0 is left alone"
+        );
+    }
+
+    #[test]
+    fn a_page_holding_only_its_header_tag_is_an_empty_tree_not_a_failure() {
+        let (mut bytes, header) = large_page([0x807F, 0, 0]);
+        bytes[34..36].copy_from_slice(&1u16.to_le_bytes());
+        let page = Page::new(Cow::Owned(bytes), 1, &header).unwrap();
+        assert_eq!(page.tags.len(), 1);
+        assert!(
+            page.process_page().is_ok(),
+            "an empty table's root page parses"
+        );
     }
 
     #[test]

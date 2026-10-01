@@ -1,6 +1,9 @@
 use forensic_rs::err::{ForensicError, ForensicResult};
 
-use crate::ese::{page::Page, tag::TagData};
+use crate::ese::{
+    page::Page,
+    tag::{TagData, large_page_tags},
+};
 
 /// Parsed data record from an ESE leaf page.
 #[derive(Debug, Clone)]
@@ -71,7 +74,7 @@ pub struct TaggedColumn<'a> {
 
 impl<'a> TableValueEntry<'a> {
     /// Parse a tagged-page data record.
-    pub fn new(_page: &'a Page<'_>, tag: TagData<'a>) -> ForensicResult<TableValueEntry<'a>> {
+    pub fn new(page: &'a Page<'_>, tag: TagData<'a>) -> ForensicResult<TableValueEntry<'a>> {
         let data = tag.data;
         if data.len() < 4 {
             return Err(ForensicError::invalid_format(
@@ -115,7 +118,10 @@ impl<'a> TableValueEntry<'a> {
         let var_data = &data[offsets_end..var_end];
 
         let tagged_columns = if var_end < data.len() {
-            Self::parse_tagged_columns(&data[var_end..])
+            Self::parse_tagged_columns(
+                &data[var_end..],
+                large_page_tags(page.header.revision, page.data.len() as u32),
+            )
         } else {
             Vec::new()
         };
@@ -133,15 +139,18 @@ impl<'a> TableValueEntry<'a> {
 
     /// Parse the tagged-column descriptor block.
     ///
-    /// The first descriptor's data-offset field (bits 13:0) equals the total
-    /// number of descriptors × 4, which is how we derive the count.
-    fn parse_tagged_columns(block: &'a [u8]) -> Vec<TaggedColumn<'a>> {
+    /// The first descriptor's data-offset field equals the total number of descriptors × 4,
+    /// which is how we derive the count. On 4 and 8 KiB pages the offset is bits 13:0 and bit 14
+    /// says the data starts with a data-type flags byte. On 16 and 32 KiB pages (`large`) the
+    /// offset is bits 14:0 and every value starts with that byte: bit 14 is part of the offset.
+    fn parse_tagged_columns(block: &'a [u8], large: bool) -> Vec<TaggedColumn<'a>> {
         if block.len() < 4 {
             return Vec::new();
         }
+        let offset_mask: u16 = if large { 0x7FFF } else { 0x3FFF };
         // Number of descriptors derived from the first descriptor's offset field.
         let first_offset_raw = u16::from_le_bytes([block[2], block[3]]);
-        let num_tags = ((first_offset_raw & 0x3FFF) as usize) / 4;
+        let num_tags = ((first_offset_raw & offset_mask) as usize) / 4;
         if num_tags == 0 || num_tags * 4 > block.len() {
             return Vec::new();
         }
@@ -153,15 +162,13 @@ impl<'a> TableValueEntry<'a> {
             }
             let col_id = u16::from_le_bytes([block[base], block[base + 1]]);
             let off_raw = u16::from_le_bytes([block[base + 2], block[base + 3]]);
-            // Bit 14: the data starts with a data-type flags byte. Low 14 bits: the data offset
-            // within the block.
-            let has_type_flags = off_raw & 0x4000 != 0;
-            let data_offset = (off_raw & 0x3FFF) as usize;
+            let has_type_flags = large || off_raw & 0x4000 != 0;
+            let data_offset = (off_raw & offset_mask) as usize;
 
             let data_end = if i + 1 < num_tags {
                 let next_off_raw =
                     u16::from_le_bytes([block[(i + 1) * 4 + 2], block[(i + 1) * 4 + 3]]);
-                (next_off_raw & 0x3FFF) as usize
+                (next_off_raw & offset_mask) as usize
             } else {
                 block.len()
             };
@@ -248,5 +255,26 @@ mod tst {
         assert_eq!(tagged[0].data, &[b'u', 0, b'1', 0]);
         assert_eq!((tagged[1].id, tagged[1].type_flags), (454, None));
         assert_eq!(tagged[1].data, &[0x3E, 0x00]);
+    }
+
+    /// On a 32 KiB page every tagged value starts with its flags byte, bit 14 of the descriptor
+    /// unset: shaped on a real `WebCacheV01.dat` `Containers` record (column 257, `Directory`).
+    /// The same bytes on a 4 KiB page have no flags byte.
+    #[test]
+    fn on_a_large_page_every_tagged_value_has_a_flags_byte() {
+        let mut data = vec![0x00, 0x7F, 0x04, 0x00];
+        data.extend([0x01, 0x01, 0x04, 0x00]); // column 257 at offset 4, bit 14 clear
+        data.extend([0x01, b'C', 0, b':', 0]);
+        let tag = make_tag(&data);
+        let large = crate::ese::page::Page::dummy_large();
+        let entry = TableValueEntry::new(&large, tag.clone()).unwrap();
+        let tagged = &entry.data.tagged_columns;
+        assert_eq!((tagged[0].id, tagged[0].type_flags), (257, Some(0x01)));
+        assert_eq!(tagged[0].data, &[b'C', 0, b':', 0]);
+
+        let small = crate::ese::page::Page::dummy();
+        let entry = TableValueEntry::new(&small, tag).unwrap();
+        assert_eq!(entry.data.tagged_columns[0].type_flags, None);
+        assert_eq!(entry.data.tagged_columns[0].data, &[0x01, b'C', 0, b':', 0]);
     }
 }
