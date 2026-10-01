@@ -112,9 +112,9 @@ fn column_field(value: &OwnedColumnValue) -> Option<forensic_rs::field::Field> {
         // in `OwnedColumnValue`'s own `Display` impl -- reuse it rather than
         // duplicate it here. `ambiguous_binary_type` is what keeps this from
         // being a silent type-flattening: see the module documentation.
-        OwnedColumnValue::GUID(_) | OwnedColumnValue::Binary(_) | OwnedColumnValue::LongBinary(_) => {
-            Field::Text(value.to_string().into())
-        }
+        OwnedColumnValue::GUID(_)
+        | OwnedColumnValue::Binary(_)
+        | OwnedColumnValue::LongBinary(_) => Field::Text(value.to_string().into()),
         OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => {
             Field::Text(crate::ese::column::bytes_to_string(b).into())
         }
@@ -182,15 +182,24 @@ pub fn export_recovered<W: Write + 'static, S: Write + 'static>(
         let id = source.mint(acquisition, recovered.recovery());
         let mut data = ForensicData::new(evidence_id, Artifact::Unknown, id);
 
-        data.insert(FIELD_TABLE.into(), forensic_rs::field::Field::Text(table.to_string().into()));
+        data.insert(
+            FIELD_TABLE.into(),
+            forensic_rs::field::Field::Text(table.to_string().into()),
+        );
         match locus {
             Locus::Record { page, slot } => {
                 data.insert(FIELD_PAGE.into(), forensic_rs::field::Field::U64(page));
-                data.insert(FIELD_SLOT.into(), forensic_rs::field::Field::U64(slot as u64));
+                data.insert(
+                    FIELD_SLOT.into(),
+                    forensic_rs::field::Field::U64(slot as u64),
+                );
             }
             Locus::PageOffset { page, offset } => {
                 data.insert(FIELD_PAGE.into(), forensic_rs::field::Field::U64(page));
-                data.insert(FIELD_OFFSET.into(), forensic_rs::field::Field::U64(offset as u64));
+                data.insert(
+                    FIELD_OFFSET.into(),
+                    forensic_rs::field::Field::U64(offset as u64),
+                );
             }
             Locus::RawOffset { offset } => {
                 data.insert(FIELD_OFFSET.into(), forensic_rs::field::Field::U64(offset));
@@ -200,7 +209,9 @@ pub fn export_recovered<W: Write + 'static, S: Write + 'static>(
             // match rather than let the address silently vanish from the
             // export.
             other => {
-                forensic_rs::debug!("ESE sidecar: unmodelled locus {other:?} emitted without address fields");
+                forensic_rs::debug!(
+                    "ESE sidecar: unmodelled locus {other:?} emitted without address fields"
+                );
             }
         }
         data.insert(
@@ -226,7 +237,10 @@ pub fn export_recovered<W: Write + 'static, S: Write + 'static>(
     }
 
     sink.finalize()?;
-    let summary = ExportSummary { written: sink.record_count(), dropped: sink.error_count() };
+    let summary = ExportSummary {
+        written: sink.record_count(),
+        dropped: sink.error_count(),
+    };
     let (records, sidecar) = sink.into_inner();
     Ok((records, sidecar, summary))
 }
@@ -243,11 +257,21 @@ pub fn export_recovered_to_files(
     table: &str,
     rows: &[RecoveredRow],
 ) -> ForensicResult<ExportSummary> {
-    let records = std::fs::File::create(records_path.as_ref())
-        .map_err(|e| ForensicError::io_error_with_source(e, "Cannot create recovery records file"))?;
-    let sidecar = std::fs::File::create(sidecar_path.as_ref())
-        .map_err(|e| ForensicError::io_error_with_source(e, "Cannot create recovery sidecar file"))?;
-    let (_, _, summary) = export_recovered(records, sidecar, evidence_id, source_key, acquisition, table, rows)?;
+    let records = std::fs::File::create(records_path.as_ref()).map_err(|e| {
+        ForensicError::io_error_with_source(e, "Cannot create recovery records file")
+    })?;
+    let sidecar = std::fs::File::create(sidecar_path.as_ref()).map_err(|e| {
+        ForensicError::io_error_with_source(e, "Cannot create recovery sidecar file")
+    })?;
+    let (_, _, summary) = export_recovered(
+        records,
+        sidecar,
+        evidence_id,
+        source_key,
+        acquisition,
+        table,
+        rows,
+    )?;
     Ok(summary)
 }
 
@@ -262,7 +286,10 @@ mod tst {
         vec![
             RecoveredRow::new(
                 Row::from_pairs(vec![
-                    ("Name".to_string(), OwnedColumnValue::Text(b"He said \"hi\"".to_vec())),
+                    (
+                        "Name".to_string(),
+                        OwnedColumnValue::Text(b"He said \"hi\"".to_vec()),
+                    ),
                     ("Count".to_string(), OwnedColumnValue::Long(42)),
                     ("Absent".to_string(), OwnedColumnValue::Nil),
                 ]),
@@ -288,13 +315,23 @@ mod tst {
             rows,
         )
         .unwrap();
-        (String::from_utf8(records).unwrap(), String::from_utf8(sidecar).unwrap(), summary)
+        (
+            String::from_utf8(records).unwrap(),
+            String::from_utf8(sidecar).unwrap(),
+            summary,
+        )
     }
 
     #[test]
     fn each_row_carries_its_address_and_a_real_provenance_index() {
         let (records, sidecar, summary) = export_to_vecs(&sample_rows());
-        assert_eq!(summary, ExportSummary { written: 2, dropped: 0 });
+        assert_eq!(
+            summary,
+            ExportSummary {
+                written: 2,
+                dropped: 0
+            }
+        );
 
         let lines: Vec<&str> = records.lines().collect();
         assert_eq!(lines.len(), 2, "one line per row, no manifest line");
@@ -339,9 +376,18 @@ mod tst {
         let row = RecoveredRow::new(
             Row::from_pairs(vec![
                 ("Id".to_string(), OwnedColumnValue::GUID([0x01; 16])),
-                ("Blob".to_string(), OwnedColumnValue::Binary(vec![0xde, 0xad, 0xbe, 0xef])),
-                ("Big".to_string(), OwnedColumnValue::LongBinary(vec![0xca, 0xfe])),
-                ("Label".to_string(), OwnedColumnValue::Text(b"plain string".to_vec())),
+                (
+                    "Blob".to_string(),
+                    OwnedColumnValue::Binary(vec![0xde, 0xad, 0xbe, 0xef]),
+                ),
+                (
+                    "Big".to_string(),
+                    OwnedColumnValue::LongBinary(vec![0xca, 0xfe]),
+                ),
+                (
+                    "Label".to_string(),
+                    OwnedColumnValue::Text(b"plain string".to_vec()),
+                ),
             ]),
             Recovery::DeletedMetadata,
             tagged_locus(1, 1),
@@ -370,7 +416,12 @@ mod tst {
 
         let key = SourceKey::Path("C:/db.dat".to_string());
         let tagged = EventId::new("host1", &key, tagged_locus(7, 3), PROJECTION_RECOVERED_ROW);
-        let carved = EventId::new("host1", &key, slack_locus(9, 0x4000), PROJECTION_RECOVERED_ROW);
+        let carved = EventId::new(
+            "host1",
+            &key,
+            slack_locus(9, 0x4000),
+            PROJECTION_RECOVERED_ROW,
+        );
         assert_ne!(tagged.as_u64(), carved.as_u64());
         assert_eq!(
             tagged.as_u64(),
@@ -381,7 +432,13 @@ mod tst {
     #[test]
     fn an_empty_export_still_writes_a_resolvable_side_table() {
         let (records, sidecar, summary) = export_to_vecs(&[]);
-        assert_eq!(summary, ExportSummary { written: 0, dropped: 0 });
+        assert_eq!(
+            summary,
+            ExportSummary {
+                written: 0,
+                dropped: 0
+            }
+        );
         assert!(records.is_empty());
         // finalize() must still have run: without the side table every
         // record line in a later append would be unreadable.

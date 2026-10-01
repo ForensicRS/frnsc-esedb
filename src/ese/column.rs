@@ -1,27 +1,27 @@
-use std::fmt;
 use forensic_rs::traits::db::ForensicColumnType;
 use forensic_rs::utils::time::ForensicTimestamp;
+use std::fmt;
 
 /// ESE column type identifiers as defined in the JET API specification.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
-    Nil           = 0x00,
-    Bit           = 0x01,
-    UnsignedByte  = 0x02,
-    Short         = 0x03,
-    Long          = 0x04,
-    Currency      = 0x05,
-    IEEESingle    = 0x06,
-    IEEEDouble    = 0x07,
-    DateTime      = 0x08,
-    Binary        = 0x09,
-    Text          = 0x0a,
-    LongBinary    = 0x0b,
-    LongText      = 0x0c,
-    UnsignedLong  = 0x0e,
-    LongLong      = 0x0f,
-    GUID          = 0x10,
+    Nil = 0x00,
+    Bit = 0x01,
+    UnsignedByte = 0x02,
+    Short = 0x03,
+    Long = 0x04,
+    Currency = 0x05,
+    IEEESingle = 0x06,
+    IEEEDouble = 0x07,
+    DateTime = 0x08,
+    Binary = 0x09,
+    Text = 0x0a,
+    LongBinary = 0x0b,
+    LongText = 0x0c,
+    UnsignedLong = 0x0e,
+    LongLong = 0x0f,
+    GUID = 0x10,
     UnsignedShort = 0x11,
 }
 
@@ -30,22 +30,22 @@ impl ColumnType {
     /// variable-length types (Binary, Text, LongBinary, LongText).
     pub fn fixed_size(self) -> Option<usize> {
         match self {
-            ColumnType::Nil           => Some(0),
-            ColumnType::Bit           => Some(1),
-            ColumnType::UnsignedByte  => Some(1),
-            ColumnType::Short         => Some(2),
-            ColumnType::Long          => Some(4),
-            ColumnType::Currency      => Some(8),
-            ColumnType::IEEESingle    => Some(4),
-            ColumnType::IEEEDouble    => Some(8),
-            ColumnType::DateTime      => Some(8),
-            ColumnType::Binary        => None,
-            ColumnType::Text          => None,
-            ColumnType::LongBinary    => None,
-            ColumnType::LongText      => None,
-            ColumnType::UnsignedLong  => Some(4),
-            ColumnType::LongLong      => Some(8),
-            ColumnType::GUID          => Some(16),
+            ColumnType::Nil => Some(0),
+            ColumnType::Bit => Some(1),
+            ColumnType::UnsignedByte => Some(1),
+            ColumnType::Short => Some(2),
+            ColumnType::Long => Some(4),
+            ColumnType::Currency => Some(8),
+            ColumnType::IEEESingle => Some(4),
+            ColumnType::IEEEDouble => Some(8),
+            ColumnType::DateTime => Some(8),
+            ColumnType::Binary => None,
+            ColumnType::Text => None,
+            ColumnType::LongBinary => None,
+            ColumnType::LongText => None,
+            ColumnType::UnsignedLong => Some(4),
+            ColumnType::LongLong => Some(8),
+            ColumnType::GUID => Some(16),
             ColumnType::UnsignedShort => Some(2),
         }
     }
@@ -69,7 +69,7 @@ impl ColumnType {
             0x0f => Some(ColumnType::LongLong),
             0x10 => Some(ColumnType::GUID),
             0x11 => Some(ColumnType::UnsignedShort),
-            _    => None,
+            _ => None,
         }
     }
 
@@ -80,22 +80,22 @@ impl ColumnType {
     /// natively.
     pub fn forensic_type(self) -> ForensicColumnType {
         match self {
-            ColumnType::Nil           => ForensicColumnType::Null,
-            ColumnType::Bit           => ForensicColumnType::Bool,
-            ColumnType::UnsignedByte  => ForensicColumnType::U8,
-            ColumnType::Short         => ForensicColumnType::I16,
-            ColumnType::Long          => ForensicColumnType::I32,
-            ColumnType::Currency      => ForensicColumnType::I64,
-            ColumnType::IEEESingle    => ForensicColumnType::F32,
-            ColumnType::IEEEDouble    => ForensicColumnType::F64,
-            ColumnType::DateTime      => ForensicColumnType::DateTime,
-            ColumnType::Binary        => ForensicColumnType::Binary,
-            ColumnType::Text          => ForensicColumnType::Text,
-            ColumnType::LongBinary    => ForensicColumnType::Binary,
-            ColumnType::LongText      => ForensicColumnType::Text,
-            ColumnType::UnsignedLong  => ForensicColumnType::U32,
-            ColumnType::LongLong      => ForensicColumnType::I64,
-            ColumnType::GUID          => ForensicColumnType::Guid,
+            ColumnType::Nil => ForensicColumnType::Null,
+            ColumnType::Bit => ForensicColumnType::Bool,
+            ColumnType::UnsignedByte => ForensicColumnType::U8,
+            ColumnType::Short => ForensicColumnType::I16,
+            ColumnType::Long => ForensicColumnType::I32,
+            ColumnType::Currency => ForensicColumnType::I64,
+            ColumnType::IEEESingle => ForensicColumnType::F32,
+            ColumnType::IEEEDouble => ForensicColumnType::F64,
+            ColumnType::DateTime => ForensicColumnType::DateTime,
+            ColumnType::Binary => ForensicColumnType::Binary,
+            ColumnType::Text => ForensicColumnType::Text,
+            ColumnType::LongBinary => ForensicColumnType::Binary,
+            ColumnType::LongText => ForensicColumnType::Text,
+            ColumnType::UnsignedLong => ForensicColumnType::U32,
+            ColumnType::LongLong => ForensicColumnType::I64,
+            ColumnType::GUID => ForensicColumnType::Guid,
             ColumnType::UnsignedShort => ForensicColumnType::U16,
         }
     }
@@ -132,14 +132,24 @@ impl<'a> ColumnValue<'a> {
     /// Decode a fixed-size column value from a raw byte slice.
     pub fn from_fixed(coltyp: ColumnType, data: &'a [u8]) -> Option<Self> {
         match coltyp {
-            ColumnType::Nil           => Some(ColumnValue::Nil),
-            ColumnType::Bit           => data.first().map(|&b| ColumnValue::Bit(b != 0)),
-            ColumnType::UnsignedByte  => data.first().map(|&b| ColumnValue::UnsignedByte(b)),
-            ColumnType::Short         => data.get(..2).map(|b| ColumnValue::Short(i16::from_le_bytes(b.try_into().unwrap()))),
-            ColumnType::Long          => data.get(..4).map(|b| ColumnValue::Long(i32::from_le_bytes(b.try_into().unwrap()))),
-            ColumnType::Currency      => data.get(..8).map(|b| ColumnValue::Currency(i64::from_le_bytes(b.try_into().unwrap()))),
-            ColumnType::IEEESingle    => data.get(..4).map(|b| ColumnValue::IEEESingle(f32::from_le_bytes(b.try_into().unwrap()))),
-            ColumnType::IEEEDouble    => data.get(..8).map(|b| ColumnValue::IEEEDouble(f64::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::Nil => Some(ColumnValue::Nil),
+            ColumnType::Bit => data.first().map(|&b| ColumnValue::Bit(b != 0)),
+            ColumnType::UnsignedByte => data.first().map(|&b| ColumnValue::UnsignedByte(b)),
+            ColumnType::Short => data
+                .get(..2)
+                .map(|b| ColumnValue::Short(i16::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::Long => data
+                .get(..4)
+                .map(|b| ColumnValue::Long(i32::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::Currency => data
+                .get(..8)
+                .map(|b| ColumnValue::Currency(i64::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::IEEESingle => data
+                .get(..4)
+                .map(|b| ColumnValue::IEEESingle(f32::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::IEEEDouble => data
+                .get(..8)
+                .map(|b| ColumnValue::IEEEDouble(f64::from_le_bytes(b.try_into().unwrap()))),
             // JET_coltypDateTime stores an 8-byte IEEE-754 double: an OLE
             // Automation date (days since 1899-12-30, per the JET/ESE
             // specification) — *not* a raw Win32 FILETIME integer. Verified
@@ -150,18 +160,27 @@ impl<'a> ColumnValue<'a> {
             // and until now unnoticed, decoder bug) yields year 16419. An
             // out-of-range double degrades to `None` (column reads as absent)
             // rather than fabricating an epoch substitute.
-            ColumnType::DateTime      => data.get(..8).and_then(|b| {
-                let ole_date = f64::from_le_bytes(b.try_into().unwrap());
-                ForensicTimestamp::try_from_ole_date(ole_date).ok()
-            }).map(ColumnValue::DateTime),
-            ColumnType::UnsignedLong  => data.get(..4).map(|b| ColumnValue::UnsignedLong(u32::from_le_bytes(b.try_into().unwrap()))),
-            ColumnType::LongLong      => data.get(..8).map(|b| ColumnValue::LongLong(i64::from_le_bytes(b.try_into().unwrap()))),
-            ColumnType::GUID          => data.get(..16).map(|b| {
+            ColumnType::DateTime => data
+                .get(..8)
+                .and_then(|b| {
+                    let ole_date = f64::from_le_bytes(b.try_into().unwrap());
+                    ForensicTimestamp::try_from_ole_date(ole_date).ok()
+                })
+                .map(ColumnValue::DateTime),
+            ColumnType::UnsignedLong => data
+                .get(..4)
+                .map(|b| ColumnValue::UnsignedLong(u32::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::LongLong => data
+                .get(..8)
+                .map(|b| ColumnValue::LongLong(i64::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::GUID => data.get(..16).map(|b| {
                 let mut arr = [0u8; 16];
                 arr.copy_from_slice(b);
                 ColumnValue::GUID(arr)
             }),
-            ColumnType::UnsignedShort => data.get(..2).map(|b| ColumnValue::UnsignedShort(u16::from_le_bytes(b.try_into().unwrap()))),
+            ColumnType::UnsignedShort => data
+                .get(..2)
+                .map(|b| ColumnValue::UnsignedShort(u16::from_le_bytes(b.try_into().unwrap()))),
             _ => None,
         }
     }
@@ -169,11 +188,11 @@ impl<'a> ColumnValue<'a> {
     /// Decode an inline variable-length column value.
     pub fn from_variable(coltyp: ColumnType, data: &'a [u8]) -> Self {
         match coltyp {
-            ColumnType::Text       => ColumnValue::Text(data),
-            ColumnType::Binary     => ColumnValue::Binary(data),
-            ColumnType::LongText   => ColumnValue::LongText(data.to_vec()),
+            ColumnType::Text => ColumnValue::Text(data),
+            ColumnType::Binary => ColumnValue::Binary(data),
+            ColumnType::LongText => ColumnValue::LongText(data.to_vec()),
             ColumnType::LongBinary => ColumnValue::LongBinary(data.to_vec()),
-            _                      => ColumnValue::Binary(data),
+            _ => ColumnValue::Binary(data),
         }
     }
 }
@@ -181,23 +200,23 @@ impl<'a> ColumnValue<'a> {
 impl fmt::Display for ColumnValue<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ColumnValue::Nil           => write!(f, "<nil>"),
-            ColumnValue::Bit(v)        => write!(f, "{v}"),
+            ColumnValue::Nil => write!(f, "<nil>"),
+            ColumnValue::Bit(v) => write!(f, "{v}"),
             ColumnValue::UnsignedByte(v) => write!(f, "{v}"),
-            ColumnValue::Short(v)      => write!(f, "{v}"),
-            ColumnValue::Long(v)       => write!(f, "{v}"),
-            ColumnValue::Currency(v)   => write!(f, "{v}"),
+            ColumnValue::Short(v) => write!(f, "{v}"),
+            ColumnValue::Long(v) => write!(f, "{v}"),
+            ColumnValue::Currency(v) => write!(f, "{v}"),
             ColumnValue::IEEESingle(v) => write!(f, "{v}"),
             ColumnValue::IEEEDouble(v) => write!(f, "{v}"),
-            ColumnValue::DateTime(v)   => write!(f, "{v}"),
-            ColumnValue::UnsignedLong(v)  => write!(f, "{v}"),
-            ColumnValue::LongLong(v)   => write!(f, "{v}"),
+            ColumnValue::DateTime(v) => write!(f, "{v}"),
+            ColumnValue::UnsignedLong(v) => write!(f, "{v}"),
+            ColumnValue::LongLong(v) => write!(f, "{v}"),
             ColumnValue::UnsignedShort(v) => write!(f, "{v}"),
-            ColumnValue::GUID(b)       => write!(f, "{}", format_guid(b)),
-            ColumnValue::Binary(b)     => write!(f, "{}", bytes_to_hex(b)),
-            ColumnValue::Text(b)       => write!(f, "{}", bytes_to_string(b)),
+            ColumnValue::GUID(b) => write!(f, "{}", format_guid(b)),
+            ColumnValue::Binary(b) => write!(f, "{}", bytes_to_hex(b)),
+            ColumnValue::Text(b) => write!(f, "{}", bytes_to_string(b)),
             ColumnValue::LongBinary(b) => write!(f, "{}", bytes_to_hex(b)),
-            ColumnValue::LongText(b)   => write!(f, "{}", bytes_to_string(b)),
+            ColumnValue::LongText(b) => write!(f, "{}", bytes_to_string(b)),
         }
     }
 }
@@ -289,7 +308,10 @@ impl TableSchema {
                 } else {
                     let off = match fixed_offsets.get(&col.id) {
                         Some(&o) => o,
-                        None => { result.push((col.name.clone(), ColumnValue::Nil)); continue; }
+                        None => {
+                            result.push((col.name.clone(), ColumnValue::Nil));
+                            continue;
+                        }
                     };
                     let sz = col.col_type.fixed_size().unwrap_or(0);
                     let end = off + sz;
@@ -338,10 +360,8 @@ impl TableSchema {
                     Some(tc) => {
                         // If this is a LongText/LongBinary column with a 4-byte LVID
                         // reference, resolve from the LV store when one is available.
-                        let is_lv_type = matches!(
-                            col.col_type,
-                            ColumnType::LongText | ColumnType::LongBinary
-                        );
+                        let is_lv_type =
+                            matches!(col.col_type, ColumnType::LongText | ColumnType::LongBinary);
                         if is_lv_type && tc.data.len() == 4 {
                             if let Some(store) = lv_store {
                                 let lvid = u32::from_le_bytes([
@@ -403,22 +423,22 @@ pub enum OwnedColumnValue {
 impl<'a> From<ColumnValue<'a>> for OwnedColumnValue {
     fn from(cv: ColumnValue<'a>) -> Self {
         match cv {
-            ColumnValue::Nil              => OwnedColumnValue::Nil,
-            ColumnValue::Bit(v)           => OwnedColumnValue::Bit(v),
-            ColumnValue::UnsignedByte(v)  => OwnedColumnValue::UnsignedByte(v),
-            ColumnValue::Short(v)         => OwnedColumnValue::Short(v),
-            ColumnValue::Long(v)          => OwnedColumnValue::Long(v),
-            ColumnValue::Currency(v)      => OwnedColumnValue::Currency(v),
-            ColumnValue::IEEESingle(v)    => OwnedColumnValue::IEEESingle(v),
-            ColumnValue::IEEEDouble(v)    => OwnedColumnValue::IEEEDouble(v),
-            ColumnValue::DateTime(v)      => OwnedColumnValue::DateTime(v),
-            ColumnValue::Binary(b)        => OwnedColumnValue::Binary(b.to_vec()),
-            ColumnValue::Text(b)          => OwnedColumnValue::Text(b.to_vec()),
-            ColumnValue::LongBinary(v)    => OwnedColumnValue::LongBinary(v),
-            ColumnValue::LongText(v)      => OwnedColumnValue::LongText(v),
-            ColumnValue::UnsignedLong(v)  => OwnedColumnValue::UnsignedLong(v),
-            ColumnValue::LongLong(v)      => OwnedColumnValue::LongLong(v),
-            ColumnValue::GUID(b)          => OwnedColumnValue::GUID(b),
+            ColumnValue::Nil => OwnedColumnValue::Nil,
+            ColumnValue::Bit(v) => OwnedColumnValue::Bit(v),
+            ColumnValue::UnsignedByte(v) => OwnedColumnValue::UnsignedByte(v),
+            ColumnValue::Short(v) => OwnedColumnValue::Short(v),
+            ColumnValue::Long(v) => OwnedColumnValue::Long(v),
+            ColumnValue::Currency(v) => OwnedColumnValue::Currency(v),
+            ColumnValue::IEEESingle(v) => OwnedColumnValue::IEEESingle(v),
+            ColumnValue::IEEEDouble(v) => OwnedColumnValue::IEEEDouble(v),
+            ColumnValue::DateTime(v) => OwnedColumnValue::DateTime(v),
+            ColumnValue::Binary(b) => OwnedColumnValue::Binary(b.to_vec()),
+            ColumnValue::Text(b) => OwnedColumnValue::Text(b.to_vec()),
+            ColumnValue::LongBinary(v) => OwnedColumnValue::LongBinary(v),
+            ColumnValue::LongText(v) => OwnedColumnValue::LongText(v),
+            ColumnValue::UnsignedLong(v) => OwnedColumnValue::UnsignedLong(v),
+            ColumnValue::LongLong(v) => OwnedColumnValue::LongLong(v),
+            ColumnValue::GUID(b) => OwnedColumnValue::GUID(b),
             ColumnValue::UnsignedShort(v) => OwnedColumnValue::UnsignedShort(v),
         }
     }
@@ -435,9 +455,7 @@ impl OwnedColumnValue {
     /// Returns `None` for all other types.
     pub fn as_string(&self) -> Option<String> {
         match self {
-            OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => {
-                Some(bytes_to_string(b))
-            }
+            OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => Some(bytes_to_string(b)),
             _ => None,
         }
     }
@@ -449,14 +467,14 @@ impl OwnedColumnValue {
     /// non-integer types.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            OwnedColumnValue::Bit(v)          => Some(*v as i64),
+            OwnedColumnValue::Bit(v) => Some(*v as i64),
             OwnedColumnValue::UnsignedByte(v) => Some(*v as i64),
-            OwnedColumnValue::Short(v)        => Some(*v as i64),
-            OwnedColumnValue::Long(v)         => Some(*v as i64),
-            OwnedColumnValue::Currency(v)     => Some(*v),
-            OwnedColumnValue::LongLong(v)     => Some(*v),
+            OwnedColumnValue::Short(v) => Some(*v as i64),
+            OwnedColumnValue::Long(v) => Some(*v as i64),
+            OwnedColumnValue::Currency(v) => Some(*v),
+            OwnedColumnValue::LongLong(v) => Some(*v),
             OwnedColumnValue::UnsignedLong(v) => Some(*v as i64),
-            OwnedColumnValue::UnsignedShort(v)=> Some(*v as i64),
+            OwnedColumnValue::UnsignedShort(v) => Some(*v as i64),
             _ => None,
         }
     }
@@ -508,23 +526,23 @@ impl OwnedColumnValue {
 impl fmt::Display for OwnedColumnValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OwnedColumnValue::Nil              => write!(f, "<nil>"),
-            OwnedColumnValue::Bit(v)           => write!(f, "{v}"),
-            OwnedColumnValue::UnsignedByte(v)  => write!(f, "{v}"),
-            OwnedColumnValue::Short(v)         => write!(f, "{v}"),
-            OwnedColumnValue::Long(v)          => write!(f, "{v}"),
-            OwnedColumnValue::Currency(v)      => write!(f, "{v}"),
-            OwnedColumnValue::IEEESingle(v)    => write!(f, "{v}"),
-            OwnedColumnValue::IEEEDouble(v)    => write!(f, "{v}"),
-            OwnedColumnValue::DateTime(v)      => write!(f, "{v}"),
-            OwnedColumnValue::UnsignedLong(v)  => write!(f, "{v}"),
-            OwnedColumnValue::LongLong(v)      => write!(f, "{v}"),
+            OwnedColumnValue::Nil => write!(f, "<nil>"),
+            OwnedColumnValue::Bit(v) => write!(f, "{v}"),
+            OwnedColumnValue::UnsignedByte(v) => write!(f, "{v}"),
+            OwnedColumnValue::Short(v) => write!(f, "{v}"),
+            OwnedColumnValue::Long(v) => write!(f, "{v}"),
+            OwnedColumnValue::Currency(v) => write!(f, "{v}"),
+            OwnedColumnValue::IEEESingle(v) => write!(f, "{v}"),
+            OwnedColumnValue::IEEEDouble(v) => write!(f, "{v}"),
+            OwnedColumnValue::DateTime(v) => write!(f, "{v}"),
+            OwnedColumnValue::UnsignedLong(v) => write!(f, "{v}"),
+            OwnedColumnValue::LongLong(v) => write!(f, "{v}"),
             OwnedColumnValue::UnsignedShort(v) => write!(f, "{v}"),
-            OwnedColumnValue::GUID(b)          => write!(f, "{}", format_guid(b)),
-            OwnedColumnValue::Binary(b)        => write!(f, "{}", bytes_to_hex(b)),
-            OwnedColumnValue::Text(b)          => write!(f, "{}", bytes_to_string(b)),
-            OwnedColumnValue::LongBinary(b)    => write!(f, "{}", bytes_to_hex(b)),
-            OwnedColumnValue::LongText(b)      => write!(f, "{}", bytes_to_string(b)),
+            OwnedColumnValue::GUID(b) => write!(f, "{}", format_guid(b)),
+            OwnedColumnValue::Binary(b) => write!(f, "{}", bytes_to_hex(b)),
+            OwnedColumnValue::Text(b) => write!(f, "{}", bytes_to_string(b)),
+            OwnedColumnValue::LongBinary(b) => write!(f, "{}", bytes_to_hex(b)),
+            OwnedColumnValue::LongText(b) => write!(f, "{}", bytes_to_string(b)),
         }
     }
 }
@@ -555,18 +573,33 @@ fn is_likely_utf16le(bytes: &[u8]) -> bool {
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 fn format_guid(b: &[u8; 16]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-\
          {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[3], b[2], b[1], b[0],
-        b[5], b[4],
-        b[7], b[6],
-        b[8], b[9],
-        b[10], b[11], b[12], b[13], b[14], b[15]
+        b[3],
+        b[2],
+        b[1],
+        b[0],
+        b[5],
+        b[4],
+        b[7],
+        b[6],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -605,29 +638,31 @@ mod tst {
 
     #[test]
     fn fixed_sizes_are_correct() {
-        assert_eq!(Some(0),  ColumnType::Nil.fixed_size());
-        assert_eq!(Some(1),  ColumnType::Bit.fixed_size());
-        assert_eq!(Some(1),  ColumnType::UnsignedByte.fixed_size());
-        assert_eq!(Some(2),  ColumnType::Short.fixed_size());
-        assert_eq!(Some(4),  ColumnType::Long.fixed_size());
-        assert_eq!(Some(8),  ColumnType::Currency.fixed_size());
-        assert_eq!(Some(4),  ColumnType::IEEESingle.fixed_size());
-        assert_eq!(Some(8),  ColumnType::IEEEDouble.fixed_size());
-        assert_eq!(Some(8),  ColumnType::DateTime.fixed_size());
-        assert_eq!(None,     ColumnType::Binary.fixed_size());
-        assert_eq!(None,     ColumnType::Text.fixed_size());
-        assert_eq!(None,     ColumnType::LongBinary.fixed_size());
-        assert_eq!(None,     ColumnType::LongText.fixed_size());
-        assert_eq!(Some(4),  ColumnType::UnsignedLong.fixed_size());
-        assert_eq!(Some(8),  ColumnType::LongLong.fixed_size());
+        assert_eq!(Some(0), ColumnType::Nil.fixed_size());
+        assert_eq!(Some(1), ColumnType::Bit.fixed_size());
+        assert_eq!(Some(1), ColumnType::UnsignedByte.fixed_size());
+        assert_eq!(Some(2), ColumnType::Short.fixed_size());
+        assert_eq!(Some(4), ColumnType::Long.fixed_size());
+        assert_eq!(Some(8), ColumnType::Currency.fixed_size());
+        assert_eq!(Some(4), ColumnType::IEEESingle.fixed_size());
+        assert_eq!(Some(8), ColumnType::IEEEDouble.fixed_size());
+        assert_eq!(Some(8), ColumnType::DateTime.fixed_size());
+        assert_eq!(None, ColumnType::Binary.fixed_size());
+        assert_eq!(None, ColumnType::Text.fixed_size());
+        assert_eq!(None, ColumnType::LongBinary.fixed_size());
+        assert_eq!(None, ColumnType::LongText.fixed_size());
+        assert_eq!(Some(4), ColumnType::UnsignedLong.fixed_size());
+        assert_eq!(Some(8), ColumnType::LongLong.fixed_size());
         assert_eq!(Some(16), ColumnType::GUID.fixed_size());
-        assert_eq!(Some(2),  ColumnType::UnsignedShort.fixed_size());
+        assert_eq!(Some(2), ColumnType::UnsignedShort.fixed_size());
     }
 
     #[test]
     fn from_u8_roundtrip() {
-        for v in [0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                  0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11] {
+        for v in [
+            0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e,
+            0x0f, 0x10, 0x11,
+        ] {
             assert!(ColumnType::from_u8(v).is_some(), "missing {v:#04x}");
         }
         assert!(ColumnType::from_u8(0x0d).is_none()); // SLV reserved

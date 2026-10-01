@@ -45,7 +45,12 @@ impl RecoverRows for EseDb {
     fn recovered_rows(&self, table: &str) -> ForensicResult<Box<dyn ForensicRows + '_>> {
         let columns = EseDb::table(self, table)?.columns();
         let (rows, stats) = crate::ese::recovery::defunct::recover_defunct_rows(self, table)?;
-        Ok(Box::new(RecoveredEseRows::new(rows, columns, Recovery::DeletedMetadata, stats)))
+        Ok(Box::new(RecoveredEseRows::new(
+            rows,
+            columns,
+            Recovery::DeletedMetadata,
+            stats,
+        )))
     }
 
     /// Candidate rows found in a live page's unallocated slack. See
@@ -62,7 +67,12 @@ impl RecoverRows for EseDb {
     fn slack_rows(&self, table: &str) -> ForensicResult<Box<dyn ForensicRows + '_>> {
         let columns = EseDb::table(self, table)?.columns();
         let (rows, stats) = crate::ese::recovery::slack::recover_slack_rows(self, table)?;
-        Ok(Box::new(RecoveredEseRows::new(rows, columns, Recovery::Slack, stats)))
+        Ok(Box::new(RecoveredEseRows::new(
+            rows,
+            columns,
+            Recovery::Slack,
+            stats,
+        )))
     }
 }
 
@@ -124,11 +134,17 @@ impl<'db> ForensicRows for EseRows<'db> {
 
     fn read_ref(&self, i: usize) -> ForensicResult<ForensicValueRef<'_>> {
         let row = self.current.as_ref().ok_or_else(|| {
-            forensic_rs::err::ForensicError::missing_data("row", "call next() before read_ref()".into())
+            forensic_rs::err::ForensicError::missing_data(
+                "row",
+                "call next() before read_ref()".into(),
+            )
         })?;
         let col_type = self.columns.get(i).map(|c| c.col_type);
         let value = row.get_by_index(i).ok_or_else(|| {
-            forensic_rs::err::ForensicError::missing_data("column", "column index out of range".into())
+            forensic_rs::err::ForensicError::missing_data(
+                "column",
+                "column index out of range".into(),
+            )
         })?;
         Ok(to_value_ref(value, col_type))
     }
@@ -220,7 +236,13 @@ impl<'db> RecoveredEseRows<'db> {
         recovery: Recovery,
         stats: crate::ese::recovery::RecoveryStats,
     ) -> Self {
-        Self { columns, rows: rows.into_iter(), recovery, stats, current: None }
+        Self {
+            columns,
+            rows: rows.into_iter(),
+            recovery,
+            stats,
+            current: None,
+        }
     }
 }
 
@@ -251,11 +273,17 @@ impl<'db> ForensicRows for RecoveredEseRows<'db> {
 
     fn read_ref(&self, i: usize) -> ForensicResult<ForensicValueRef<'_>> {
         let recovered = self.current.as_ref().ok_or_else(|| {
-            forensic_rs::err::ForensicError::missing_data("row", "call next() before read_ref()".into())
+            forensic_rs::err::ForensicError::missing_data(
+                "row",
+                "call next() before read_ref()".into(),
+            )
         })?;
         let col_type = self.columns.get(i).map(|c| c.col_type);
         let value = recovered.value().get_by_index(i).ok_or_else(|| {
-            forensic_rs::err::ForensicError::missing_data("column", "column index out of range".into())
+            forensic_rs::err::ForensicError::missing_data(
+                "column",
+                "column index out of range".into(),
+            )
         })?;
         Ok(to_value_ref(value, col_type))
     }
