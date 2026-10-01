@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use crate::RowIter;
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // AppEntry — what an app ID resolves to
@@ -31,8 +31,7 @@ impl AppEntry {
             // "!!msedge.exe!2024/05/01:22:21:50!3f2312!" →
             // ["", "", "msedge.exe", "2024/05/01:22:21:50", "3f2312", ""]
             if parts.len() >= 5 {
-                let id =
-                    u64::from_str_radix(parts[4].trim_end_matches('\0'), 16).unwrap_or(0);
+                let id = u64::from_str_radix(parts[4].trim_end_matches('\0'), 16).unwrap_or(0);
                 return AppEntry::Temporal {
                     name: parts[2].to_owned(),
                     timestamp: parts[3].to_owned(),
@@ -49,10 +48,7 @@ impl AppEntry {
     /// Returns the executable name regardless of variant.
     pub fn name(&self) -> &str {
         match self {
-            AppEntry::Path(p) => p
-                .rsplit('\\')
-                .next()
-                .unwrap_or(p.as_str()),
+            AppEntry::Path(p) => p.rsplit('\\').next().unwrap_or(p.as_str()),
             AppEntry::Temporal { name, .. } => name.as_str(),
             AppEntry::StoreApp(s) => s.as_str(),
         }
@@ -63,7 +59,11 @@ impl std::fmt::Display for AppEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AppEntry::Path(p) => write!(f, "{p}"),
-            AppEntry::Temporal { name, timestamp, id } => {
+            AppEntry::Temporal {
+                name,
+                timestamp,
+                id,
+            } => {
                 write!(f, "{name} [{timestamp}] ({id:#x})")
             }
             AppEntry::StoreApp(s) => write!(f, "{s}"),
@@ -77,8 +77,8 @@ impl std::fmt::Display for AppEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdType {
-    App,         // 0-2: Win32 path, temporal, store variant
-    User,        // 3: binary Windows SID
+    App,  // 0-2: Win32 path, temporal, store variant
+    User, // 3: binary Windows SID
     Unknown(i64),
 }
 
@@ -138,8 +138,7 @@ impl SrumIdIndex {
                     index.app.insert(id, AppEntry::parse(s));
                 }
                 IdType::User => {
-                    let sid = parse_sid(data)
-                        .unwrap_or_else(|| format!("<invalid SID: {data:?}>"));
+                    let sid = parse_sid(data).unwrap_or_else(|| format!("<invalid SID: {data:?}>"));
                     index.user.insert(id, sid);
                 }
                 IdType::Unknown(_) => {} // forward-compat: ignore gracefully
@@ -205,8 +204,7 @@ pub(crate) fn parse_sid(data: &[u8]) -> Option<String> {
     let mut sid = format!("S-{revision}-{authority}");
     for i in 0..sub_count {
         let off = 8 + i * 4;
-        let sub =
-            u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        let sub = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
         sid.push('-');
         sid.push_str(&sub.to_string());
     }
@@ -223,7 +221,11 @@ mod tests {
     fn parse_temporal_entry() {
         let s = "!!msedge.exe!2024/05/01:22:21:50!3f2312!".to_owned();
         match AppEntry::parse(s) {
-            AppEntry::Temporal { name, timestamp, id } => {
+            AppEntry::Temporal {
+                name,
+                timestamp,
+                id,
+            } => {
                 assert_eq!(name, "msedge.exe");
                 assert_eq!(timestamp, "2024/05/01:22:21:50");
                 assert_eq!(id, 0x3f2312);
@@ -268,7 +270,10 @@ mod tests {
 
     #[test]
     fn parse_empty_string_is_store_app() {
-        assert!(matches!(AppEntry::parse(String::new()), AppEntry::StoreApp(_)));
+        assert!(matches!(
+            AppEntry::parse(String::new()),
+            AppEntry::StoreApp(_)
+        ));
     }
 
     // ── AppEntry::name ───────────────────────────────────────────────────
@@ -357,7 +362,10 @@ mod tests {
         for sub in &[21u32, 100, 200, 300, 1001] {
             data.extend_from_slice(&sub.to_le_bytes());
         }
-        assert_eq!(parse_sid(&data), Some("S-1-5-21-100-200-300-1001".to_owned()));
+        assert_eq!(
+            parse_sid(&data),
+            Some("S-1-5-21-100-200-300-1001".to_owned())
+        );
     }
 
     #[test]
@@ -378,10 +386,7 @@ mod tests {
     #[test]
     fn parse_sid_truncated_sub_authorities() {
         // Claims 2 sub-authorities but only has bytes for 1
-        let mut data = vec![
-            0x01, 0x02,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
-        ];
+        let mut data = vec![0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05];
         data.extend_from_slice(&21u32.to_le_bytes());
         // Missing second sub-authority bytes → None
         assert_eq!(parse_sid(&data), None);
@@ -399,7 +404,8 @@ mod tests {
     #[test]
     fn logon_id_returns_none_for_non_logon_sid() {
         let mut idx = SrumIdIndex::default();
-        idx.user.insert(7, "S-1-5-21-3623811015-3361044348-30300820-1013".to_owned());
+        idx.user
+            .insert(7, "S-1-5-21-3623811015-3361044348-30300820-1013".to_owned());
         assert_eq!(idx.logon_id_for_user(7), None);
     }
 

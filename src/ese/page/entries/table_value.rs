@@ -68,7 +68,8 @@ impl<'a> TableValueEntry<'a> {
     pub fn new(_page: &'a Page<'_>, tag: TagData<'a>) -> ForensicResult<TableValueEntry<'a>> {
         let data = tag.data;
         if data.len() < 4 {
-            return Err(ForensicError::invalid_format("ESE", 
+            return Err(ForensicError::invalid_format(
+                "ESE",
                 "TableValueEntry must be at least 4 bytes",
             ));
         }
@@ -95,7 +96,8 @@ impl<'a> TableValueEntry<'a> {
         let var_offsets_start = variable_data_offset.saturating_sub(num_var * 2);
 
         if variable_data_offset > data.len() {
-            return Err(ForensicError::invalid_format("ESE", 
+            return Err(ForensicError::invalid_format(
+                "ESE",
                 "TableValueEntry: variable_data_offset exceeds record length",
             ));
         }
@@ -106,7 +108,8 @@ impl<'a> TableValueEntry<'a> {
         let pre_tagged_end = var_offsets_start.max(pre_tagged_start).min(data.len());
         let pre_tagged_data = &data[pre_tagged_start..pre_tagged_end];
 
-        let var_column_offsets = &data[var_offsets_start.min(data.len())..variable_data_offset.min(data.len())];
+        let var_column_offsets =
+            &data[var_offsets_start.min(data.len())..variable_data_offset.min(data.len())];
 
         let raw_overflow = if variable_data_offset < data.len() {
             &data[variable_data_offset..]
@@ -158,7 +161,8 @@ impl<'a> TableValueEntry<'a> {
             let data_offset = (off_raw & 0x3FFF) as usize;
 
             let data_end = if i + 1 < num_tags {
-                let next_off_raw = u16::from_le_bytes([block[(i + 1) * 4 + 2], block[(i + 1) * 4 + 3]]);
+                let next_off_raw =
+                    u16::from_le_bytes([block[(i + 1) * 4 + 2], block[(i + 1) * 4 + 3]]);
                 (next_off_raw & 0x3FFF) as usize
             } else {
                 block.len()
