@@ -29,14 +29,14 @@ use forensic_rs::err::ForensicResult;
 
 use crate::ese::column::TableSchema;
 use crate::ese::db::EseDb;
+use crate::ese::page::TreePage;
 use crate::ese::page::entries::PageEntry;
 use crate::ese::page::leaf::LeafPageEntry;
-use crate::ese::page::TreePage;
 use crate::ese::tag::TAG_DEFUNCT;
 use crate::ese::tree::TreeWalker;
 
 use super::validate::decode_and_admit;
-use super::{tagged_locus, RecoveredRow, RecoveryStats};
+use super::{RecoveredRow, RecoveryStats, tagged_locus};
 
 /// Walk `table`'s data B-tree looking for tags marked [`TAG_DEFUNCT`], and
 /// decode every one that survives the admission gate described in this
@@ -50,11 +50,16 @@ use super::{tagged_locus, RecoveredRow, RecoveryStats};
 /// a connection the bytes do not actually support. Reporting `Nil` here is
 /// the "report less, never guess" policy this crate uses elsewhere (see
 /// `AGENTS.md`'s note on `LongValueStore`'s gap-detection).
-pub fn recover_defunct_rows(db: &EseDb, table: &str) -> ForensicResult<(Vec<RecoveredRow>, RecoveryStats)> {
-    let def = db
-        .catalog()
-        .table(table)
-        .ok_or_else(|| forensic_rs::err::ForensicError::missing_data("table", "table not found in ESE database".into()))?;
+pub fn recover_defunct_rows(
+    db: &EseDb,
+    table: &str,
+) -> ForensicResult<(Vec<RecoveredRow>, RecoveryStats)> {
+    let def = db.catalog().table(table).ok_or_else(|| {
+        forensic_rs::err::ForensicError::missing_data(
+            "table",
+            "table not found in ESE database".into(),
+        )
+    })?;
     let schema = def.schema();
     let fdp_page = def.fdp_page;
 
@@ -127,7 +132,7 @@ mod tst {
     use crate::ese::column::{ColumnType, OwnedColumnValue};
     use crate::ese::db::EseDb;
     use crate::ese::page::Page;
-    use crate::ese::tag::{Tag, TAG_COMMON_KEY};
+    use crate::ese::tag::{TAG_COMMON_KEY, Tag};
 
     /// Build a dummy page whose tag 1 carries `tag_data` with `tag_flags`.
     /// Mirrors `LeafPageEntry`'s own test helper (`leaf.rs`) -- kept as a
@@ -140,8 +145,16 @@ mod tst {
         buf.extend_from_slice(tag_data);
         page.data = std::borrow::Cow::Owned(buf);
         page.tags = vec![
-            Tag { value_offset: 0, tag_flags: 0, value_size: 0 },
-            Tag { value_offset: 0, tag_flags, value_size: tag_data.len() as u16 },
+            Tag {
+                value_offset: 0,
+                tag_flags: 0,
+                value_size: 0,
+            },
+            Tag {
+                value_offset: 0,
+                tag_flags,
+                value_size: tag_data.len() as u16,
+            },
         ];
         page
     }
@@ -175,15 +188,32 @@ mod tst {
     fn synthetic_defunct_tag_is_recovered_with_correct_provenance() {
         let tag_data = minimal_record_tag_data();
         let page = make_page(&tag_data, TAG_DEFUNCT);
-        assert_ne!(page.tags[1].tag_flags & TAG_DEFUNCT, 0, "sanity: tag really is marked defunct");
-        assert_eq!(page.tags[1].tag_flags & TAG_COMMON_KEY, 0, "sanity: no common-key flag set");
+        assert_ne!(
+            page.tags[1].tag_flags & TAG_DEFUNCT,
+            0,
+            "sanity: tag really is marked defunct"
+        );
+        assert_eq!(
+            page.tags[1].tag_flags & TAG_COMMON_KEY,
+            0,
+            "sanity: no common-key flag set"
+        );
 
         let schema = one_fixed_long_column_schema();
-        let recovered = recover_one(&page, 1, &schema).expect("a valid defunct record must be recovered");
+        let recovered =
+            recover_one(&page, 1, &schema).expect("a valid defunct record must be recovered");
 
-        assert_eq!(recovered.recovery(), forensic_rs::provenance::Recovery::DeletedMetadata);
+        assert_eq!(
+            recovered.recovery(),
+            forensic_rs::provenance::Recovery::DeletedMetadata
+        );
         assert_eq!(recovered.locus(), tagged_locus(page.page_number, 1));
-        assert!(recovered.value().iter().any(|(_, v)| !matches!(v, OwnedColumnValue::Nil)));
+        assert!(
+            recovered
+                .value()
+                .iter()
+                .any(|(_, v)| !matches!(v, OwnedColumnValue::Nil))
+        );
     }
 
     #[test]
@@ -262,6 +292,3 @@ mod tst {
         assert_eq!(total_recovered, 0);
     }
 }
-
-
-

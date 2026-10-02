@@ -88,7 +88,10 @@ fn app_resource_usage_iterates() {
     let Some(db) = open_db() else { return };
     let iter = db.app_resource_usage().expect("table not found");
     let records: Vec<_> = iter.collect();
-    assert!(!records.is_empty(), "expected at least one AppResourceUsage record");
+    assert!(
+        !records.is_empty(),
+        "expected at least one AppResourceUsage record"
+    );
     let first = &records[0];
     assert!(first.auto_inc_id > 0);
     assert!(first.timestamp.to_win_filetime().unwrap() > 0);
@@ -107,7 +110,10 @@ fn app_timeline_iterates() {
     let Some(db) = open_db() else { return };
     let iter = db.app_timeline().expect("table not found");
     let records: Vec<_> = iter.collect();
-    assert!(!records.is_empty(), "expected at least one AppTimeline record");
+    assert!(
+        !records.is_empty(),
+        "expected at least one AppTimeline record"
+    );
     for r in &records {
         assert!(r.auto_inc_id > 0);
         // Bitmap fields, when present, must be non-empty
@@ -124,14 +130,20 @@ fn network_usage_iterates() {
     let Some(db) = open_db() else { return };
     let iter = db.network_usage().expect("table not found");
     let records: Vec<_> = iter.collect();
-    assert!(!records.is_empty(), "expected at least one NetworkUsage record");
+    assert!(
+        !records.is_empty(),
+        "expected at least one NetworkUsage record"
+    );
     let first = &records[0];
     assert!(first.auto_inc_id > 0);
     // At least one record should have non-None bytes_sent or bytes_received
-    let has_traffic = records.iter().any(|r| {
-        r.bytes_sent.is_some() || r.bytes_received.is_some()
-    });
-    assert!(has_traffic, "expected at least one record with traffic data");
+    let has_traffic = records
+        .iter()
+        .any(|r| r.bytes_sent.is_some() || r.bytes_received.is_some());
+    assert!(
+        has_traffic,
+        "expected at least one record with traffic data"
+    );
 }
 
 // ── Network Connectivity ──────────────────────────────────────────────────────
@@ -141,9 +153,15 @@ fn network_connectivity_iterates() {
     let Some(db) = open_db() else { return };
     let iter = db.network_connectivity().expect("table not found");
     let records: Vec<_> = iter.collect();
-    assert!(!records.is_empty(), "expected at least one NetworkConnectivity record");
+    assert!(
+        !records.is_empty(),
+        "expected at least one NetworkConnectivity record"
+    );
     let has_connected_time = records.iter().any(|r| r.connected_time.is_some());
-    assert!(has_connected_time, "expected at least one record with connected_time");
+    assert!(
+        has_connected_time,
+        "expected at least one record with connected_time"
+    );
 }
 
 // ── Energy Usage ──────────────────────────────────────────────────────────────
@@ -166,7 +184,10 @@ fn energy_usage_lt_iterates() {
     let Some(db) = open_db() else { return };
     let iter = db.energy_usage_lt().expect("table not found");
     let records: Vec<_> = iter.collect();
-    assert!(!records.is_empty(), "expected at least one EnergyUsageLt record");
+    assert!(
+        !records.is_empty(),
+        "expected at least one EnergyUsageLt record"
+    );
     for r in &records {
         assert!(r.auto_inc_id > 0);
     }
@@ -204,7 +225,11 @@ fn push_notifications_does_not_panic() {
 #[test]
 fn timeline_with_all_sorted() {
     let Some(db) = open_db() else { return };
-    let events = db.timeline().with_all().sorted().expect("timeline build should succeed");
+    let events = db
+        .timeline()
+        .with_all()
+        .sorted()
+        .expect("timeline build should succeed");
     assert!(!events.is_empty(), "expected at least one timeline event");
     // Verify ascending order
     for window in events.windows(2) {
@@ -228,9 +253,7 @@ fn timeline_selective_flags() {
     for event in &events {
         match event {
             TimelineEvent::AppResource(_) | TimelineEvent::NetworkUsage(_) => {}
-            other => panic!(
-                "unexpected event variant in selective timeline: {other:?}"
-            ),
+            other => panic!("unexpected event variant in selective timeline: {other:?}"),
         }
     }
     // Should still have events (both tables are known to be populated)
@@ -241,7 +264,12 @@ fn timeline_selective_flags() {
 #[test]
 fn timeline_lazy_iter() {
     let Some(db) = open_db() else { return };
-    let count = db.timeline().with_all().iter().expect("timeline iter should succeed").count();
+    let count = db
+        .timeline()
+        .with_all()
+        .iter()
+        .expect("timeline iter should succeed")
+        .count();
     assert!(count > 0, "lazy timeline iterator yielded zero events");
 }
 
@@ -250,7 +278,11 @@ fn timeline_lazy_iter() {
 #[test]
 fn timeline_events_mostly_resolvable() {
     let Some(db) = open_db() else { return };
-    let events = db.timeline().with_all().sorted().expect("timeline build should succeed");
+    let events = db
+        .timeline()
+        .with_all()
+        .sorted()
+        .expect("timeline build should succeed");
     let total = events.len();
     let resolved = events
         .iter()
@@ -271,7 +303,11 @@ fn timeline_events_mostly_resolvable() {
 fn volume_autodetect_from_fixture() {
     let Some(db) = open_db() else { return };
     use frnsc_esedb::srum::AppEntry;
-    let has_paths = db.index.app.values().any(|e| matches!(e, AppEntry::Path(_)));
+    let has_paths = db
+        .index
+        .app
+        .values()
+        .any(|e| matches!(e, AppEntry::Path(_)));
     if has_paths {
         let vm = VolumeMap::autodetect(&db.index);
         // autodetect should find at least one \Device\HarddiskVolume → "C:" mapping

@@ -25,7 +25,9 @@ fn main() {
     let key_refs: Vec<&str> = key_columns.iter().map(|s| s.as_str()).collect();
 
     let db = EseDb::open(&path).expect("failed to open ESE database");
-    let report = db.row_history(&table, &key_refs).expect("row_history failed");
+    let report = db
+        .row_history(&table, &key_refs)
+        .expect("row_history failed");
     let histories = report.histories;
 
     let disputed = histories.iter().filter(|h| h.is_disputed()).count();
@@ -53,12 +55,21 @@ fn main() {
     if report.skipped_without_key.total() > 0 {
         println!(
             "  skipped for lacking a key value: {} live, {} defunct, {} slack",
-            report.skipped_without_key.live, report.skipped_without_key.defunct, report.skipped_without_key.slack,
+            report.skipped_without_key.live,
+            report.skipped_without_key.defunct,
+            report.skipped_without_key.slack,
         );
     }
 
-    for h in histories.iter().filter(|h| h.versions.len() > 1 || h.is_disputed()) {
-        println!("\nkey {:?}{}", h.key, if h.is_disputed() { " (DISPUTED)" } else { "" });
+    for h in histories
+        .iter()
+        .filter(|h| h.versions.len() > 1 || h.is_disputed())
+    {
+        println!(
+            "\nkey {:?}{}",
+            h.key,
+            if h.is_disputed() { " (DISPUTED)" } else { "" }
+        );
         for v in &h.versions {
             println!("  [{:?} @ {:?}]", v.recovery(), v.locus());
         }

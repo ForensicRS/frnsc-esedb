@@ -44,7 +44,7 @@ use crate::ese::tag::TagData;
 use crate::ese::tree::TreeWalker;
 
 use super::validate::decode_and_admit;
-use super::{slack_locus, RecoveredRow, RecoveryStats};
+use super::{RecoveredRow, RecoveryStats, slack_locus};
 
 /// A slack candidate must decode at least this many non-null columns to be
 /// admitted -- see the module documentation for why this is stricter than
@@ -59,11 +59,16 @@ const MIN_CANDIDATE_BYTES: usize = 8;
 
 /// Walk `table`'s data B-tree looking for candidate records in each live
 /// leaf page's unallocated slack region.
-pub fn recover_slack_rows(db: &EseDb, table: &str) -> ForensicResult<(Vec<RecoveredRow>, RecoveryStats)> {
-    let def = db
-        .catalog()
-        .table(table)
-        .ok_or_else(|| forensic_rs::err::ForensicError::missing_data("table", "table not found in ESE database".into()))?;
+pub fn recover_slack_rows(
+    db: &EseDb,
+    table: &str,
+) -> ForensicResult<(Vec<RecoveredRow>, RecoveryStats)> {
+    let def = db.catalog().table(table).ok_or_else(|| {
+        forensic_rs::err::ForensicError::missing_data(
+            "table",
+            "table not found in ESE database".into(),
+        )
+    })?;
     let schema = def.schema();
     let fdp_page = def.fdp_page;
 
@@ -125,7 +130,10 @@ fn page_slack_regions(page: &Page<'_>) -> Vec<Region> {
     let Some(body_len) = tag_table_start.checked_sub(header_size) else {
         return Vec::new();
     };
-    let total = Region { offset: header_size, length: body_len };
+    let total = Region {
+        offset: header_size,
+        length: body_len,
+    };
 
     // A tag's `value_offset` is relative to the end of the page header.
     let used: Vec<Region> = page
@@ -153,7 +161,9 @@ fn scan_page_slack(
         ) else {
             continue;
         };
-        let Some(slack) = page.data.get(start..end) else { continue };
+        let Some(slack) = page.data.get(start..end) else {
+            continue;
+        };
 
         // Pre-decode content gate. A region that is entirely zeros or
         // entirely 0xFF is unwritten space, not a deleted record, and
@@ -211,7 +221,10 @@ enum TryOutcome {
     NotAHeaderShape,
     /// A plausible header shape, but decoding or admission failed.
     Rejected,
-    Admitted { row: crate::ese::db::Row, consumed: usize },
+    Admitted {
+        row: crate::ese::db::Row,
+        consumed: usize,
+    },
 }
 
 fn try_candidate_at(page: &Page<'_>, slack: &[u8], i: usize, schema: &TableSchema) -> TryOutcome {
@@ -228,13 +241,19 @@ fn try_candidate_at(page: &Page<'_>, slack: &[u8], i: usize, schema: &TableSchem
     // `TableValueEntry::new`'s own `variable_data_offset < data.len()` test
     // is always false: tagged/overflow bytes are never produced. See the
     // module documentation.
-    let tag = TagData { data: candidate, flags: 0 };
+    let tag = TagData {
+        data: candidate,
+        flags: 0,
+    };
     let Ok(entry) = crate::ese::page::entries::table_value::TableValueEntry::new(page, tag) else {
         return TryOutcome::Rejected;
     };
 
     match decode_and_admit(&entry, schema, MIN_NON_NULL_COLUMNS) {
-        Some(row) => TryOutcome::Admitted { row, consumed: variable_data_offset },
+        Some(row) => TryOutcome::Admitted {
+            row,
+            consumed: variable_data_offset,
+        },
         None => TryOutcome::Rejected,
     }
 }
@@ -250,8 +269,20 @@ mod tst {
         TableSchema {
             name: "Test".to_string(),
             columns: vec![
-                ColumnDef { id: 1, col_type: ColumnType::Long, name: "Col1".to_string(), flags: 0, codepage: 0 },
-                ColumnDef { id: 2, col_type: ColumnType::Long, name: "Col2".to_string(), flags: 0, codepage: 0 },
+                ColumnDef {
+                    id: 1,
+                    col_type: ColumnType::Long,
+                    name: "Col1".to_string(),
+                    flags: 0,
+                    codepage: 0,
+                },
+                ColumnDef {
+                    id: 2,
+                    col_type: ColumnType::Long,
+                    name: "Col2".to_string(),
+                    flags: 0,
+                    codepage: 0,
+                },
             ],
         }
     }
@@ -259,11 +290,23 @@ mod tst {
     /// `used` describes each live tag's page-relative `(value_offset,
     /// value_size)` -- the extents [`page_slack_regions`] must treat as
     /// *not* slack. An empty slice means the whole body is unallocated.
-    fn make_dummy_page(data: Vec<u8>, header_size: u32, used: &[(u16, u16)], available_page_tag: u16) -> Page<'static> {
+    fn make_dummy_page(
+        data: Vec<u8>,
+        header_size: u32,
+        used: &[(u16, u16)],
+        available_page_tag: u16,
+    ) -> Page<'static> {
         let mut page = Page::dummy();
         page.header.header_size = header_size;
         page.header.available_page_tag = available_page_tag;
-        page.tags = used.iter().map(|&(value_offset, value_size)| Tag { value_offset, tag_flags: 0, value_size }).collect();
+        page.tags = used
+            .iter()
+            .map(|&(value_offset, value_size)| Tag {
+                value_offset,
+                tag_flags: 0,
+                value_size,
+            })
+            .collect();
         page.data = std::borrow::Cow::Owned(data);
         page
     }
@@ -364,7 +407,10 @@ mod tst {
         let mut results = Vec::new();
         let mut stats = RecoveryStats::default();
         scan_page_slack(&page, &schema, &mut results, &mut stats);
-        assert!(results.is_empty(), "one non-null column must not be enough for a slack candidate");
+        assert!(
+            results.is_empty(),
+            "one non-null column must not be enough for a slack candidate"
+        );
     }
 
     #[test]
@@ -385,8 +431,20 @@ mod tst {
         let schema = TableSchema {
             name: "Test".to_string(),
             columns: vec![
-                ColumnDef { id: 1, col_type: ColumnType::Long, name: "Col1".to_string(), flags: 0, codepage: 0 },
-                ColumnDef { id: 256, col_type: ColumnType::Text, name: "Tagged".to_string(), flags: 0, codepage: 1252 },
+                ColumnDef {
+                    id: 1,
+                    col_type: ColumnType::Long,
+                    name: "Col1".to_string(),
+                    flags: 0,
+                    codepage: 0,
+                },
+                ColumnDef {
+                    id: 256,
+                    col_type: ColumnType::Text,
+                    name: "Tagged".to_string(),
+                    flags: 0,
+                    codepage: 1252,
+                },
             ],
         };
         let mut results = Vec::new();
@@ -427,8 +485,15 @@ mod tst {
                     matches!(r.locus(), forensic_rs::provenance::Locus::RawOffset { .. }),
                     "a slack candidate has no tag; its locus must be an absolute offset"
                 );
-                let non_null = r.value().iter().filter(|(_, v)| !matches!(v, OwnedColumnValue::Nil)).count();
-                assert!(non_null >= MIN_NON_NULL_COLUMNS, "admitted row must meet the stricter slack bar");
+                let non_null = r
+                    .value()
+                    .iter()
+                    .filter(|(_, v)| !matches!(v, OwnedColumnValue::Nil))
+                    .count();
+                assert!(
+                    non_null >= MIN_NON_NULL_COLUMNS,
+                    "admitted row must meet the stricter slack bar"
+                );
             }
             let _ = stats;
         }
@@ -469,18 +534,18 @@ mod tst {
                             let end = (region.offset + region.length) as usize;
                             if let Some(slack) = page.data.get(start..end) {
                                 total_slack_bytes += slack.len();
-                                total_nonzero_slack_bytes += slack.iter().filter(|&&b| b != 0).count();
+                                total_nonzero_slack_bytes +=
+                                    slack.iter().filter(|&&b| b != 0).count();
                             }
                         }
                     }
                 }
             }
         }
-        assert!(total_slack_bytes > 0, "sanity: this fixture must have some slack to make the zero below meaningful");
+        assert!(
+            total_slack_bytes > 0,
+            "sanity: this fixture must have some slack to make the zero below meaningful"
+        );
         assert_eq!(total_nonzero_slack_bytes, 0);
     }
 }
-
-
-
-

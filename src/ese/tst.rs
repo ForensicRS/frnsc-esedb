@@ -12,7 +12,9 @@ fn read_fixture(path: &str) -> Option<Vec<u8>> {
     match std::fs::read(path) {
         Ok(data) => Some(data),
         Err(e) => {
-            eprintln!("SKIP: fixture '{path}' unavailable ({e}); run with fixtures present to exercise this test");
+            eprintln!(
+                "SKIP: fixture '{path}' unavailable ({e}); run with fixtures present to exercise this test"
+            );
             None
         }
     }

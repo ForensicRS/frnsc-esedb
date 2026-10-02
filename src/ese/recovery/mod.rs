@@ -68,7 +68,10 @@ pub type RecoveredRow = forensic_rs::recovery::Recovered<Row>;
 /// The `Locus` for a defunct-tagged row: a genuine `(page, tag)` home the
 /// engine itself wrote.
 pub(crate) fn tagged_locus(page: u32, tag: u16) -> Locus {
-    Locus::Record { page: page as u64, slot: tag as u32 }
+    Locus::Record {
+        page: page as u64,
+        slot: tag as u32,
+    }
 }
 
 /// The `Locus` for a slack candidate: the page it was found on, plus a byte
@@ -84,7 +87,10 @@ pub(crate) fn tagged_locus(page: u32, tag: u16) -> Locus {
 /// where in the file), and keeping it means never needing `Header` (or its
 /// fallible `page_to_file_offset`) just to report an address.
 pub(crate) fn slack_locus(page: u32, offset_in_page: u32) -> Locus {
-    Locus::PageOffset { page: page as u64, offset: offset_in_page }
+    Locus::PageOffset {
+        page: page as u64,
+        offset: offset_in_page,
+    }
 }
 
 /// Diagnostic counters for one recovery pass, mirroring

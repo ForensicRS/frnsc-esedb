@@ -29,7 +29,7 @@ use forensic_rs::provenance::Recovery;
 use crate::ese::column::OwnedColumnValue;
 use crate::ese::db::{EseDb, Row};
 
-use super::{defunct, slack, tagged_locus, RecoveredRow, RecoveryStats};
+use super::{RecoveredRow, RecoveryStats, defunct, slack, tagged_locus};
 
 /// One row's value as seen from one source (live iteration, or one of the
 /// recovery sources).
@@ -59,7 +59,9 @@ impl RowHistory {
     /// that both have a non-null value for. Never resolved to a single
     /// answer here -- see the module documentation.
     pub fn is_disputed(&self) -> bool {
-        let Some((first, rest)) = self.versions.split_first() else { return false };
+        let Some((first, rest)) = self.versions.split_first() else {
+            return false;
+        };
         rest.iter().any(|v| rows_disagree(first.value(), v.value()))
     }
 }
@@ -129,7 +131,11 @@ pub struct RowHistoryReport {
 /// value for any key column cannot be placed in a history without inventing
 /// a key for it -- it is still counted, in the returned report's
 /// `skipped_without_key`, rather than silently vanishing.
-pub fn row_history(db: &EseDb, table: &str, key_columns: &[&str]) -> ForensicResult<RowHistoryReport> {
+pub fn row_history(
+    db: &EseDb,
+    table: &str,
+    key_columns: &[&str],
+) -> ForensicResult<RowHistoryReport> {
     let mut order: Vec<RowHistory> = Vec::new();
     let mut index: HashMap<Vec<String>, usize> = HashMap::new();
     let mut skipped = SkippedWithoutKey::default();
@@ -142,7 +148,9 @@ pub fn row_history(db: &EseDb, table: &str, key_columns: &[&str]) -> ForensicRes
             // this row. A live row always has a genuine `(page, tag)` home,
             // so `Locus::Api` here would be a fabrication, not a fallback --
             // skip rather than invent one.
-            let Some((page, tag)) = rows.current_locus() else { continue };
+            let Some((page, tag)) = rows.current_locus() else {
+                continue;
+            };
             let placed = add_version(
                 &mut order,
                 &mut index,
@@ -169,7 +177,12 @@ pub fn row_history(db: &EseDb, table: &str, key_columns: &[&str]) -> ForensicRes
         }
     }
 
-    Ok(RowHistoryReport { histories: order, defunct: defunct_stats, slack: slack_stats, skipped_without_key: skipped })
+    Ok(RowHistoryReport {
+        histories: order,
+        defunct: defunct_stats,
+        slack: slack_stats,
+        skipped_without_key: skipped,
+    })
 }
 
 /// Place `version` into `order`/`index` under its key. Returns `false`
@@ -181,8 +194,10 @@ fn add_version(
     key_columns: &[&str],
     version: RowVersion,
 ) -> bool {
-    let Some(key): Option<Vec<String>> =
-        key_columns.iter().map(|c| version.value().get(c).map(|v| v.to_string())).collect()
+    let Some(key): Option<Vec<String>> = key_columns
+        .iter()
+        .map(|c| version.value().get(c).map(|v| v.to_string()))
+        .collect()
     else {
         return false;
     };
@@ -190,7 +205,10 @@ fn add_version(
         Some(&i) => order[i].versions.push(version),
         None => {
             index.insert(key.clone(), order.len());
-            order.push(RowHistory { key, versions: vec![version] });
+            order.push(RowHistory {
+                key,
+                versions: vec![version],
+            });
         }
     }
     true
@@ -198,8 +216,8 @@ fn add_version(
 
 #[cfg(test)]
 mod tst {
-    use super::*;
     use super::super::slack_locus;
+    use super::*;
 
     #[test]
     fn real_srum_fixture_history_groups_by_declared_key_without_panicking() {
@@ -237,7 +255,11 @@ mod tst {
             return;
         };
         let db = EseDb::from_bytes(bytes).unwrap();
-        let Some(name) = db.table_names().into_iter().find(|n| !db.table(n).unwrap().columns().is_empty()) else {
+        let Some(name) = db
+            .table_names()
+            .into_iter()
+            .find(|n| !db.table(n).unwrap().columns().is_empty())
+        else {
             eprintln!("SKIP: fixture has no non-empty tables");
             return;
         };
@@ -248,8 +270,14 @@ mod tst {
         // unobservable, regardless of this fixture's separately-verified
         // honest-zero admission result (see `recovery::defunct`/
         // `recovery::slack`'s own `real_srum_fixture_*` tests).
-        assert!(report.defunct.pages_scanned > 0, "defunct scan must report pages walked");
-        assert!(report.slack.pages_scanned > 0, "slack scan must report pages walked");
+        assert!(
+            report.defunct.pages_scanned > 0,
+            "defunct scan must report pages walked"
+        );
+        assert!(
+            report.slack.pages_scanned > 0,
+            "slack scan must report pages walked"
+        );
         // Each scan's own bookkeeping stays internally consistent.
         assert_eq!(
             report.defunct.rows_recovered + report.defunct.rows_rejected,
@@ -274,12 +302,17 @@ mod tst {
             return;
         };
         let db = EseDb::from_bytes(bytes).unwrap();
-        let Some(name) = db.table_names().into_iter().next() else { return };
+        let Some(name) = db.table_names().into_iter().next() else {
+            return;
+        };
         let live_row_count = db.table(name).unwrap().iter_rows().count();
 
         // A key column name that certainly does not exist on any row.
         let report = row_history(&db, name, &["___definitely_not_a_real_column___"]).unwrap();
-        assert!(report.histories.is_empty(), "no key value can ever match, so no history can form");
+        assert!(
+            report.histories.is_empty(),
+            "no key value can ever match, so no history can form"
+        );
         // Not fabricated into a history, but not silently dropped either --
         // every live row in the table was individually counted as skipped.
         assert_eq!(report.skipped_without_key.live, live_row_count);

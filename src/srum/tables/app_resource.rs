@@ -47,10 +47,18 @@ impl<'a> Iterator for AppResourceUsageIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let row = self.rows.next()?;
-            let Some(auto_inc_id) = row.get_i64("AutoIncId") else { continue };
-            let Some(timestamp) = row.get_datetime("TimeStamp") else { continue };
-            let Some(app_id) = row.get_i64("AppId") else { continue };
-            let Some(user_id) = row.get_i64("UserId") else { continue };
+            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
+                continue;
+            };
+            let Some(timestamp) = row.get_datetime("TimeStamp") else {
+                continue;
+            };
+            let Some(app_id) = row.get_i64("AppId") else {
+                continue;
+            };
+            let Some(user_id) = row.get_i64("UserId") else {
+                continue;
+            };
             return Some(AppResourceUsage {
                 auto_inc_id,
                 timestamp,

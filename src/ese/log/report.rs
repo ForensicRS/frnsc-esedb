@@ -35,20 +35,37 @@ pub enum Severity {
 pub enum LogAnomaly {
     /// Two files in the same set disagree on `signLog`. Benign explanation:
     /// two different log sets were collected into one directory.
-    LogSignatureMismatch { file: String, observed: [u8; 28], expected: [u8; 28], expected_from: String },
+    LogSignatureMismatch {
+        file: String,
+        observed: [u8; 28],
+        expected: [u8; 28],
+        expected_from: String,
+    },
     /// The database's `log_signature` does not match the log set's shared
     /// signature. Benign explanation: the logs belong to a different
     /// instance of the database (e.g. after a rebuild).
-    DatabaseLogSignatureMismatch { db_observed: [u8; 28], log_expected: [u8; 28], log_file: String },
+    DatabaseLogSignatureMismatch {
+        db_observed: [u8; 28],
+        log_expected: [u8; 28],
+        log_file: String,
+    },
     /// No `ATTACHINFO` record in the log set names this database. Benign
     /// explanation: a log set attached to multiple databases, none matching
     /// this one exactly (only fires when *no* attachment matches).
-    AttachedDbSignatureMismatch { log_file: String, db_observed: [u8; 28] },
+    AttachedDbSignatureMismatch {
+        log_file: String,
+        db_observed: [u8; 28],
+    },
     /// A generation between the lowest and highest present has no file.
     /// Benign explanation: ESE deletes logs below the checkpoint; a full
     /// backup truncates the set. Only reaches `Medium` when
     /// `inside_required_range` is true.
-    GenerationGap { after: u32, before: u32, missing: Vec<u32>, inside_required_range: bool },
+    GenerationGap {
+        after: u32,
+        before: u32,
+        missing: Vec<u32>,
+        inside_required_range: bool,
+    },
     /// `tmPrevGen(generation) != tmCreate(generation - 1)` as a raw 8-byte
     /// compare, with both generations present. Benign explanation: none,
     /// when both files and both timestamps are genuinely present -- a
@@ -64,10 +81,17 @@ pub enum LogAnomaly {
     /// `min_required..=max_required` to become consistent, and at least one
     /// is absent from the collected set. No benign explanation -- this caps
     /// what can be concluded from the evidence as collected.
-    RequiredGenerationsMissing { min_required: u32, max_required: u32, missing: Vec<u32> },
+    RequiredGenerationsMissing {
+        min_required: u32,
+        max_required: u32,
+        missing: Vec<u32>,
+    },
     /// The checkpoint names a generation higher than any log file present.
     /// Benign explanation: the current log was not collected.
-    CheckpointAheadOfLogs { checkpoint: Lgpos, highest_generation_present: u32 },
+    CheckpointAheadOfLogs {
+        checkpoint: Lgpos,
+        highest_generation_present: u32,
+    },
     /// Two files in the set claim the same header generation with different
     /// content. Benign explanation: a temp/reserve file recycling an old
     /// generation is *not* this (see
@@ -78,25 +102,44 @@ pub enum LogAnomaly {
     /// `checksum::log_file_header_checksum`. Benign explanation: a
     /// zero-filled reserve log has no valid checksum by construction and is
     /// classified before this rule ever runs.
-    HeaderChecksumMismatch { file: String, stored: u32, computed: u32 },
+    HeaderChecksumMismatch {
+        file: String,
+        stored: u32,
+        computed: u32,
+    },
     /// The checkpoint file's whole-file checksum does not match.
     CheckpointChecksumMismatch { stored: u32, computed: u32 },
     /// `csecLGFile * cbSec` does not equal the file's actual size. Benign
     /// explanation: the log was still being written, or was padded by the
     /// collection tool.
-    DeclaredSizeMismatch { file: String, declared_bytes: u64, actual_bytes: u64 },
+    DeclaredSizeMismatch {
+        file: String,
+        declared_bytes: u64,
+        actual_bytes: u64,
+    },
     /// A log's `cbPageSize` does not match the database's `page_size`.
     /// Benign explanation: usually none -- this log set most likely belongs
     /// to a different database.
-    PageSizeMismatch { file: String, log_page_size: u16, db_page_size: u32 },
+    PageSizeMismatch {
+        file: String,
+        log_page_size: u16,
+        db_page_size: u32,
+    },
     /// A `.jrs` reserve log is not entirely zero-filled. Benign explanation:
     /// some ESE versions pre-stamp a header into the reserve file; treat as
     /// low-severity until corroborated by a second fixture.
-    ReserveLogNotZeroFilled { file: String, first_nonzero_offset: usize },
+    ReserveLogNotZeroFilled {
+        file: String,
+        first_nonzero_offset: usize,
+    },
     /// The database's `state` is not `CleanShutdown`. Benign explanation:
     /// entirely normal on a live-acquired or power-cut system; severity
     /// depends on whether the required generations are all present.
-    DatabaseNotCleanlyShutDown { state: DatabaseState, min_required: u32, max_required: u32 },
+    DatabaseNotCleanlyShutDown {
+        state: DatabaseState,
+        min_required: u32,
+        max_required: u32,
+    },
 }
 
 impl LogAnomaly {
@@ -106,7 +149,10 @@ impl LogAnomaly {
             LogSignatureMismatch { .. } => Severity::Critical,
             DatabaseLogSignatureMismatch { .. } => Severity::Critical,
             AttachedDbSignatureMismatch { .. } => Severity::High,
-            GenerationGap { inside_required_range, .. } => {
+            GenerationGap {
+                inside_required_range,
+                ..
+            } => {
                 if *inside_required_range {
                     Severity::Medium
                 } else {
@@ -204,10 +250,19 @@ impl LogAnomaly {
 #[derive(Clone, Debug)]
 pub enum RecoveryAssessment {
     /// `state == CleanShutdown` and `min_required == max_required == 0`.
-    NoRecoveryRequired { min_required: u32, max_required: u32 },
+    NoRecoveryRequired {
+        min_required: u32,
+        max_required: u32,
+    },
     /// The database needs replay; `present`/`missing` describe what of the
     /// required range was actually collected.
-    Required { min_required: u32, max_required: u32, present: Vec<u32>, missing: Vec<u32>, satisfiable: bool },
+    Required {
+        min_required: u32,
+        max_required: u32,
+        present: Vec<u32>,
+        missing: Vec<u32>,
+        satisfiable: bool,
+    },
     /// No database header was supplied to [`EseLogSet::report`]. This is
     /// **not** a synonym for "clean" -- callers must not treat it as such.
     Undetermined,
@@ -382,7 +437,8 @@ impl EseLogSet {
                 }
             }
             if let Some(start) = run_start {
-                let inside_required = required_hi > 0 && start >= required_lo && start <= required_hi;
+                let inside_required =
+                    required_hi > 0 && start >= required_lo && start <= required_hi;
                 anomalies.push(LogAnomaly::GenerationGap {
                     after: start.saturating_sub(1),
                     before: hi + 1,
@@ -397,8 +453,14 @@ impl EseLogSet {
         // not a duplicate -- excluded here explicitly (see
         // `LogAnomaly::DuplicateGeneration`'s documentation).
         let mut by_gen: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
-        for e in sequence.iter().filter(|e| matches!(e.role, LogFileRole::Current | LogFileRole::Archived)) {
-            by_gen.entry(e.header.generation).or_default().push(e.name.clone());
+        for e in sequence
+            .iter()
+            .filter(|e| matches!(e.role, LogFileRole::Current | LogFileRole::Archived))
+        {
+            by_gen
+                .entry(e.header.generation)
+                .or_default()
+                .push(e.name.clone());
         }
         for (generation, files) in by_gen {
             if files.len() > 1 {
@@ -447,11 +509,9 @@ impl EseLogSet {
                         let mut attached = false;
                         for entry in &self.entries {
                             if let Some(params) = &entry.params {
-                                if params
-                                    .attachments
-                                    .iter()
-                                    .any(|a| a.database_signature.raw == header.database_signature.raw)
-                                {
+                                if params.attachments.iter().any(|a| {
+                                    a.database_signature.raw == header.database_signature.raw
+                                }) {
                                     attached = true;
                                     break;
                                 }
@@ -481,14 +541,21 @@ impl EseLogSet {
 
                 let min_required = header.min_required_generation;
                 let max_required = header.max_required_generation;
-                if min_required == 0 && max_required == 0 && header.state() == DatabaseState::CleanShutdown {
-                    RecoveryAssessment::NoRecoveryRequired { min_required, max_required }
+                if min_required == 0
+                    && max_required == 0
+                    && header.state() == DatabaseState::CleanShutdown
+                {
+                    RecoveryAssessment::NoRecoveryRequired {
+                        min_required,
+                        max_required,
+                    }
                 } else {
-                    let required_range: Vec<u32> = if max_required >= min_required && max_required > 0 {
-                        (min_required..=max_required).collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let required_range: Vec<u32> =
+                        if max_required >= min_required && max_required > 0 {
+                            (min_required..=max_required).collect()
+                        } else {
+                            Vec::new()
+                        };
                     let present: Vec<u32> = required_range
                         .iter()
                         .copied()
@@ -507,7 +574,13 @@ impl EseLogSet {
                             missing: missing.clone(),
                         });
                     }
-                    RecoveryAssessment::Required { min_required, max_required, present, missing, satisfiable }
+                    RecoveryAssessment::Required {
+                        min_required,
+                        max_required,
+                        present,
+                        missing,
+                        satisfiable,
+                    }
                 }
             }
         };

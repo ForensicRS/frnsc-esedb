@@ -12,11 +12,10 @@ fn main() {
 
     let db = EseDb::open(&path).expect("failed to open UAL database");
 
-    let table = db.table("CLIENTS").expect("CLIENTS table not found — is this a UAL database?");
-    println!(
-        "CLIENTS table: {} columns",
-        table.columns().len()
-    );
+    let table = db
+        .table("CLIENTS")
+        .expect("CLIENTS table not found — is this a UAL database?");
+    println!("CLIENTS table: {} columns", table.columns().len());
 
     for (i, row) in table.iter_rows().enumerate() {
         let user = row.get_str("AuthenticatedUserName").unwrap_or_default();
@@ -24,7 +23,17 @@ fn main() {
         let accesses = row.get_i64("TotalAccesses").unwrap_or(0);
         let insert = row
             .get_datetime("InsertDate")
-            .map(|ts| format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", ts.year(), ts.month(), ts.day(), ts.hour(), ts.minute(), ts.second()))
+            .map(|ts| {
+                format!(
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                    ts.year(),
+                    ts.month(),
+                    ts.day(),
+                    ts.hour(),
+                    ts.minute(),
+                    ts.second()
+                )
+            })
             .unwrap_or_else(|| "-".into());
 
         println!(

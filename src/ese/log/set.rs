@@ -29,11 +29,11 @@ use crate::ese::db::EseDb;
 use crate::ese::lgpos::Lgpos;
 use crate::ese::reader::{PageReader, VirtualFileReader};
 
+use super::LogFile;
 use super::checkpoint::CheckpointFile;
 use super::flushmap::FlushMap;
 use super::header::LogFileHeader;
 use super::params::{AttachScanContext, LogParams};
-use super::LogFile;
 
 /// A log file's role within its set, derived from its filename shape (not
 /// trusted for anything beyond a starting classification -- every value
@@ -110,7 +110,11 @@ fn strip_log_role(stem: &str) -> Option<NameShape> {
         if base.is_empty() {
             return None;
         }
-        return Some(NameShape { base, role: LogFileRole::Temp, generation_from_name: None });
+        return Some(NameShape {
+            base,
+            role: LogFileRole::Temp,
+            generation_from_name: None,
+        });
     }
     for hex_len in [8usize, 5usize] {
         if stem.len() >= hex_len {
@@ -138,7 +142,11 @@ fn strip_log_role(stem: &str) -> Option<NameShape> {
     if stem.is_empty() {
         return None;
     }
-    Some(NameShape { base: stem.to_string(), role: LogFileRole::Current, generation_from_name: None })
+    Some(NameShape {
+        base: stem.to_string(),
+        role: LogFileRole::Current,
+        generation_from_name: None,
+    })
 }
 
 fn strip_extension<'a>(name: &'a str, ext: &str) -> Option<&'a str> {
@@ -167,7 +175,11 @@ fn list_dir_file_names(fs: &dyn FileSystem, dir: &FPath) -> ForensicResult<Vec<S
 /// Open `name` (a direct child of `dir`, as returned by
 /// [`list_dir_file_names`] or [`MountContext::siblings`]) for
 /// page/sector-at-a-time reads.
-fn open_member(fs: &dyn FileSystem, dir: &FPath, name: &str) -> ForensicResult<Box<dyn PageReader>> {
+fn open_member(
+    fs: &dyn FileSystem,
+    dir: &FPath,
+    name: &str,
+) -> ForensicResult<Box<dyn PageReader>> {
     let file = fs.open(&dir.join(name))?;
     Ok(Box::new(VirtualFileReader::new(file)?))
 }
@@ -194,7 +206,9 @@ impl EseLogSet {
     /// a target with no directory to scan -- an archive entry, stream, or
     /// carved offset.
     pub fn discover_via_mount_context(ctx: &MountContext<'_>) -> ForensicResult<Vec<Self>> {
-        let Some(dir) = ctx.parent_dir() else { return Ok(Vec::new()) };
+        let Some(dir) = ctx.parent_dir() else {
+            return Ok(Vec::new());
+        };
         let names: Vec<String> = ctx
             .siblings()?
             .into_iter()
@@ -209,7 +223,11 @@ impl EseLogSet {
     /// ESE-specific knowledge here is the `signLog`-grouping rule and the
     /// `.log`/`.chk`/`.jfm`/`.jrs` filename shapes -- everything about
     /// finding and opening the files themselves is `fs`'s job.
-    fn from_names(fs: Arc<dyn FileSystem>, dir: FPathBuf, names: Vec<String>) -> ForensicResult<Vec<Self>> {
+    fn from_names(
+        fs: Arc<dyn FileSystem>,
+        dir: FPathBuf,
+        names: Vec<String>,
+    ) -> ForensicResult<Vec<Self>> {
         struct Candidate {
             name: String,
             role: LogFileRole,
@@ -228,7 +246,9 @@ impl EseLogSet {
 
         for name in &names {
             if let Some(stem) = strip_extension(name, ".log") {
-                let Some(shape) = strip_log_role(stem) else { continue };
+                let Some(shape) = strip_log_role(stem) else {
+                    continue;
+                };
                 let reader = match open_member(fs.as_ref(), dir.as_path(), name) {
                     Ok(r) => r,
                     Err(_) => continue,
@@ -294,14 +314,20 @@ impl EseLogSet {
             } else if strip_extension(name, ".jrs").is_some() {
                 if let Ok(reader) = open_member(fs.as_ref(), dir.as_path(), name) {
                     let size = reader.total_size() as u64;
-                    let (is_zero_filled, first_nonzero) = match reader.read_page(0, reader.total_size()) {
-                        Ok(bytes) => match bytes.iter().position(|&b| b != 0) {
-                            Some(pos) => (false, Some(pos)),
-                            None => (true, None),
-                        },
-                        Err(_) => (true, None),
-                    };
-                    reserves.push(ReservedLog { name: name.clone(), size, is_zero_filled, first_nonzero });
+                    let (is_zero_filled, first_nonzero) =
+                        match reader.read_page(0, reader.total_size()) {
+                            Ok(bytes) => match bytes.iter().position(|&b| b != 0) {
+                                Some(pos) => (false, Some(pos)),
+                                None => (true, None),
+                            },
+                            Err(_) => (true, None),
+                        };
+                    reserves.push(ReservedLog {
+                        name: name.clone(),
+                        size,
+                        is_zero_filled,
+                        first_nonzero,
+                    });
                 }
             }
         }
@@ -384,8 +410,16 @@ impl EseLogSet {
                 entries,
                 checkpoint,
                 checkpoint_name,
-                flush_maps: if unambiguous { flush_maps.clone() } else { Vec::new() },
-                reserves: if unambiguous { clone_reserves(&reserves) } else { Vec::new() },
+                flush_maps: if unambiguous {
+                    flush_maps.clone()
+                } else {
+                    Vec::new()
+                },
+                reserves: if unambiguous {
+                    clone_reserves(&reserves)
+                } else {
+                    Vec::new()
+                },
                 fs: fs.clone(),
                 dir: dir.clone(),
             });
@@ -412,8 +446,14 @@ impl EseLogSet {
             .entries
             .iter()
             .find(|e| e.header.generation == generation)
-            .ok_or_else(|| ForensicError::missing_data("ESE log generation", generation.to_string().into()))?;
-        LogFile::from_reader(open_member(self.fs.as_ref(), self.dir.as_path(), &entry.name)?)
+            .ok_or_else(|| {
+                ForensicError::missing_data("ESE log generation", generation.to_string().into())
+            })?;
+        LogFile::from_reader(open_member(
+            self.fs.as_ref(),
+            self.dir.as_path(),
+            &entry.name,
+        )?)
     }
 
     /// Every generation actually present in the set. Deliberately includes
@@ -432,7 +472,9 @@ impl EseLogSet {
         let (Some(&lo), Some(&hi)) = (gens.first(), gens.last()) else {
             return Vec::new();
         };
-        (lo..=hi).filter(|g| gens.binary_search(g).is_err()).collect()
+        (lo..=hi)
+            .filter(|g| gens.binary_search(g).is_err())
+            .collect()
     }
 
     pub fn checkpoint_position(&self) -> Option<Lgpos> {
@@ -508,7 +550,10 @@ mod tst {
     fn strip_log_role_classifies_every_documented_pattern() {
         assert!(matches!(
             strip_log_role("SRU").unwrap(),
-            NameShape { role: LogFileRole::Current, .. }
+            NameShape {
+                role: LogFileRole::Current,
+                ..
+            }
         ));
         let archived = strip_log_role("SRU000B6").unwrap();
         assert!(matches!(archived.role, LogFileRole::Archived));
@@ -569,7 +614,10 @@ mod tst {
         .unwrap();
         assert_eq!(sets.len(), 2);
         for set in &sets {
-            assert!(set.flush_maps.is_empty(), "ambiguous attribution must not be guessed");
+            assert!(
+                set.flush_maps.is_empty(),
+                "ambiguous attribution must not be guessed"
+            );
         }
     }
 
@@ -590,6 +638,13 @@ mod tst {
         assert_eq!(set.reserves.len(), 2);
         assert!(set.reserves.iter().all(|r| r.is_zero_filled));
         assert_eq!(set.flush_maps.len(), 1);
-        assert_eq!(set.checkpoint_position().unwrap(), Lgpos { generation: 185, sector: 5, byte: 0 });
+        assert_eq!(
+            set.checkpoint_position().unwrap(),
+            Lgpos {
+                generation: 185,
+                sector: 5,
+                byte: 0
+            }
+        );
     }
 }

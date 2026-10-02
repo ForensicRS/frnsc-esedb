@@ -17,8 +17,8 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::sync::Mutex;
 
-use forensic_rs::err::ForensicResult;
 use forensic_rs::ensure_buffer_size;
+use forensic_rs::err::ForensicResult;
 
 // ─── Trait ────────────────────────────────────────────────────────────────────
 
@@ -91,8 +91,9 @@ impl PageReader for FileReader {
     fn read_page<'a>(&'a self, offset: usize, size: usize) -> ForensicResult<Cow<'a, [u8]>> {
         check_range(offset, size, self.size)?;
         let mut buf = vec![0u8; size];
-        read_exact_at(&self.file, offset as u64, &mut buf)
-            .map_err(|e| forensic_rs::err::ForensicError::io_error_with_source(e, "ESE page read"))?;
+        read_exact_at(&self.file, offset as u64, &mut buf).map_err(|e| {
+            forensic_rs::err::ForensicError::io_error_with_source(e, "ESE page read")
+        })?;
         Ok(Cow::Owned(buf))
     }
 
@@ -177,7 +178,10 @@ impl VirtualFileReader {
     /// Wrap an already-open `VirtualFile` for page-at-a-time access.
     pub fn new(file: Box<dyn forensic_rs::traits::vfs::VirtualFile>) -> ForensicResult<Self> {
         let size = file.metadata()?.size as usize;
-        Ok(Self { inner: Mutex::new(file), size })
+        Ok(Self {
+            inner: Mutex::new(file),
+            size,
+        })
     }
 }
 
@@ -187,12 +191,12 @@ impl PageReader for VirtualFileReader {
         use std::io::{Read, Seek, SeekFrom};
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut buf = vec![0u8; size];
-        guard
-            .seek(SeekFrom::Start(offset as u64))
-            .map_err(|e| forensic_rs::err::ForensicError::io_error_with_source(e, "ESE VFS seek"))?;
-        guard
-            .read_exact(&mut buf)
-            .map_err(|e| forensic_rs::err::ForensicError::io_error_with_source(e, "ESE VFS read"))?;
+        guard.seek(SeekFrom::Start(offset as u64)).map_err(|e| {
+            forensic_rs::err::ForensicError::io_error_with_source(e, "ESE VFS seek")
+        })?;
+        guard.read_exact(&mut buf).map_err(|e| {
+            forensic_rs::err::ForensicError::io_error_with_source(e, "ESE VFS read")
+        })?;
         Ok(Cow::Owned(buf))
     }
 

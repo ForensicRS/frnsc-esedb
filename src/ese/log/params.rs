@@ -45,14 +45,20 @@ pub struct AttachScanContext {
 
 impl AttachScanContext {
     pub fn new(cb_sec: u16, csec_lg_file: u16) -> Self {
-        Self { cb_sec, csec_lg_file }
+        Self {
+            cb_sec,
+            csec_lg_file,
+        }
     }
 
     /// No sector-geometry bound available; accepts any `Lgpos` that is
     /// non-null. Used when scanning a checkpoint's params region, which
     /// carries no `cbSec`/`csecLGFile` of its own.
     pub fn unbounded() -> Self {
-        Self { cb_sec: u16::MAX, csec_lg_file: u16::MAX }
+        Self {
+            cb_sec: u16::MAX,
+            csec_lg_file: u16::MAX,
+        }
     }
 }
 
@@ -96,7 +102,10 @@ impl LogParams {
     /// `ATTACHINFO` records.
     pub fn scan(region: &[u8], ctx: &AttachScanContext) -> ForensicResult<Self> {
         if region.len() < 2 * PATH_FIELD_LEN {
-            return Err(ForensicError::invalid_format("ESE log params", "region too short for path fields"));
+            return Err(ForensicError::invalid_format(
+                "ESE log params",
+                "region too short for path fields",
+            ));
         }
         let system_path = decode_ansi_field(&region[0..PATH_FIELD_LEN]);
         let log_file_path = decode_ansi_field(&region[PATH_FIELD_LEN..2 * PATH_FIELD_LEN]);
@@ -106,7 +115,12 @@ impl LogParams {
 
         let attachments = scan_attachments(&region[params_start..], params_start, ctx);
 
-        Ok(Self { system_path, log_file_path, raw_params, attachments })
+        Ok(Self {
+            system_path,
+            log_file_path,
+            raw_params,
+            attachments,
+        })
     }
 }
 
@@ -121,7 +135,11 @@ fn decode_ansi_field(field: &[u8]) -> String {
 /// the module documentation's admission list. `block_region_offset` is added
 /// to record offsets purely for provenance in the returned
 /// [`AttachInfo::region_offset`].
-fn scan_attachments(block: &[u8], block_region_offset: usize, ctx: &AttachScanContext) -> Vec<AttachInfo> {
+fn scan_attachments(
+    block: &[u8],
+    block_region_offset: usize,
+    ctx: &AttachScanContext,
+) -> Vec<AttachInfo> {
     let mut results = Vec::new();
     let mut i = 0usize;
     // Minimum bytes needed to test a candidate: LGPOS(8) + 59 raw + a
@@ -131,7 +149,10 @@ fn scan_attachments(block: &[u8], block_region_offset: usize, ctx: &AttachScanCo
     while i + min_candidate_len <= block.len() {
         match try_attach_at(block, i, ctx) {
             Some((attach, consumed)) => {
-                results.push(AttachInfo { region_offset: block_region_offset + i, ..attach });
+                results.push(AttachInfo {
+                    region_offset: block_region_offset + i,
+                    ..attach
+                });
                 i += consumed;
             }
             None => {
@@ -181,7 +202,10 @@ fn try_attach_at(block: &[u8], i: usize, ctx: &AttachScanContext) -> Option<(Att
     if signature.is_null() {
         return None;
     }
-    if !matches!(signature.created(), crate::ese::signature::LogTimestamp::Present { .. }) {
+    if !matches!(
+        signature.created(),
+        crate::ese::signature::LogTimestamp::Present { .. }
+    ) {
         return None;
     }
 
@@ -283,7 +307,8 @@ mod tst {
     fn full_region_with(record: &[u8]) -> Vec<u8> {
         let mut region = vec![0u8; 2 * PATH_FIELD_LEN];
         region[0..24].copy_from_slice(b"C:\\Windows\\system32\\SRU\\");
-        region[PATH_FIELD_LEN..PATH_FIELD_LEN + 24].copy_from_slice(b"C:\\Windows\\system32\\SRU\\");
+        region[PATH_FIELD_LEN..PATH_FIELD_LEN + 24]
+            .copy_from_slice(b"C:\\Windows\\system32\\SRU\\");
         region.resize(PARAMS_BLOCK_OFFSET, 0);
         region.extend_from_slice(record);
         region
@@ -291,8 +316,16 @@ mod tst {
 
     #[test]
     fn scans_one_well_formed_attachment() {
-        let lgpos = Lgpos { generation: 182, sector: 6, byte: 616 };
-        let record = build_attach_record(lgpos, valid_sig_raw(), "C:\\Windows\\system32\\SRU\\SRUDB.dat");
+        let lgpos = Lgpos {
+            generation: 182,
+            sector: 6,
+            byte: 616,
+        };
+        let record = build_attach_record(
+            lgpos,
+            valid_sig_raw(),
+            "C:\\Windows\\system32\\SRU\\SRUDB.dat",
+        );
         let region = full_region_with(&record);
         let ctx = AttachScanContext::new(4096, 16);
         let params = LogParams::scan(&region, &ctx).unwrap();
@@ -333,8 +366,16 @@ mod tst {
 
     #[test]
     fn two_adjacent_records_are_both_found() {
-        let lgpos1 = Lgpos { generation: 182, sector: 6, byte: 616 };
-        let lgpos2 = Lgpos { generation: 183, sector: 2, byte: 100 };
+        let lgpos1 = Lgpos {
+            generation: 182,
+            sector: 6,
+            byte: 616,
+        };
+        let lgpos2 = Lgpos {
+            generation: 183,
+            sector: 2,
+            byte: 100,
+        };
         let rec1 = build_attach_record(lgpos1, valid_sig_raw(), "C:\\A.dat");
         let rec2 = build_attach_record(lgpos2, valid_sig_raw(), "C:\\B.dat");
         let mut combined = rec1.clone();
@@ -379,8 +420,16 @@ mod tst {
         // directly: `chk_bytes[0..4096] == chk_bytes[4096..8192]`). The
         // structural scan honestly finds the same ATTACHINFO record twice,
         // once in each half; both must be identical.
-        assert_eq!(chk_params.attachments.len(), 2, "chk attachments (one per duplicated half)");
-        assert_eq!(&chk_bytes[0..4096], &chk_bytes[4096..8192], "checkpoint halves must be identical");
+        assert_eq!(
+            chk_params.attachments.len(),
+            2,
+            "chk attachments (one per duplicated half)"
+        );
+        assert_eq!(
+            &chk_bytes[0..4096],
+            &chk_bytes[4096..8192],
+            "checkpoint halves must be identical"
+        );
         assert_eq!(
             chk_params.attachments[0].database_signature.raw,
             chk_params.attachments[1].database_signature.raw,
@@ -390,7 +439,10 @@ mod tst {
             log_params.attachments[0].database_path,
             "C:\\Windows\\system32\\SRU\\SRUDB.dat"
         );
-        assert_eq!(chk_params.attachments[0].database_path, log_params.attachments[0].database_path);
+        assert_eq!(
+            chk_params.attachments[0].database_path,
+            log_params.attachments[0].database_path
+        );
         assert_eq!(
             chk_params.attachments[0].database_signature.raw,
             log_params.attachments[0].database_signature.raw
@@ -398,7 +450,9 @@ mod tst {
 
         // Cross-check against the database header's own signature.
         let db_bytes = std::fs::read("./artifacts/sru/SRUDB.dat").unwrap();
-        assert_eq!(&log_params.attachments[0].database_signature.raw[..], &db_bytes[24..52]);
+        assert_eq!(
+            &log_params.attachments[0].database_signature.raw[..],
+            &db_bytes[24..52]
+        );
     }
 }
-

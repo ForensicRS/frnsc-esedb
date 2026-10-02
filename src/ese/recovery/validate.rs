@@ -26,7 +26,11 @@ use crate::ese::page::entries::table_value::TableValueEntry;
 /// pure chance, so that source requires a higher bar. Long-value columns
 /// are never resolved here (every caller passes `lv_store: None`) — see the
 /// callers for source-specific reasoning on exactly why.
-pub fn decode_and_admit(tv: &TableValueEntry<'_>, schema: &TableSchema, min_non_null: usize) -> Option<Row> {
+pub fn decode_and_admit(
+    tv: &TableValueEntry<'_>,
+    schema: &TableSchema,
+    min_non_null: usize,
+) -> Option<Row> {
     let pairs = schema.decode_record(tv, None);
     if pairs.is_empty() {
         return None;
@@ -35,7 +39,8 @@ pub fn decode_and_admit(tv: &TableValueEntry<'_>, schema: &TableSchema, min_non_
     if non_null < min_non_null.max(1) {
         return None;
     }
-    let owned: Vec<(String, OwnedColumnValue)> = pairs.into_iter().map(|(n, v)| (n, v.into())).collect();
+    let owned: Vec<(String, OwnedColumnValue)> =
+        pairs.into_iter().map(|(n, v)| (n, v.into())).collect();
     Some(Row::from_pairs(owned))
 }
 
@@ -65,8 +70,14 @@ pub fn is_meaningful(value: &ColumnValue<'_>) -> bool {
         ColumnValue::IEEESingle(f) if *f == 0.0 => false,
         ColumnValue::IEEEDouble(f) if *f == 0.0 => false,
         ColumnValue::GUID(bytes) if *bytes == [0u8; 16] => false,
-        ColumnValue::Binary(bytes) | ColumnValue::Text(bytes) if bytes.iter().all(|&b| b == 0) => false,
-        ColumnValue::LongBinary(bytes) | ColumnValue::LongText(bytes) if bytes.iter().all(|&b| b == 0) => false,
+        ColumnValue::Binary(bytes) | ColumnValue::Text(bytes) if bytes.iter().all(|&b| b == 0) => {
+            false
+        }
+        ColumnValue::LongBinary(bytes) | ColumnValue::LongText(bytes)
+            if bytes.iter().all(|&b| b == 0) =>
+        {
+            false
+        }
         _ => true,
     }
 }

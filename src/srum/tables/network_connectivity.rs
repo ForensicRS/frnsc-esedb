@@ -37,22 +37,30 @@ impl<'a> Iterator for NetworkConnectivityIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-        let row = self.rows.next()?;
-        let Some(auto_inc_id) = row.get_i64("AutoIncId") else { continue };
-        let Some(timestamp) = row.get_datetime("TimeStamp") else { continue };
-        let Some(app_id) = row.get_i64("AppId") else { continue };
-        let Some(user_id) = row.get_i64("UserId") else { continue };
-        return Some(NetworkConnectivity {
-            auto_inc_id,
-            timestamp,
-            app_id,
-            user_id,
-            interface_luid: row.get_i64("InterfaceLuid"),
-            l2_profile_id: row.get_i64("L2ProfileId"),
-            connected_time: row.get_i64("ConnectedTime"),
-            connect_start_time: row.get_datetime("ConnectStartTime"),
-            l2_profile_flags: row.get_i64("L2ProfileFlags"),
-        });
+            let row = self.rows.next()?;
+            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
+                continue;
+            };
+            let Some(timestamp) = row.get_datetime("TimeStamp") else {
+                continue;
+            };
+            let Some(app_id) = row.get_i64("AppId") else {
+                continue;
+            };
+            let Some(user_id) = row.get_i64("UserId") else {
+                continue;
+            };
+            return Some(NetworkConnectivity {
+                auto_inc_id,
+                timestamp,
+                app_id,
+                user_id,
+                interface_luid: row.get_i64("InterfaceLuid"),
+                l2_profile_id: row.get_i64("L2ProfileId"),
+                connected_time: row.get_i64("ConnectedTime"),
+                connect_start_time: row.get_datetime("ConnectStartTime"),
+                l2_profile_flags: row.get_i64("L2ProfileFlags"),
+            });
         } // loop
     }
 }

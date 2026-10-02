@@ -3,32 +3,39 @@
 
 use forensic_rs::err::{ForensicError, ForensicResult};
 
-use crate::ese::{page::entries::table_value::TableValueEntry, tag::{TagData, TAG_COMMON_KEY, TAG_DEFUNCT}};
+use crate::ese::{
+    page::entries::table_value::TableValueEntry,
+    tag::{TAG_COMMON_KEY, TAG_DEFUNCT, TagData},
+};
 
-use super::{entries::{index::IndexEntry, long_value::LongValueEntry, space_tree::SpaceTreeEntry, PageEntry}, Page};
+use super::{
+    Page,
+    entries::{
+        PageEntry, index::IndexEntry, long_value::LongValueEntry, space_tree::SpaceTreeEntry,
+    },
+};
 
 #[derive(Clone, Debug)]
 pub struct LeafPage<'a> {
-    pub header : LeafPageHeader<'a>,
-    pub entries : Vec<LeafPageEntry<'a>>
+    pub header: LeafPageHeader<'a>,
+    pub entries: Vec<LeafPageEntry<'a>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct LeafPageHeader<'a> {
-    pub common_page_key : &'a [u8]
+    pub common_page_key: &'a [u8],
 }
-
 
 #[derive(Clone, Debug)]
 pub struct LeafPageEntry<'a> {
-    pub common_key_size : u16,
-    pub page_key : &'a [u8],
-    pub child_page_number : u32,
-    pub data : PageEntry<'a>,
+    pub common_key_size: u16,
+    pub page_key: &'a [u8],
+    pub child_page_number: u32,
+    pub data: PageEntry<'a>,
     /// Index of the page tag this entry was decoded from — the `slot` half of
     /// [`forensic_rs::provenance::Locus::Record`], so a row can name the exact
     /// byte address it came from.
-    pub tag_index : u16,
+    pub tag_index: u16,
     /// The engine marked this entry's tag [`TAG_DEFUNCT`] (deleted) but has
     /// not yet reclaimed its bytes.
     ///
@@ -38,7 +45,7 @@ pub struct LeafPageEntry<'a> {
     /// *means* belongs to the caller — `RowIter` skips them so ordinary
     /// iteration is an allocated-only view, while the recovery sources look
     /// for exactly these.
-    pub defunct : bool,
+    pub defunct: bool,
 }
 
 impl<'a> LeafPageHeader<'a> {
@@ -50,7 +57,7 @@ impl<'a> LeafPageHeader<'a> {
 }
 
 impl<'a> LeafPageEntry<'a> {
-    pub fn new(tag : usize, page : &'a Page<'_>) -> ForensicResult<LeafPageEntry<'a>> {
+    pub fn new(tag: usize, page: &'a Page<'_>) -> ForensicResult<LeafPageEntry<'a>> {
         let tag_i = page.get_tag(tag)?;
         let (tag_flags, data) = (tag_i.flags, tag_i.data);
 
@@ -62,7 +69,8 @@ impl<'a> LeafPageEntry<'a> {
         let has_common_key = tag_flags & TAG_COMMON_KEY != 0;
         let min_len = if has_common_key { 4 } else { 2 };
         if data.len() < min_len {
-            return Err(ForensicError::invalid_format("ESE", 
+            return Err(ForensicError::invalid_format(
+                "ESE",
                 "Leaf Entry must have at least 2 (or 4, with a common key) bytes",
             ));
         }
@@ -73,9 +81,12 @@ impl<'a> LeafPageEntry<'a> {
             let local_key_end = (4usize)
                 .checked_add(local_key_size as usize)
                 .filter(|&end| end <= data.len())
-                .ok_or_else(|| ForensicError::invalid_format("ESE", 
-                    "Leaf Entry local key size exceeds entry bounds",
-                ))?;
+                .ok_or_else(|| {
+                    ForensicError::invalid_format(
+                        "ESE",
+                        "Leaf Entry local key size exceeds entry bounds",
+                    )
+                })?;
             let local_key = &data[4..local_key_end];
             (common_key_size, local_key, &data[local_key_end..])
         } else {
@@ -83,14 +94,17 @@ impl<'a> LeafPageEntry<'a> {
             let key_end = (2usize)
                 .checked_add(common_key_size as usize)
                 .filter(|&end| end <= data.len())
-                .ok_or_else(|| ForensicError::invalid_format("ESE", 
-                    "Leaf Entry common key size exceeds entry bounds",
-                ))?;
+                .ok_or_else(|| {
+                    ForensicError::invalid_format(
+                        "ESE",
+                        "Leaf Entry common key size exceeds entry bounds",
+                    )
+                })?;
             (0, &data[2..key_end], &data[key_end..])
         };
         let tag_i = TagData {
-            data : entry_data,
-            flags : tag_flags
+            data: entry_data,
+            flags: tag_flags,
         };
 
         let entry = if page.is_index() {
@@ -104,26 +118,33 @@ impl<'a> LeafPageEntry<'a> {
         };
         Ok(LeafPageEntry {
             common_key_size,
-            page_key : local_key,
-            child_page_number : 0,
-            data : entry,
-            tag_index : tag as u16,
-            defunct : tag_flags & TAG_DEFUNCT != 0,
+            page_key: local_key,
+            child_page_number: 0,
+            data: entry,
+            tag_index: tag as u16,
+            defunct: tag_flags & TAG_DEFUNCT != 0,
         })
     }
 
-    pub fn index_entry(_page : &'a Page<'_>, data : &'a [u8]) -> ForensicResult<PageEntry<'a>> {
+    pub fn index_entry(_page: &'a Page<'_>, data: &'a [u8]) -> ForensicResult<PageEntry<'a>> {
         Ok(PageEntry::Index(IndexEntry {
             record_page_key: data,
         }))
     }
-    pub fn space_tree_entry(tag : TagData<'a>) -> ForensicResult<PageEntry<'a>> {
+    pub fn space_tree_entry(tag: TagData<'a>) -> ForensicResult<PageEntry<'a>> {
         Ok(PageEntry::SpaceTree(SpaceTreeEntry::new(tag)?))
     }
-    pub fn table_value_entry(page : &'a Page<'_>, tag : TagData<'a>) -> ForensicResult<PageEntry<'a>> {
+    pub fn table_value_entry(
+        page: &'a Page<'_>,
+        tag: TagData<'a>,
+    ) -> ForensicResult<PageEntry<'a>> {
         Ok(PageEntry::TableValue(TableValueEntry::new(page, tag)?))
     }
-    pub fn long_value_entry(_page : &'a Page<'_>, tag : TagData<'a>, page_key: &[u8]) -> ForensicResult<PageEntry<'a>> {
+    pub fn long_value_entry(
+        _page: &'a Page<'_>,
+        tag: TagData<'a>,
+        page_key: &[u8],
+    ) -> ForensicResult<PageEntry<'a>> {
         Ok(PageEntry::LongValue(LongValueEntry::new(tag, page_key)?))
     }
 
@@ -155,16 +176,16 @@ impl<'a> LeafPage<'a> {
         let tag_0 = page.get_tag_data(0)?;
         Ok(Self {
             header: LeafPageHeader::new(tag_0),
-            entries : LeafPageEntry::leaf_entries(page)?,
+            entries: LeafPageEntry::leaf_entries(page)?,
         })
     }
 }
 
 #[cfg(test)]
 mod tst {
-    use std::borrow::Cow;
-    use crate::ese::tag::Tag;
     use super::*;
+    use crate::ese::tag::Tag;
+    use std::borrow::Cow;
 
     /// Build a dummy page whose tag 1 carries `tag_data` with `tag_flags`.
     /// Tag 0 (the common page key) is present but empty.
@@ -175,8 +196,16 @@ mod tst {
         buf.extend_from_slice(tag_data);
         page.data = Cow::Owned(buf);
         page.tags = vec![
-            Tag { value_offset: 0, tag_flags: 0, value_size: 0 },
-            Tag { value_offset: 0, tag_flags, value_size: tag_data.len() as u16 },
+            Tag {
+                value_offset: 0,
+                tag_flags: 0,
+                value_size: 0,
+            },
+            Tag {
+                value_offset: 0,
+                tag_flags,
+                value_size: tag_data.len() as u16,
+            },
         ];
         page
     }
@@ -195,7 +224,10 @@ mod tst {
         let data: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
         let page = make_page(&data, 0x04);
         let result = LeafPageEntry::new(1, &page);
-        assert!(result.is_err(), "oversized local_key_size must error, not panic or overflow");
+        assert!(
+            result.is_err(),
+            "oversized local_key_size must error, not panic or overflow"
+        );
     }
 
     #[test]

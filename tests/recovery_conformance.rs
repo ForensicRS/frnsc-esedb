@@ -55,11 +55,17 @@ fn recovered_rows_are_reachable_through_a_trait_object_with_correct_columns() {
 
     let mut defunct = recovery.recovered_rows(table_name).unwrap();
     assert_eq!(defunct.column_count(), expected_columns);
-    assert!(!defunct.next().unwrap(), "verified honest zero on this fixture");
+    assert!(
+        !defunct.next().unwrap(),
+        "verified honest zero on this fixture"
+    );
 
     let mut slack = recovery.slack_rows(table_name).unwrap();
     assert_eq!(slack.column_count(), expected_columns);
-    assert!(!slack.next().unwrap(), "verified honest zero on this fixture");
+    assert!(
+        !slack.next().unwrap(),
+        "verified honest zero on this fixture"
+    );
 }
 
 /// `row_history` is documented as log-replay-derived prior versions, which
@@ -92,7 +98,9 @@ fn an_ordinary_scan_reports_allocated_rows_with_a_real_locus() {
         return;
     };
     let Some(table_name) = db.table_names().into_iter().find(|name| {
-        db.table(name).map(|t| !t.columns().is_empty()).unwrap_or(false)
+        db.table(name)
+            .map(|t| !t.columns().is_empty())
+            .unwrap_or(false)
     }) else {
         eprintln!("SKIP: fixture has no non-empty tables");
         return;
@@ -108,9 +116,15 @@ fn an_ordinary_scan_reports_allocated_rows_with_a_real_locus() {
     assert!(rows.allocated());
     assert_eq!(rows.recovery(), Recovery::Allocated);
     let Some(Locus::Record { page, .. }) = rows.locus() else {
-        panic!("a live row must report a real Locus::Record, got {:?}", rows.locus());
+        panic!(
+            "a live row must report a real Locus::Record, got {:?}",
+            rows.locus()
+        );
     };
-    assert_ne!(page, 0, "page 0 is the database header, never a table's data page");
+    assert_ne!(
+        page, 0,
+        "page 0 is the database header, never a table's data page"
+    );
 }
 
 /// A recovery cursor's scan diagnostics are reachable the same generic way
@@ -137,9 +151,17 @@ fn scan_report_distinguishes_a_recovery_scan_from_an_ordinary_read() {
     // table's data pages were still walked, and that count is exactly what
     // the old inherent API (`let (rows, _stats) = ...`) used to drop.
     let recovery = (&db as &dyn ForensicDb).as_recovery().unwrap();
-    for cursor in [recovery.recovered_rows(table_name).unwrap(), recovery.slack_rows(table_name).unwrap()] {
-        let report = cursor.scan_report().expect("a recovery cursor must report its scan");
-        assert!(report.units_scanned > 0, "the table's own pages must have been walked");
+    for cursor in [
+        recovery.recovered_rows(table_name).unwrap(),
+        recovery.slack_rows(table_name).unwrap(),
+    ] {
+        let report = cursor
+            .scan_report()
+            .expect("a recovery cursor must report its scan");
+        assert!(
+            report.units_scanned > 0,
+            "the table's own pages must have been walked"
+        );
         assert_eq!(report.admitted + report.rejected, report.candidates_found);
     }
 }

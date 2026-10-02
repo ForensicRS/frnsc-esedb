@@ -33,7 +33,8 @@ impl<'a> BranchPageHeader<'a> {
 impl<'a> BranchPageEntry<'a> {
     pub fn new(data: &'a [u8]) -> ForensicResult<BranchPageEntry<'a>> {
         if data.len() < 6 {
-            return Err(ForensicError::invalid_format("ESE", 
+            return Err(ForensicError::invalid_format(
+                "ESE",
                 "Branch Entry must have 6 or more bytes",
             ));
         }
@@ -42,11 +43,12 @@ impl<'a> BranchPageEntry<'a> {
         // Widen to `usize` *before* adding: `6 + page_key_size` as a `u16` sum
         // overflows for any `page_key_size >= 65530`, which would wrap the
         // bounds check instead of failing it and let the slices below panic.
-        let required = 6usize.checked_add(page_key_size as usize).ok_or_else(|| {
-            ForensicError::invalid_format("ESE", "Branch Entry size overflow")
-        })?;
+        let required = 6usize
+            .checked_add(page_key_size as usize)
+            .ok_or_else(|| ForensicError::invalid_format("ESE", "Branch Entry size overflow"))?;
         if data.len() < required {
-            return Err(ForensicError::invalid_format("ESE", 
+            return Err(ForensicError::invalid_format(
+                "ESE",
                 "Branch Entry size does not correspond with expected",
             ));
         }
@@ -54,7 +56,12 @@ impl<'a> BranchPageEntry<'a> {
         let child_page_number = u32::from_le_bytes(
             data[2 + page_key_size as usize..6 + page_key_size as usize]
                 .try_into()
-                .map_err(|_| ForensicError::invalid_format("ESE", "Branch Entry child page number out of bounds"))?,
+                .map_err(|_| {
+                    ForensicError::invalid_format(
+                        "ESE",
+                        "Branch Entry child page number out of bounds",
+                    )
+                })?,
         );
         Ok(BranchPageEntry {
             page_key_size,

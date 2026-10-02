@@ -71,8 +71,9 @@ pub struct LogFile {
 
 impl LogFile {
     pub fn open(path: impl AsRef<Path>) -> ForensicResult<Self> {
-        let reader = FileReader::open(path.as_ref())
-            .map_err(|e| forensic_rs::err::ForensicError::io_error_with_source(e, "Cannot open ESE log file"))?;
+        let reader = FileReader::open(path.as_ref()).map_err(|e| {
+            forensic_rs::err::ForensicError::io_error_with_source(e, "Cannot open ESE log file")
+        })?;
         Self::from_reader(Box::new(reader))
     }
 
@@ -80,7 +81,9 @@ impl LogFile {
         Self::from_reader(Box::new(SliceReader::new(data)))
     }
 
-    pub fn from_virtual_file(file: Box<dyn forensic_rs::traits::vfs::VirtualFile>) -> ForensicResult<Self> {
+    pub fn from_virtual_file(
+        file: Box<dyn forensic_rs::traits::vfs::VirtualFile>,
+    ) -> ForensicResult<Self> {
         Self::from_reader(Box::new(VirtualFileReader::new(file)?))
     }
 
@@ -90,20 +93,23 @@ impl LogFile {
             LogFileHeader::from_buff(&buf)?
         };
         let params = {
-            let want = 4096.max(header.sector_size as usize).min(reader.total_size());
-            reader
-                .read_page(0, want)
-                .ok()
-                .and_then(|buf| {
-                    if buf.len() > 0x48 {
-                        let ctx = AttachScanContext::new(header.sector_size, header.file_sectors);
-                        LogParams::scan(&buf[0x48..], &ctx).ok()
-                    } else {
-                        None
-                    }
-                })
+            let want = 4096
+                .max(header.sector_size as usize)
+                .min(reader.total_size());
+            reader.read_page(0, want).ok().and_then(|buf| {
+                if buf.len() > 0x48 {
+                    let ctx = AttachScanContext::new(header.sector_size, header.file_sectors);
+                    LogParams::scan(&buf[0x48..], &ctx).ok()
+                } else {
+                    None
+                }
+            })
         };
-        Ok(Self { reader, header, params })
+        Ok(Self {
+            reader,
+            header,
+            params,
+        })
     }
 
     pub fn header(&self) -> &LogFileHeader {
@@ -129,7 +135,9 @@ impl LogFile {
 
     pub fn sector(&self, isec: u16) -> ForensicResult<LogSector<'_>> {
         let offset = isec as usize * self.header.sector_size as usize;
-        let data = self.reader.read_page(offset, self.header.sector_size as usize)?;
+        let data = self
+            .reader
+            .read_page(offset, self.header.sector_size as usize)?;
         LogSector::new(isec, data)
     }
 
@@ -155,7 +163,8 @@ impl LogFile {
             if let SectorClass::Stale { generation } = sector.classify(&self.header) {
                 match spans.last_mut() {
                     Some(span)
-                        if span.generation == generation && span.last_sector + 1 == sector.index =>
+                        if span.generation == generation
+                            && span.last_sector + 1 == sector.index =>
                     {
                         span.last_sector = sector.index;
                         span.latest = sector.timestamp;
@@ -235,7 +244,14 @@ mod tst {
         };
         let log = LogFile::from_bytes(bytes).unwrap();
         let frontier = log.write_frontier().unwrap().unwrap();
-        assert_eq!(frontier, Lgpos { generation: 185, sector: 5, byte: 0 });
+        assert_eq!(
+            frontier,
+            Lgpos {
+                generation: 185,
+                sector: 5,
+                byte: 0
+            }
+        );
 
         let spans = log.residual_spans().unwrap();
         assert_eq!(spans.len(), 1);

@@ -57,9 +57,8 @@ impl EseDb {
     ///
     /// Pages are read on demand — the entire file is never loaded into memory.
     pub fn open(path: impl AsRef<Path>) -> ForensicResult<Self> {
-        let reader = FileReader::open(path.as_ref()).map_err(|e| {
-            ForensicError::io_error_with_source(e, "Cannot open ESE file")
-        })?;
+        let reader = FileReader::open(path.as_ref())
+            .map_err(|e| ForensicError::io_error_with_source(e, "Cannot open ESE file"))?;
         Self::from_reader(Box::new(reader))
     }
 
@@ -70,7 +69,9 @@ impl EseDb {
 
     /// Parse an ESE database from an already-open `forensic_rs` `VirtualFile`
     /// (used by [`crate::ese::format::EseFormatFactory`]).
-    pub fn from_virtual_file(file: Box<dyn forensic_rs::traits::vfs::VirtualFile>) -> ForensicResult<Self> {
+    pub fn from_virtual_file(
+        file: Box<dyn forensic_rs::traits::vfs::VirtualFile>,
+    ) -> ForensicResult<Self> {
         Self::from_reader(Box::new(crate::ese::reader::VirtualFileReader::new(file)?))
     }
 
@@ -112,7 +113,11 @@ impl EseDb {
 
     /// Names of all user tables found in the catalog.
     pub fn table_names(&self) -> Vec<&str> {
-        self.catalog.tables.iter().map(|t| t.name.as_str()).collect()
+        self.catalog
+            .tables
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect()
     }
 
     /// Get a table by name (case-insensitive).
@@ -138,7 +143,10 @@ impl EseDb {
     pub fn recovered_rows(
         &self,
         table: &str,
-    ) -> ForensicResult<(Vec<crate::ese::recovery::RecoveredRow>, crate::ese::recovery::RecoveryStats)> {
+    ) -> ForensicResult<(
+        Vec<crate::ese::recovery::RecoveredRow>,
+        crate::ese::recovery::RecoveryStats,
+    )> {
         crate::ese::recovery::defunct::recover_defunct_rows(self, table)
     }
 
@@ -149,7 +157,10 @@ impl EseDb {
     pub fn recovered_slack_rows(
         &self,
         table: &str,
-    ) -> ForensicResult<(Vec<crate::ese::recovery::RecoveredRow>, crate::ese::recovery::RecoveryStats)> {
+    ) -> ForensicResult<(
+        Vec<crate::ese::recovery::RecoveredRow>,
+        crate::ese::recovery::RecoveryStats,
+    )> {
         crate::ese::recovery::slack::recover_slack_rows(self, table)
     }
 
@@ -170,7 +181,12 @@ impl EseDb {
 
     /// Look up (or build and cache) the long-value store rooted at `lv_page`.
     fn long_values(&self, lv_page: u32) -> Option<Arc<LongValueStore>> {
-        if let Some(store) = self.lv_cache.read().unwrap_or_else(|e| e.into_inner()).get(&lv_page) {
+        if let Some(store) = self
+            .lv_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&lv_page)
+        {
             return Some(store.clone());
         }
         let store = match LongValueStore::from_db(self.reader.as_ref(), &self.header, lv_page) {
@@ -225,7 +241,10 @@ impl<'db> Table<'db> {
     /// not from this `Table` handle, so the iterator remains valid even after
     /// the `Table` value is dropped.
     pub fn iter_rows(&self) -> RowIter<'db> {
-        let lv_store = self.def.lv_fdp_page.and_then(|lv_page| self.db.long_values(lv_page));
+        let lv_store = self
+            .def
+            .lv_fdp_page
+            .and_then(|lv_page| self.db.long_values(lv_page));
         RowIter {
             db: self.db,
             schema: self.def.schema(),
@@ -268,7 +287,9 @@ impl<'db> Iterator for RowIter<'db> {
                 return Some(row);
             }
 
-            let page = self.walker.next_page(self.db.reader.as_ref(), &self.db.header)?;
+            let page = self
+                .walker
+                .next_page(self.db.reader.as_ref(), &self.db.header)?;
             let page_number = page.page_number;
             match page.process_page() {
                 Ok(tree) => {
@@ -364,12 +385,18 @@ impl Row {
             names.push(name);
             values.push(value);
         }
-        Row { names, values, index }
+        Row {
+            names,
+            values,
+            index,
+        }
     }
 
     /// Look up a column value by name (case-insensitive).
     pub fn get(&self, name: &str) -> Option<&OwnedColumnValue> {
-        self.index.get(&name.to_lowercase()).map(|&i| &self.values[i])
+        self.index
+            .get(&name.to_lowercase())
+            .map(|&i| &self.values[i])
     }
 
     /// Number of columns in this row.
@@ -384,7 +411,10 @@ impl Row {
 
     /// Iterate over `(column_name, value)` pairs in schema order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &OwnedColumnValue)> {
-        self.names.iter().zip(self.values.iter()).map(|(n, v)| (n.as_str(), v))
+        self.names
+            .iter()
+            .zip(self.values.iter())
+            .map(|(n, v)| (n.as_str(), v))
     }
 
     /// Look up a column value by position (0-based, schema order).
@@ -454,12 +484,16 @@ mod tst {
 
     #[test]
     fn esedb_from_system_identity() {
-        let Some((data, _)) = get_mdb_and_header() else { return };
+        let Some((data, _)) = get_mdb_and_header() else {
+            return;
+        };
         let db = EseDb::from_bytes(data).expect("EseDb::from_bytes should succeed");
         let names = db.table_names();
         assert!(!names.is_empty(), "expected at least one table");
         for name in &names {
-            let table = db.table(name).expect("table() should find table from table_names()");
+            let table = db
+                .table(name)
+                .expect("table() should find table from table_names()");
             assert_eq!(*name, table.name());
         }
         assert!(db.table("does-not-exist-anywhere").is_err());
@@ -467,7 +501,9 @@ mod tst {
 
     #[test]
     fn esedb_iterate_ual_clients() {
-        let Some((data, _)) = get_mdb_and_header_ual() else { return };
+        let Some((data, _)) = get_mdb_and_header_ual() else {
+            return;
+        };
         let db = EseDb::from_bytes(data).expect("EseDb::from_bytes should succeed for UAL");
         let names = db.table_names();
         assert!(!names.is_empty());
@@ -480,10 +516,14 @@ mod tst {
 
     #[test]
     fn long_value_store_is_cached_across_iter_rows_calls() {
-        let Some(bytes) = get_srum_bytes() else { return };
+        let Some(bytes) = get_srum_bytes() else {
+            return;
+        };
         let db = EseDb::from_bytes(bytes).expect("SRUDB.dat should parse");
         // Find any table with an LV tree.
-        let Some(def) = db.catalog.tables.iter().find(|t| t.lv_fdp_page.is_some()) else { return };
+        let Some(def) = db.catalog.tables.iter().find(|t| t.lv_fdp_page.is_some()) else {
+            return;
+        };
         let lv_page = def.lv_fdp_page.unwrap();
         assert!(db.lv_cache.read().unwrap().is_empty());
         let table = db.table(&def.name).unwrap();
@@ -492,6 +532,9 @@ mod tst {
         let cached = db.lv_cache.read().unwrap().get(&lv_page).unwrap().clone();
         let _ = table.iter_rows().count();
         // Second call must reuse the same Arc, not rebuild.
-        assert!(Arc::ptr_eq(&cached, db.lv_cache.read().unwrap().get(&lv_page).unwrap()));
+        assert!(Arc::ptr_eq(
+            &cached,
+            db.lv_cache.read().unwrap().get(&lv_page).unwrap()
+        ));
     }
 }

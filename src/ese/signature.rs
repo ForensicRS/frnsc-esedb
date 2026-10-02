@@ -38,7 +38,10 @@ pub enum LogTimestamp {
     /// re-derived from `time`, so the byte-exact `tmPrevGen(N) ==
     /// tmCreate(N-1)` chain check this type exists to support can never be
     /// defeated by a lossy round-trip through the decoded calendar fields.
-    Present { time: ForensicTimestamp, raw: [u8; 8] },
+    Present {
+        time: ForensicTimestamp,
+        raw: [u8; 8],
+    },
     /// Bytes present but not a valid date/time (out-of-range seconds,
     /// month, etc). All eight bytes preserved for inspection.
     Invalid { raw: [u8; 8] },
@@ -97,7 +100,9 @@ pub enum ComputerName {
     /// Not decodable as printable ASCII up to the terminator. Bytes
     /// preserved rather than a lossy string, since a garbled computer name
     /// is itself potentially significant.
-    Undecodable { raw: [u8; 16] },
+    Undecodable {
+        raw: [u8; 16],
+    },
 }
 
 /// The 28-byte ESE `SIGNATURE`: `{ u32 random; LOGTIME created; u8
@@ -119,7 +124,11 @@ impl std::fmt::Debug for Signature {
         for b in &self.raw {
             write!(f, "{b:02x}")?;
         }
-        write!(f, ", random: 0x{:08x}, computer_name: {:?} }}", self.random, self.computer_name)
+        write!(
+            f,
+            ", random: 0x{:08x}, computer_name: {:?} }}",
+            self.random, self.computer_name
+        )
     }
 }
 
@@ -133,7 +142,11 @@ impl Signature {
         let random = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
         let name_bytes: [u8; 16] = raw[12..28].try_into().unwrap_or_default();
         let computer_name = decode_computer_name(name_bytes);
-        Ok(Self { raw, random, computer_name })
+        Ok(Self {
+            raw,
+            random,
+            computer_name,
+        })
     }
 
     /// The `LOGTIME` embedded at bytes 4..12.
@@ -230,7 +243,12 @@ mod tst {
         let LogTimestamp::Invalid { raw: preserved } = sig.created() else {
             panic!("expected Invalid, not a fabricated instant");
         };
-        assert_eq!(preserved, [raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11]]);
+        assert_eq!(
+            preserved,
+            [
+                raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11]
+            ]
+        );
         assert_eq!(sig.created().instant(), None);
     }
 
@@ -252,6 +270,9 @@ mod tst {
         name[..7].copy_from_slice(b"HOST-01");
         raw[12..28].copy_from_slice(&name);
         let sig = Signature::from_buff(&raw).unwrap();
-        assert_eq!(sig.computer_name, ComputerName::Present("HOST-01".to_string()));
+        assert_eq!(
+            sig.computer_name,
+            ComputerName::Present("HOST-01".to_string())
+        );
     }
 }

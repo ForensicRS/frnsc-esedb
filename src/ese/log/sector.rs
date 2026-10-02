@@ -106,7 +106,9 @@ impl<'a> LogSector<'a> {
     /// log data sector (the stored `u32` at `+0x00` is confirmed not to be a
     /// XOR-fold of the sector). Never claim `Match`/`Mismatch` here.
     pub fn checksum_status(&self) -> ChecksumVerdict {
-        ChecksumVerdict::NotVerified { reason: NotVerifiedReason::AlgorithmUnknown }
+        ChecksumVerdict::NotVerified {
+            reason: NotVerifiedReason::AlgorithmUnknown,
+        }
     }
 
     /// Classify this sector relative to its containing file's header.
@@ -121,12 +123,16 @@ impl<'a> LogSector<'a> {
             return SectorClass::Unrecognized;
         }
         if self.self_position.generation != header.generation {
-            return SectorClass::Stale { generation: self.self_position.generation };
+            return SectorClass::Stale {
+                generation: self.self_position.generation,
+            };
         }
         if self.self_position.sector == self.index {
             SectorClass::Live
         } else {
-            SectorClass::Shadow { of: self.self_position.sector }
+            SectorClass::Shadow {
+                of: self.self_position.sector,
+            }
         }
     }
 }
@@ -250,14 +256,20 @@ mod tst {
         // header's 184. Generation must be tested first.
         let header = synthetic_header(184);
         let sector = sector_with_position(15, 174, 14);
-        assert_eq!(sector.classify(&header), SectorClass::Stale { generation: 174 });
+        assert_eq!(
+            sector.classify(&header),
+            SectorClass::Stale { generation: 174 }
+        );
     }
 
     #[test]
     fn classify_stale_when_both_generation_and_isec_differ() {
         let header = synthetic_header(185);
         let sector = sector_with_position(7, 180, 7);
-        assert_eq!(sector.classify(&header), SectorClass::Stale { generation: 180 });
+        assert_eq!(
+            sector.classify(&header),
+            SectorClass::Stale { generation: 180 }
+        );
     }
 
     #[test]
@@ -302,7 +314,9 @@ mod tst {
         let sector = sector_with_position(1, 185, 1);
         assert_eq!(
             sector.checksum_status(),
-            ChecksumVerdict::NotVerified { reason: NotVerifiedReason::AlgorithmUnknown }
+            ChecksumVerdict::NotVerified {
+                reason: NotVerifiedReason::AlgorithmUnknown
+            }
         );
     }
 
@@ -317,14 +331,22 @@ mod tst {
         let header = LogFileHeader::from_buff(&bytes).unwrap();
         let read = |i: u16| -> LogSector<'_> {
             let off = i as usize * header.sector_size as usize;
-            LogSector::new(i, Cow::Borrowed(&bytes[off..off + header.sector_size as usize])).unwrap()
+            LogSector::new(
+                i,
+                Cow::Borrowed(&bytes[off..off + header.sector_size as usize]),
+            )
+            .unwrap()
         };
         for i in 1..=5u16 {
             assert_eq!(read(i).classify(&header), SectorClass::Live, "sector {i}");
         }
         assert_eq!(read(6).classify(&header), SectorClass::Shadow { of: 5 });
         for i in 7..=14u16 {
-            assert_eq!(read(i).classify(&header), SectorClass::Stale { generation: 180 }, "sector {i}");
+            assert_eq!(
+                read(i).classify(&header),
+                SectorClass::Stale { generation: 180 },
+                "sector {i}"
+            );
         }
         assert_eq!(read(15).classify(&header), SectorClass::Unwritten);
     }
@@ -337,9 +359,15 @@ mod tst {
         };
         let header = LogFileHeader::from_buff(&bytes).unwrap();
         let off = 15usize * header.sector_size as usize;
-        let sector =
-            LogSector::new(15, Cow::Borrowed(&bytes[off..off + header.sector_size as usize])).unwrap();
-        assert_eq!(sector.self_position.sector, 14, "sanity: isec looks shadow-shaped");
+        let sector = LogSector::new(
+            15,
+            Cow::Borrowed(&bytes[off..off + header.sector_size as usize]),
+        )
+        .unwrap();
+        assert_eq!(
+            sector.self_position.sector, 14,
+            "sanity: isec looks shadow-shaped"
+        );
         assert_eq!(
             sector.classify(&header),
             SectorClass::Stale { generation: 174 },
@@ -349,9 +377,10 @@ mod tst {
 
     #[test]
     fn real_fixture_shadow_siblings_classify_as_shadow() {
-        for (path, expected_gen) in
-            [("./artifacts/sru/SRU000B6.log", 182u32), ("./artifacts/sru/SRU000B7.log", 183u32)]
-        {
+        for (path, expected_gen) in [
+            ("./artifacts/sru/SRU000B6.log", 182u32),
+            ("./artifacts/sru/SRU000B7.log", 183u32),
+        ] {
             let Ok(bytes) = std::fs::read(path) else {
                 eprintln!("SKIP: fixture '{path}' unavailable");
                 continue;
@@ -364,7 +393,11 @@ mod tst {
             )
             .unwrap();
             assert_eq!(header.generation, expected_gen, "{path}");
-            assert_eq!(sector.classify(&header), SectorClass::Shadow { of: 14 }, "{path}");
+            assert_eq!(
+                sector.classify(&header),
+                SectorClass::Shadow { of: 14 },
+                "{path}"
+            );
         }
     }
 }

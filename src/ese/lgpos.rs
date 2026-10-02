@@ -39,7 +39,11 @@ impl Lgpos {
         let byte = u16::from_le_bytes([b[0], b[1]]);
         let sector = u16::from_le_bytes([b[2], b[3]]);
         let generation = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        Ok(Self { generation, sector, byte })
+        Ok(Self {
+            generation,
+            sector,
+            byte,
+        })
     }
 
     /// Decode from the packed `u64` representation used by the database
@@ -97,7 +101,14 @@ mod tst {
         // `lgposConsistent` from artifacts/sru/SRUDB.dat @56.
         let raw = [0x43, 0x03, 0x04, 0x00, 0xb9, 0x00, 0x00, 0x00];
         let pos = Lgpos::from_buff(&raw).unwrap();
-        assert_eq!(pos, Lgpos { generation: 185, sector: 4, byte: 835 });
+        assert_eq!(
+            pos,
+            Lgpos {
+                generation: 185,
+                sector: 4,
+                byte: 835
+            }
+        );
     }
 
     #[test]
@@ -107,7 +118,11 @@ mod tst {
 
     #[test]
     fn u64_round_trip_is_lossless() {
-        let pos = Lgpos { generation: 185, sector: 4, byte: 835 };
+        let pos = Lgpos {
+            generation: 185,
+            sector: 4,
+            byte: 835,
+        };
         assert_eq!(pos, Lgpos::from_u64_le(pos.to_u64_le()));
 
         // Exhaustive-ish sweep, not just the fixture value.
@@ -118,7 +133,11 @@ mod tst {
             (182, 6, 616),
             (185, 5, 0),
         ] {
-            let pos = Lgpos { generation, sector, byte };
+            let pos = Lgpos {
+                generation,
+                sector,
+                byte,
+            };
             assert_eq!(pos, Lgpos::from_u64_le(pos.to_u64_le()));
         }
     }
@@ -129,34 +148,80 @@ mod tst {
         // the on-disk layout) would make this fail: a later generation with a
         // small byte offset must still sort after an earlier generation with
         // a large one.
-        let earlier = Lgpos { generation: 184, sector: 14, byte: 4000 };
-        let later = Lgpos { generation: 185, sector: 1, byte: 0 };
+        let earlier = Lgpos {
+            generation: 184,
+            sector: 14,
+            byte: 4000,
+        };
+        let later = Lgpos {
+            generation: 185,
+            sector: 1,
+            byte: 0,
+        };
         assert!(earlier < later);
 
-        let same_gen_earlier_sector = Lgpos { generation: 185, sector: 4, byte: 9000 };
-        let same_gen_later_sector = Lgpos { generation: 185, sector: 5, byte: 0 };
+        let same_gen_earlier_sector = Lgpos {
+            generation: 185,
+            sector: 4,
+            byte: 9000,
+        };
+        let same_gen_later_sector = Lgpos {
+            generation: 185,
+            sector: 5,
+            byte: 0,
+        };
         assert!(same_gen_earlier_sector < same_gen_later_sector);
 
-        let same_gen_sector_earlier_byte = Lgpos { generation: 185, sector: 5, byte: 0 };
-        let same_gen_sector_later_byte = Lgpos { generation: 185, sector: 5, byte: 1 };
+        let same_gen_sector_earlier_byte = Lgpos {
+            generation: 185,
+            sector: 5,
+            byte: 0,
+        };
+        let same_gen_sector_later_byte = Lgpos {
+            generation: 185,
+            sector: 5,
+            byte: 1,
+        };
         assert!(same_gen_sector_earlier_byte < same_gen_sector_later_byte);
     }
 
     #[test]
     fn is_null_only_when_every_field_is_zero() {
         assert!(Lgpos::default().is_null());
-        assert!(!Lgpos { generation: 0, sector: 0, byte: 1 }.is_null());
-        assert!(!Lgpos { generation: 1, sector: 0, byte: 0 }.is_null());
+        assert!(
+            !Lgpos {
+                generation: 0,
+                sector: 0,
+                byte: 1
+            }
+            .is_null()
+        );
+        assert!(
+            !Lgpos {
+                generation: 1,
+                sector: 0,
+                byte: 0
+            }
+            .is_null()
+        );
     }
 
     #[test]
     fn byte_offset_is_checked_and_widens_before_multiply() {
-        let pos = Lgpos { generation: 185, sector: 5, byte: 0 };
+        let pos = Lgpos {
+            generation: 185,
+            sector: 5,
+            byte: 0,
+        };
         assert_eq!(pos.byte_offset(4096).unwrap(), 5 * 4096);
 
         // Would overflow a 32-bit `usize` multiply if not widened/checked
         // first; must return an error, never panic.
-        let pathological = Lgpos { generation: 1, sector: u16::MAX, byte: u16::MAX };
+        let pathological = Lgpos {
+            generation: 1,
+            sector: u16::MAX,
+            byte: u16::MAX,
+        };
         // On a 64-bit target this succeeds (fits easily); the guarantee under
         // test is "no panic", which `.unwrap()` alone would already prove.
         let _ = pathological.byte_offset(8192);

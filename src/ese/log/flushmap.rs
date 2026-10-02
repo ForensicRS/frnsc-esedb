@@ -70,8 +70,9 @@ impl FlushMap {
     }
 
     pub fn open(path: impl AsRef<Path>) -> ForensicResult<Self> {
-        let bytes = std::fs::read(path.as_ref())
-            .map_err(|e| forensic_rs::err::ForensicError::io_error_with_source(e, "Cannot open ESE flush map"))?;
+        let bytes = std::fs::read(path.as_ref()).map_err(|e| {
+            forensic_rs::err::ForensicError::io_error_with_source(e, "Cannot open ESE flush map")
+        })?;
         Self::from_buff(&bytes)
     }
 
@@ -79,7 +80,9 @@ impl FlushMap {
     /// `0xdb083a2f` vs `xor32(4..end)=0x515cf43f`, `xor32(4..4096)=0x52a3f7c0`
     /// on the SRUM fixture). Never claim `Match`/`Mismatch` here.
     pub fn checksum_status(&self) -> ChecksumVerdict {
-        ChecksumVerdict::NotVerified { reason: NotVerifiedReason::AlgorithmUnknown }
+        ChecksumVerdict::NotVerified {
+            reason: NotVerifiedReason::AlgorithmUnknown,
+        }
     }
 }
 
@@ -97,7 +100,9 @@ mod tst {
         let map = FlushMap::from_buff(&[0u8; 4096]).unwrap();
         assert_eq!(
             map.checksum_status(),
-            ChecksumVerdict::NotVerified { reason: NotVerifiedReason::AlgorithmUnknown }
+            ChecksumVerdict::NotVerified {
+                reason: NotVerifiedReason::AlgorithmUnknown
+            }
         );
     }
 
@@ -111,6 +116,9 @@ mod tst {
         assert_eq!(map.stored_checksum, 0xdb08_3a2f);
         assert_eq!(map.version, 3);
         assert_eq!(map.field_24, 1);
-        assert!(!map.timestamps.is_empty(), "expected at least one plausible LOGTIME in the header");
+        assert!(
+            !map.timestamps.is_empty(),
+            "expected at least one plausible LOGTIME in the header"
+        );
     }
 }

@@ -57,11 +57,11 @@ impl VolumeMap {
 
         // Heuristic patterns → likely drive letter
         let system_hints: &[(&str, &str)] = &[
-            (r"\Windows\",        "C:"),
-            (r"\Program Files",   "C:"),
+            (r"\Windows\", "C:"),
+            (r"\Program Files", "C:"),
             (r"\Program Files (x86)", "C:"),
-            (r"\ProgramData\",    "C:"),
-            (r"\Users\",          "C:"),
+            (r"\ProgramData\", "C:"),
+            (r"\Users\", "C:"),
         ];
 
         for entry in index.app.values() {
@@ -75,7 +75,10 @@ impl VolumeMap {
                 let rest = &path[device.len()..];
                 for (hint, letter) in system_hints {
                     // case-insensitive search
-                    if rest.to_ascii_lowercase().contains(&hint.to_ascii_lowercase()) {
+                    if rest
+                        .to_ascii_lowercase()
+                        .contains(&hint.to_ascii_lowercase())
+                    {
                         vm.map.insert(device.to_owned(), letter.to_string());
                         break;
                     }
@@ -136,11 +139,7 @@ fn nth_component(path: &str, n: usize) -> &str {
     }
     // Path had fewer components than n; return whole thing only if we found
     // at least n-1 separators (i.e. the path IS the device prefix).
-    if found >= n - 1 {
-        path
-    } else {
-        ""
-    }
+    if found >= n - 1 { path } else { "" }
 }
 
 #[cfg(test)]
@@ -171,7 +170,10 @@ mod tests {
             AppEntry::Path(r"\Device\HarddiskVolume2\Windows\System32\foo.exe".to_owned()),
         );
         let vm = VolumeMap::autodetect(&index);
-        assert_eq!(vm.map.get(r"\Device\HarddiskVolume2").map(String::as_str), Some("C:"));
+        assert_eq!(
+            vm.map.get(r"\Device\HarddiskVolume2").map(String::as_str),
+            Some("C:")
+        );
     }
 
     #[test]

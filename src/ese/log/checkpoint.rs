@@ -67,25 +67,38 @@ impl CheckpointFile {
         let checksum_status = if !buffer.len().is_multiple_of(4) {
             // xor32_le silently ignores a trailing partial word; report that
             // honestly rather than computing over an incomplete picture.
-            ChecksumVerdict::NotVerified { reason: NotVerifiedReason::RegionUnknown }
+            ChecksumVerdict::NotVerified {
+                reason: NotVerifiedReason::RegionUnknown,
+            }
         } else {
             let computed = checksum::checkpoint_checksum(buffer);
             if computed == checksum {
                 ChecksumVerdict::Match
             } else {
-                ChecksumVerdict::Mismatch { stored: checksum, computed }
+                ChecksumVerdict::Mismatch {
+                    stored: checksum,
+                    computed,
+                }
             }
         };
 
         let params = if buffer.len() > PARAMS_BASE {
-            LogParams::scan(&buffer[PARAMS_BASE..], &super::params::AttachScanContext::unbounded())
-                .ok()
+            LogParams::scan(
+                &buffer[PARAMS_BASE..],
+                &super::params::AttachScanContext::unbounded(),
+            )
+            .ok()
         } else {
             None
         };
 
         Ok(Self {
-            checkpoint: Checkpoint { checksum, last_full_backup_checkpoint, checkpoint, log_signature },
+            checkpoint: Checkpoint {
+                checksum,
+                last_full_backup_checkpoint,
+                checkpoint,
+                log_signature,
+            },
             checksum_status,
             params,
             size: buffer.len(),
@@ -94,23 +107,32 @@ impl CheckpointFile {
 
     pub fn open(path: impl AsRef<Path>) -> ForensicResult<Self> {
         let bytes = std::fs::read(path.as_ref()).map_err(|e| {
-            forensic_rs::err::ForensicError::io_error_with_source(e, "Cannot open ESE checkpoint file")
+            forensic_rs::err::ForensicError::io_error_with_source(
+                e,
+                "Cannot open ESE checkpoint file",
+            )
         })?;
         Self::from_buff(&bytes)
     }
 
-    pub fn from_virtual_file(mut file: Box<dyn forensic_rs::traits::vfs::VirtualFile>) -> ForensicResult<Self> {
+    pub fn from_virtual_file(
+        mut file: Box<dyn forensic_rs::traits::vfs::VirtualFile>,
+    ) -> ForensicResult<Self> {
         use std::io::Read;
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| forensic_rs::err::ForensicError::io_error_with_source(e, "ESE checkpoint read"))?;
+        file.read_to_end(&mut buf).map_err(|e| {
+            forensic_rs::err::ForensicError::io_error_with_source(e, "ESE checkpoint read")
+        })?;
         Self::from_buff(&buf)
     }
 
     /// Resolve the checkpoint position to `(generation, byte offset within
     /// that log file)`, given the log set's sector size.
     pub fn resolve(&self, cb_sec: u16) -> ForensicResult<(u32, usize)> {
-        Ok((self.checkpoint.checkpoint.generation, self.checkpoint.checkpoint.byte_offset(cb_sec)?))
+        Ok((
+            self.checkpoint.checkpoint.generation,
+            self.checkpoint.checkpoint.byte_offset(cb_sec)?,
+        ))
     }
 }
 
@@ -139,7 +161,11 @@ mod tst {
         assert_eq!(file.checksum_status, ChecksumVerdict::Match);
         assert_eq!(
             file.checkpoint.checkpoint,
-            Lgpos { generation: 185, sector: 5, byte: 0 }
+            Lgpos {
+                generation: 185,
+                sector: 5,
+                byte: 0
+            }
         );
     }
 
@@ -147,7 +173,10 @@ mod tst {
     fn detects_corrupted_checksum() {
         let buf = synthetic_checkpoint(false);
         let file = CheckpointFile::from_buff(&buf).unwrap();
-        assert!(matches!(file.checksum_status, ChecksumVerdict::Mismatch { .. }));
+        assert!(matches!(
+            file.checksum_status,
+            ChecksumVerdict::Mismatch { .. }
+        ));
     }
 
     #[test]
@@ -157,7 +186,9 @@ mod tst {
         let file = CheckpointFile::from_buff(&buf).unwrap();
         assert_eq!(
             file.checksum_status,
-            ChecksumVerdict::NotVerified { reason: NotVerifiedReason::RegionUnknown }
+            ChecksumVerdict::NotVerified {
+                reason: NotVerifiedReason::RegionUnknown
+            }
         );
     }
 
@@ -176,7 +207,11 @@ mod tst {
         assert_eq!(file.checksum_status, ChecksumVerdict::Match);
         assert_eq!(
             file.checkpoint.checkpoint,
-            Lgpos { generation: 185, sector: 5, byte: 0 }
+            Lgpos {
+                generation: 185,
+                sector: 5,
+                byte: 0
+            }
         );
         assert!(file.checkpoint.last_full_backup_checkpoint.is_null());
         assert_eq!(file.resolve(4096).unwrap(), (185, 5 * 4096));

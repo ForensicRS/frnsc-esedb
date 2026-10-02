@@ -48,7 +48,9 @@ fn main() {
 
     let mut total = 0usize;
     for name in db.list_tables().expect("list_tables failed") {
-        let defunct = recovery.recovered_rows(&name).expect("defunct-row scan failed");
+        let defunct = recovery
+            .recovered_rows(&name)
+            .expect("defunct-row scan failed");
         total += print_recovered(&name, defunct, "defunct-tagged");
 
         let slack = recovery.slack_rows(&name).expect("slack scan failed");
@@ -57,6 +59,8 @@ fn main() {
 
     if total == 0 {
         println!("No recoverable rows found (a healthy, honest result on many databases --");
-        println!("see AGENTS.md for why this crate's own SRUM fixture reports zero defunct rows today).");
+        println!(
+            "see AGENTS.md for why this crate's own SRUM fixture reports zero defunct rows today)."
+        );
     }
 }

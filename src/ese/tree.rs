@@ -17,13 +17,17 @@ use forensic_rs::err::ForensicResult;
 
 use super::{
     header::Header,
-    page::{entries::PageEntry, leaf::LeafPageEntry, root::RootEntry, Page, TreePage},
+    page::{Page, TreePage, entries::PageEntry, leaf::LeafPageEntry, root::RootEntry},
     reader::PageReader,
 };
 
 /// Load a single page via the reader. Shared by every B-tree consumer
 /// (catalog, table data, long-value store).
-pub fn load_page<'r>(reader: &'r dyn PageReader, header: &Header, page_n: u32) -> ForensicResult<Page<'r>> {
+pub fn load_page<'r>(
+    reader: &'r dyn PageReader,
+    header: &Header,
+    page_n: u32,
+) -> ForensicResult<Page<'r>> {
     let offset = header.page_to_file_offset(page_n as u64)? as usize;
     let size = header.page_size as usize;
     let data = reader.read_page(offset, size)?;
@@ -103,7 +107,11 @@ impl TreeWalker {
     /// Pop and load the next unvisited, valid page, skipping (and counting)
     /// any page that fails to load or fails structural validation. Returns
     /// `None` once the walk is exhausted.
-    pub fn next_page<'r>(&mut self, reader: &'r dyn PageReader, header: &Header) -> Option<Page<'r>> {
+    pub fn next_page<'r>(
+        &mut self,
+        reader: &'r dyn PageReader,
+        header: &Header,
+    ) -> Option<Page<'r>> {
         loop {
             let page_n = self.stack.pop()?;
             let page = match load_page(reader, header, page_n) {
@@ -217,7 +225,10 @@ mod tst {
         walker.push_children(&tree);
 
         // The self-reference must be rejected as a revisit, not re-queued.
-        assert!(walker.stack.is_empty(), "self-referencing child must not be queued");
+        assert!(
+            walker.stack.is_empty(),
+            "self-referencing child must not be queued"
+        );
         assert_eq!(1, walker.stats().pages_revisited);
     }
 
@@ -227,7 +238,11 @@ mod tst {
         walker.push(2);
         walker.push(1); // cycle back to the root — must not be re-queued
         assert_eq!(1, walker.stats().pages_revisited);
-        assert_eq!(vec![1u32, 2u32], walker.stack, "page 1 must appear only once");
+        assert_eq!(
+            vec![1u32, 2u32],
+            walker.stack,
+            "page 1 must appear only once"
+        );
     }
 
     fn walker_pop_page_n(walker: &mut TreeWalker) -> Option<u32> {

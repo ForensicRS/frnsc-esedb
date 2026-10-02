@@ -26,7 +26,9 @@ use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 
 use forensic_rs::err::ForensicResult;
-use forensic_rs::traits::format::{FileSet, FileSetRole, FormatFactory, MountContext, MountKind, Mounted, ProbeScore};
+use forensic_rs::traits::format::{
+    FileSet, FileSetRole, FormatFactory, MountContext, MountKind, Mounted, ProbeScore,
+};
 use forensic_rs::traits::vfs::VirtualFile;
 
 use crate::ese::db::EseDb;
@@ -45,7 +47,11 @@ impl FormatFactory for EseFormatFactory {
         MountKind::Database
     }
 
-    fn probe(&self, file: &mut dyn VirtualFile, _ctx: &MountContext<'_>) -> ForensicResult<ProbeScore> {
+    fn probe(
+        &self,
+        file: &mut dyn VirtualFile,
+        _ctx: &MountContext<'_>,
+    ) -> ForensicResult<ProbeScore> {
         // Must restore the stream position on every path, including errors.
         let start = file.stream_position()?;
         let result = probe_inner(file);
@@ -63,8 +69,9 @@ impl FormatFactory for EseFormatFactory {
             let mut file = file;
             let mut buf = Vec::with_capacity(size);
             file.seek(SeekFrom::Start(0))?;
-            std::io::Read::read_to_end(&mut file, &mut buf)
-                .map_err(|e| forensic_rs::err::ForensicError::io_error_with_source(e, "ESE mount: read_to_end"))?;
+            std::io::Read::read_to_end(&mut file, &mut buf).map_err(|e| {
+                forensic_rs::err::ForensicError::io_error_with_source(e, "ESE mount: read_to_end")
+            })?;
             EseDb::from_bytes(buf)
         } else {
             // Large file (e.g. a multi-GiB Exchange .edb): stream pages on
@@ -120,7 +127,11 @@ impl FormatFactory for EseLogSetFactory {
         MountKind::FileSet
     }
 
-    fn probe(&self, file: &mut dyn VirtualFile, _ctx: &MountContext<'_>) -> ForensicResult<ProbeScore> {
+    fn probe(
+        &self,
+        file: &mut dyn VirtualFile,
+        _ctx: &MountContext<'_>,
+    ) -> ForensicResult<ProbeScore> {
         // The candidate for grouping is the database itself -- same sniff as
         // `EseFormatFactory`, so a directory is only ever offered as a
         // FileSet when it actually contains an ESE database to group around.
@@ -130,11 +141,18 @@ impl FormatFactory for EseLogSetFactory {
         result
     }
 
-    fn mount(&self, _file: Box<dyn VirtualFile>, ctx: &MountContext<'_>) -> ForensicResult<Mounted> {
+    fn mount(
+        &self,
+        _file: Box<dyn VirtualFile>,
+        ctx: &MountContext<'_>,
+    ) -> ForensicResult<Mounted> {
         let mut set = FileSet::new(ctx.locator().clone());
         // Determinism is the caller's job, not the filesystem's.
-        let mut names: Vec<String> =
-            ctx.siblings()?.into_iter().filter_map(|e| e.file_name().map(str::to_string)).collect();
+        let mut names: Vec<String> = ctx
+            .siblings()?
+            .into_iter()
+            .filter_map(|e| e.file_name().map(str::to_string))
+            .collect();
         names.sort();
         for name in names {
             let role = if name.ends_with(".log") {
@@ -232,8 +250,9 @@ mod tst {
         vfs.add_file("evidence/unrelated.txt", vec![0u8; 4]);
         let fs: Arc<dyn forensic_rs::traits::vfs::FileSystem> = Arc::new(vfs);
 
-        let locator = forensic_rs::prelude::EvidenceLocator::root()
-            .push(forensic_rs::prelude::LocatorSegment::Path("/evidence/SRUDB.dat".into()));
+        let locator = forensic_rs::prelude::EvidenceLocator::root().push(
+            forensic_rs::prelude::LocatorSegment::Path("/evidence/SRUDB.dat".into()),
+        );
         let limits = forensic_rs::prelude::Limits::default();
         let spill = forensic_rs::prelude::MemorySpillStore::default();
         let cancellation = forensic_rs::prelude::CancellationToken::new();
@@ -253,8 +272,15 @@ mod tst {
         assert_eq!(set.primary(), &locator);
         assert_eq!(set.by_role(&FileSetRole::Log).count(), 2);
         assert_eq!(set.by_role(&FileSetRole::Checkpoint).count(), 1);
-        assert_eq!(set.by_role(&FileSetRole::Other("flush_map".into())).count(), 1);
-        assert_eq!(set.by_role(&FileSetRole::Other("reserved_log".into())).count(), 1);
+        assert_eq!(
+            set.by_role(&FileSetRole::Other("flush_map".into())).count(),
+            1
+        );
+        assert_eq!(
+            set.by_role(&FileSetRole::Other("reserved_log".into()))
+                .count(),
+            1
+        );
         // Primary + 5 recognized siblings; `unrelated.txt` must not appear.
         assert_eq!(set.len(), 6);
     }

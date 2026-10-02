@@ -49,29 +49,37 @@ impl<'a> Iterator for EnergyUsageLtIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-        let row = self.rows.next()?;
-        let Some(auto_inc_id) = row.get_i64("AutoIncId") else { continue };
-        let Some(timestamp) = row.get_datetime("TimeStamp") else { continue };
-        let Some(app_id) = row.get_i64("AppId") else { continue };
-        let Some(user_id) = row.get_i64("UserId") else { continue };
-        return Some(EnergyUsageLt {
-            auto_inc_id,
-            timestamp,
-            app_id,
-            user_id,
-            active_ac_time: row.get_i64("ActiveAcTime"),
-            cs_ac_time: row.get_i64("CsAcTime"),
-            active_dc_time: row.get_i64("ActiveDcTime"),
-            cs_dc_time: row.get_i64("CsDcTime"),
-            active_discharge_time: row.get_i64("ActiveDischargeTime"),
-            cs_discharge_time: row.get_i64("CsDischargeTime"),
-            active_energy: row.get_i64("ActiveEnergy"),
-            cs_energy: row.get_i64("CsEnergy"),
-            designed_capacity: row.get_i64("DesignedCapacity"),
-            full_charged_capacity: row.get_i64("FullChargedCapacity"),
-            cycle_count: row.get_i64("CycleCount"),
-            configuration_hash: row.get_i64("ConfigurationHash"),
-        });
+            let row = self.rows.next()?;
+            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
+                continue;
+            };
+            let Some(timestamp) = row.get_datetime("TimeStamp") else {
+                continue;
+            };
+            let Some(app_id) = row.get_i64("AppId") else {
+                continue;
+            };
+            let Some(user_id) = row.get_i64("UserId") else {
+                continue;
+            };
+            return Some(EnergyUsageLt {
+                auto_inc_id,
+                timestamp,
+                app_id,
+                user_id,
+                active_ac_time: row.get_i64("ActiveAcTime"),
+                cs_ac_time: row.get_i64("CsAcTime"),
+                active_dc_time: row.get_i64("ActiveDcTime"),
+                cs_dc_time: row.get_i64("CsDcTime"),
+                active_discharge_time: row.get_i64("ActiveDischargeTime"),
+                cs_discharge_time: row.get_i64("CsDischargeTime"),
+                active_energy: row.get_i64("ActiveEnergy"),
+                cs_energy: row.get_i64("CsEnergy"),
+                designed_capacity: row.get_i64("DesignedCapacity"),
+                full_charged_capacity: row.get_i64("FullChargedCapacity"),
+                cycle_count: row.get_i64("CycleCount"),
+                configuration_hash: row.get_i64("ConfigurationHash"),
+            });
         } // loop
     }
 }

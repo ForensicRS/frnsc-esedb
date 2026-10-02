@@ -53,7 +53,10 @@ mod tst {
     #[test]
     fn parse_lv_segment_single_chunk() {
         let payload = [0xDE, 0xAD, 0xBE, 0xEF];
-        let tag = TagData { data: &payload, flags: 0 };
+        let tag = TagData {
+            data: &payload,
+            flags: 0,
+        };
         let key = [0x00, 0x00, 0x00, 0x2A]; // LVID = 42
         let lv = LongValueEntry::new(tag, &key).unwrap();
         assert_eq!(42, lv.lvid);
@@ -64,7 +67,10 @@ mod tst {
     #[test]
     fn parse_lv_segment_multi_chunk() {
         let payload = [0x01, 0x02];
-        let tag = TagData { data: &payload, flags: 0 };
+        let tag = TagData {
+            data: &payload,
+            flags: 0,
+        };
         // LVID = 1, offset = 256
         let key = [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00];
         let lv = LongValueEntry::new(tag, &key).unwrap();
@@ -75,7 +81,10 @@ mod tst {
 
     #[test]
     fn parse_empty_lv_segment() {
-        let tag = TagData { data: &[], flags: 0 };
+        let tag = TagData {
+            data: &[],
+            flags: 0,
+        };
         let lv = LongValueEntry::new(tag, &[]).unwrap();
         assert!(lv.data.is_empty());
         assert_eq!(0, lv.lvid);

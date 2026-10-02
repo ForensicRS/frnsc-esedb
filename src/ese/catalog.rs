@@ -30,11 +30,11 @@ const CATALOG_ROOT_PAGE: u32 = 4;
 #[repr(i16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogObjectType {
-    Table      = 1,
-    Column     = 2,
-    Index      = 3,
-    LongValue  = 4,
-    Callback   = 5,
+    Table = 1,
+    Column = 2,
+    Index = 3,
+    LongValue = 4,
+    Callback = 5,
     Other(i16),
 }
 
@@ -59,25 +59,127 @@ fn msys_objects_schema() -> TableSchema {
     TableSchema {
         name: "MSysObjects".to_owned(),
         columns: vec![
-            ColumnDef { id: 1,  col_type: ColumnType::Long,          name: "ObjidTable".into(),      flags: 0, codepage: 0 },
-            ColumnDef { id: 2,  col_type: ColumnType::Short,         name: "Type".into(),             flags: 0, codepage: 0 },
-            ColumnDef { id: 3,  col_type: ColumnType::Long,          name: "Id".into(),               flags: 0, codepage: 0 },
-            ColumnDef { id: 4,  col_type: ColumnType::Long,          name: "ColtypOrPgnoFDP".into(),  flags: 0, codepage: 0 },
-            ColumnDef { id: 5,  col_type: ColumnType::Long,          name: "SpaceUsage".into(),       flags: 0, codepage: 0 },
-            ColumnDef { id: 6,  col_type: ColumnType::Long,          name: "Flags".into(),            flags: 0, codepage: 0 },
-            ColumnDef { id: 7,  col_type: ColumnType::Long,          name: "PagesOrLocale".into(),    flags: 0, codepage: 0 },
-            ColumnDef { id: 8,  col_type: ColumnType::Bit,           name: "RootFlag".into(),         flags: 0, codepage: 0 },
-            ColumnDef { id: 9,  col_type: ColumnType::Short,         name: "RecordOffset".into(),     flags: 0, codepage: 0 },
-            ColumnDef { id: 10, col_type: ColumnType::Long,          name: "LCMapFlags".into(),       flags: 0, codepage: 0 },
-            ColumnDef { id: 11, col_type: ColumnType::UnsignedShort, name: "KeyMost".into(),          flags: 0, codepage: 0 },
+            ColumnDef {
+                id: 1,
+                col_type: ColumnType::Long,
+                name: "ObjidTable".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 2,
+                col_type: ColumnType::Short,
+                name: "Type".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 3,
+                col_type: ColumnType::Long,
+                name: "Id".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 4,
+                col_type: ColumnType::Long,
+                name: "ColtypOrPgnoFDP".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 5,
+                col_type: ColumnType::Long,
+                name: "SpaceUsage".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 6,
+                col_type: ColumnType::Long,
+                name: "Flags".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 7,
+                col_type: ColumnType::Long,
+                name: "PagesOrLocale".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 8,
+                col_type: ColumnType::Bit,
+                name: "RootFlag".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 9,
+                col_type: ColumnType::Short,
+                name: "RecordOffset".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 10,
+                col_type: ColumnType::Long,
+                name: "LCMapFlags".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 11,
+                col_type: ColumnType::UnsignedShort,
+                name: "KeyMost".into(),
+                flags: 0,
+                codepage: 0,
+            },
             // Variable columns (IDs 128+)
-            ColumnDef { id: 128, col_type: ColumnType::Text,   name: "Name".into(),          flags: 0, codepage: 1252 },
-            ColumnDef { id: 129, col_type: ColumnType::Text,   name: "TemplateTable".into(), flags: 0, codepage: 1252 },
+            ColumnDef {
+                id: 128,
+                col_type: ColumnType::Text,
+                name: "Name".into(),
+                flags: 0,
+                codepage: 1252,
+            },
+            ColumnDef {
+                id: 129,
+                col_type: ColumnType::Text,
+                name: "TemplateTable".into(),
+                flags: 0,
+                codepage: 1252,
+            },
             // Tagged columns (IDs 256+)
-            ColumnDef { id: 256, col_type: ColumnType::Binary, name: "Stats".into(),         flags: 0, codepage: 0 },
-            ColumnDef { id: 258, col_type: ColumnType::Binary, name: "DefaultValue".into(),  flags: 0, codepage: 0 },
-            ColumnDef { id: 259, col_type: ColumnType::Binary, name: "KeyFldIDs".into(),     flags: 0, codepage: 0 },
-            ColumnDef { id: 270, col_type: ColumnType::Binary, name: "CallbackData".into(),  flags: 0, codepage: 0 },
+            ColumnDef {
+                id: 256,
+                col_type: ColumnType::Binary,
+                name: "Stats".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 258,
+                col_type: ColumnType::Binary,
+                name: "DefaultValue".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 259,
+                col_type: ColumnType::Binary,
+                name: "KeyFldIDs".into(),
+                flags: 0,
+                codepage: 0,
+            },
+            ColumnDef {
+                id: 270,
+                col_type: ColumnType::Binary,
+                name: "CallbackData".into(),
+                flags: 0,
+                codepage: 0,
+            },
         ],
     }
 }
@@ -175,27 +277,29 @@ impl Catalog {
 
         // Second pass: column rows (Type == 2), index rows, LV rows.
         for row in &leaf_entries {
-            let Some(&idx) = table_index.get(&(row.objid_table as u32)) else { continue };
+            let Some(&idx) = table_index.get(&(row.objid_table as u32)) else {
+                continue;
+            };
             match row.obj_type {
-                CatalogObjectType::Column => {
-                    match ColumnType::from_u8(row.coltyp_or_pgno as u8) {
-                        Some(ct) => {
-                            tables[idx].columns.push(ColumnDef {
-                                id: row.col_id as u16,
-                                col_type: ct,
-                                name: row.name.clone(),
-                                flags: row.flags as u32,
-                                codepage: row.pages_or_locale as u32,
-                            });
-                        }
-                        None => {
-                            forensic_rs::warn!(
-                                "ESE: table '{}' column '{}' has unrecognized type byte {:#04x}; column dropped",
-                                tables[idx].name, row.name, row.coltyp_or_pgno as u8
-                            );
-                        }
+                CatalogObjectType::Column => match ColumnType::from_u8(row.coltyp_or_pgno as u8) {
+                    Some(ct) => {
+                        tables[idx].columns.push(ColumnDef {
+                            id: row.col_id as u16,
+                            col_type: ct,
+                            name: row.name.clone(),
+                            flags: row.flags as u32,
+                            codepage: row.pages_or_locale as u32,
+                        });
                     }
-                }
+                    None => {
+                        forensic_rs::warn!(
+                            "ESE: table '{}' column '{}' has unrecognized type byte {:#04x}; column dropped",
+                            tables[idx].name,
+                            row.name,
+                            row.coltyp_or_pgno as u8
+                        );
+                    }
+                },
                 CatalogObjectType::Index => {
                     tables[idx].indexes.push(row.name.clone());
                 }
@@ -231,7 +335,9 @@ impl Catalog {
 
     /// Find a table definition by name (case-insensitive).
     pub fn table(&self, name: &str) -> Option<&TableDef> {
-        self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -239,13 +345,13 @@ impl Catalog {
 
 #[derive(Debug)]
 struct OwnedRow {
-    objid_table:       i32,
-    obj_type:          CatalogObjectType,
-    col_id:            i32,   // "Id" column — column ID for column rows
-    coltyp_or_pgno:    i32,   // column type (for column rows) or pgnoFDP (for table rows)
-    flags:             i32,
-    pages_or_locale:   i32,
-    name:              String,
+    objid_table: i32,
+    obj_type: CatalogObjectType,
+    col_id: i32,         // "Id" column — column ID for column rows
+    coltyp_or_pgno: i32, // column type (for column rows) or pgnoFDP (for table rows)
+    flags: i32,
+    pages_or_locale: i32,
+    name: String,
 }
 
 impl OwnedRow {
@@ -277,9 +383,7 @@ impl OwnedRow {
             _ => 0,
         };
         let name = match get("Name") {
-            Some(ColumnValue::Text(bytes)) => {
-                String::from_utf8_lossy(bytes).into_owned()
-            }
+            Some(ColumnValue::Text(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
             _ => String::new(),
         };
 
@@ -304,10 +408,11 @@ mod tst {
 
     #[test]
     fn catalog_from_system_identity() {
-        let Some((db, header)) = get_mdb_and_header() else { return };
+        let Some((db, header)) = get_mdb_and_header() else {
+            return;
+        };
         let reader = crate::ese::reader::SliceReader::new(db);
-        let catalog = Catalog::from_db(&reader, &header)
-            .expect("catalog parse should succeed");
+        let catalog = Catalog::from_db(&reader, &header).expect("catalog parse should succeed");
         assert!(
             !catalog.tables.is_empty(),
             "expected at least one table in SystemIdentity.mdb catalog"
@@ -320,7 +425,9 @@ mod tst {
 
     #[test]
     fn catalog_from_ual_current() {
-        let Some((db, header)) = get_mdb_and_header_ual() else { return };
+        let Some((db, header)) = get_mdb_and_header_ual() else {
+            return;
+        };
         let reader = crate::ese::reader::SliceReader::new(db);
         let catalog = Catalog::from_db(&reader, &header)
             .expect("catalog parse should succeed for UAL/Current.mdb");
@@ -329,7 +436,12 @@ mod tst {
             "expected at least one table in UAL Current.mdb catalog"
         );
         for tbl in &catalog.tables {
-            println!("  table: {} (fdp_page={}) columns={}", tbl.name, tbl.fdp_page, tbl.columns.len());
+            println!(
+                "  table: {} (fdp_page={}) columns={}",
+                tbl.name,
+                tbl.fdp_page,
+                tbl.columns.len()
+            );
         }
     }
 }

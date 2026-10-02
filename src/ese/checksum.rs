@@ -35,7 +35,10 @@ pub const LOG_HEADER_CHECKSUM_SEED: u32 = 0x89ab_cdef;
 /// `artifacts/sru/`. The range is `[4..cb_sec]` -- exactly one sector,
 /// **not** `[4..sector0.len()]` -- so a caller who passes more than one
 /// sector still gets the right answer.
-pub fn log_file_header_checksum(sector0: &[u8], cb_sec: u16) -> forensic_rs::err::ForensicResult<u32> {
+pub fn log_file_header_checksum(
+    sector0: &[u8],
+    cb_sec: u16,
+) -> forensic_rs::err::ForensicResult<u32> {
     let cb_sec = cb_sec as usize;
     forensic_rs::ensure_min_length!(cb_sec, sector0.len(), "ESE log header checksum region");
     Ok(LOG_HEADER_CHECKSUM_SEED ^ xor32_le(&sector0[4..cb_sec]))
@@ -73,10 +76,15 @@ pub enum NotVerifiedReason {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChecksumVerdict {
     Match,
-    Mismatch { stored: u32, computed: u32 },
+    Mismatch {
+        stored: u32,
+        computed: u32,
+    },
     /// No verified algorithm/region for this structure. Never elided into
     /// `Match` -- see the module documentation.
-    NotVerified { reason: NotVerifiedReason },
+    NotVerified {
+        reason: NotVerifiedReason,
+    },
 }
 
 #[cfg(test)]
@@ -110,7 +118,10 @@ mod tst {
         // two-sector buffer with cb_sec=4096 must ignore it entirely.
         let mut two_sectors = sector0.clone();
         two_sectors.extend(vec![0xAAu8; 4096]);
-        assert_eq!(log_file_header_checksum(&two_sectors, 4096).unwrap(), expected);
+        assert_eq!(
+            log_file_header_checksum(&two_sectors, 4096).unwrap(),
+            expected
+        );
     }
 
     #[test]

@@ -40,24 +40,32 @@ impl<'a> Iterator for EnergyUsageIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-        let row = self.rows.next()?;
-        let Some(auto_inc_id) = row.get_i64("AutoIncId") else { continue };
-        let Some(timestamp) = row.get_datetime("TimeStamp") else { continue };
-        let Some(app_id) = row.get_i64("AppId") else { continue };
-        let Some(user_id) = row.get_i64("UserId") else { continue };
-        return Some(EnergyUsage {
-            auto_inc_id,
-            timestamp,
-            app_id,
-            user_id,
-            event_timestamp: row.get_datetime("EventTimestamp"),
-            state_transition: row.get_i64("StateTransition"),
-            designed_capacity: row.get_i64("DesignedCapacity"),
-            full_charged_capacity: row.get_i64("FullChargedCapacity"),
-            charge_level: row.get_i64("ChargeLevel"),
-            cycle_count: row.get_i64("CycleCount"),
-            configuration_hash: row.get_i64("ConfigurationHash"),
-        });
+            let row = self.rows.next()?;
+            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
+                continue;
+            };
+            let Some(timestamp) = row.get_datetime("TimeStamp") else {
+                continue;
+            };
+            let Some(app_id) = row.get_i64("AppId") else {
+                continue;
+            };
+            let Some(user_id) = row.get_i64("UserId") else {
+                continue;
+            };
+            return Some(EnergyUsage {
+                auto_inc_id,
+                timestamp,
+                app_id,
+                user_id,
+                event_timestamp: row.get_datetime("EventTimestamp"),
+                state_transition: row.get_i64("StateTransition"),
+                designed_capacity: row.get_i64("DesignedCapacity"),
+                full_charged_capacity: row.get_i64("FullChargedCapacity"),
+                charge_level: row.get_i64("ChargeLevel"),
+                cycle_count: row.get_i64("CycleCount"),
+                configuration_hash: row.get_i64("ConfigurationHash"),
+            });
         } // loop
     }
 }

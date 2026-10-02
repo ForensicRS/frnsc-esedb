@@ -56,7 +56,9 @@ fn main() {
     let mut users: Vec<_> = db.index.user.iter().collect();
     users.sort_by_key(|&(id, _)| id);
     for (id, sid) in &users {
-        let logon = db.index.logon_id_for_user(**id)
+        let logon = db
+            .index
+            .logon_id_for_user(**id)
             .map(|l| format!(" (logon id: {l})"))
             .unwrap_or_default();
         println!("  [{id:>6}] {sid}{logon}");
@@ -72,7 +74,9 @@ fn main() {
             println!("  (no records)");
         }
         for r in &records {
-            let app = db.index.resolve_app(r.app_id)
+            let app = db
+                .index
+                .resolve_app(r.app_id)
                 .map(|e| e.name().to_owned())
                 .unwrap_or_else(|| format!("<id:{}>", r.app_id));
             println!(
@@ -98,7 +102,9 @@ fn main() {
             println!("  (no records)");
         }
         for r in &records {
-            let app = db.index.resolve_app(r.app_id)
+            let app = db
+                .index
+                .resolve_app(r.app_id)
                 .map(|e| e.name().to_owned())
                 .unwrap_or_else(|| format!("<id:{}>", r.app_id));
             println!(
@@ -122,7 +128,9 @@ fn main() {
             println!("  (no records)");
         }
         for r in &records {
-            let app = db.index.resolve_app(r.app_id)
+            let app = db
+                .index
+                .resolve_app(r.app_id)
                 .map(|e| e.name().to_owned())
                 .unwrap_or_else(|| format!("<id:{}>", r.app_id));
             println!(
@@ -145,7 +153,9 @@ fn main() {
             println!("  (no records)");
         }
         for r in &records {
-            let app = db.index.resolve_app(r.app_id)
+            let app = db
+                .index
+                .resolve_app(r.app_id)
                 .map(|e| e.name().to_owned())
                 .unwrap_or_else(|| format!("<id:{}>", r.app_id));
             println!(
@@ -216,14 +226,12 @@ fn main() {
             println!("  (no records)");
         }
         for r in &records {
-            let app = db.index.resolve_app(r.app_id)
+            let app = db
+                .index
+                .resolve_app(r.app_id)
                 .map(|e| e.name().to_owned())
                 .unwrap_or_else(|| format!("<id:{}>", r.app_id));
-            println!(
-                "  [{:>4}] {app:50}  usage_uWh={:?}",
-                r.auto_inc_id,
-                r.usage,
-            );
+            println!("  [{:>4}] {app:50}  usage_uWh={:?}", r.auto_inc_id, r.usage,);
         }
     } else {
         println!("  (table not present)");
@@ -239,14 +247,14 @@ fn main() {
             println!("  (no records)");
         }
         for r in &records {
-            let app = db.index.resolve_app(r.app_id)
+            let app = db
+                .index
+                .resolve_app(r.app_id)
                 .map(|e| e.name().to_owned())
                 .unwrap_or_else(|| format!("<id:{}>", r.app_id));
             println!(
                 "  [{:>4}] {app:50}  type={:?}  payload={:?} bytes",
-                r.auto_inc_id,
-                r.notification_type,
-                r.payload_size,
+                r.auto_inc_id, r.notification_type, r.payload_size,
             );
         }
     } else {
@@ -257,24 +265,37 @@ fn main() {
     // ── Cross-table timeline summary ──────────────────────────────────────
 
     println!("=== Timeline (all tables, first 15 events sorted by timestamp) ===");
-    let events = db.timeline().with_all().sorted().expect("timeline build should succeed");
+    let events = db
+        .timeline()
+        .with_all()
+        .sorted()
+        .expect("timeline build should succeed");
     println!("  Total events: {}", events.len());
     for event in events.iter().take(15) {
         let t = event.timestamp();
-        let ts = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second());
-        let app = event.app_id()
+        let ts = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year(),
+            t.month(),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+        let app = event
+            .app_id()
             .and_then(|id| db.index.resolve_app(id))
             .map(|e| e.name().to_owned())
             .unwrap_or_else(|| "-".to_owned());
         let kind = match event {
-            frnsc_esedb::srum::TimelineEvent::AppResource(_)        => "AppResource",
-            frnsc_esedb::srum::TimelineEvent::AppTimeline(_)        => "AppTimeline",
-            frnsc_esedb::srum::TimelineEvent::NetworkUsage(_)       => "NetworkUsage",
+            frnsc_esedb::srum::TimelineEvent::AppResource(_) => "AppResource",
+            frnsc_esedb::srum::TimelineEvent::AppTimeline(_) => "AppTimeline",
+            frnsc_esedb::srum::TimelineEvent::NetworkUsage(_) => "NetworkUsage",
             frnsc_esedb::srum::TimelineEvent::NetworkConnectivity(_) => "NetConnect",
-            frnsc_esedb::srum::TimelineEvent::EnergyUsage(_)        => "EnergyUsage",
-            frnsc_esedb::srum::TimelineEvent::EnergyUsageLt(_)      => "EnergyLt",
-            frnsc_esedb::srum::TimelineEvent::EnergyEstimator(_)    => "EnergyEst",
-            frnsc_esedb::srum::TimelineEvent::PushNotification(_)   => "PushNotif",
+            frnsc_esedb::srum::TimelineEvent::EnergyUsage(_) => "EnergyUsage",
+            frnsc_esedb::srum::TimelineEvent::EnergyUsageLt(_) => "EnergyLt",
+            frnsc_esedb::srum::TimelineEvent::EnergyEstimator(_) => "EnergyEst",
+            frnsc_esedb::srum::TimelineEvent::PushNotification(_) => "PushNotif",
         };
         println!("  ts={ts:>20}  {kind:14}  {app}");
     }

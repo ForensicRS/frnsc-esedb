@@ -13,8 +13,8 @@
 //! cargo run --example log_set -- artifacts/sru/SRUDB.dat
 //! ```
 
-use frnsc_esedb::ese::log::EseLogSet;
 use frnsc_esedb::EseDb;
+use frnsc_esedb::ese::log::EseLogSet;
 
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
@@ -23,17 +23,25 @@ fn main() {
     });
 
     let db = EseDb::open(&path).expect("failed to open ESE database");
-    let dir = std::path::Path::new(&path).parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = std::path::Path::new(&path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
 
     let Some(set) = EseLogSet::for_database(&db, dir).expect("log-set discovery failed") else {
-        println!("No log set found for this database's signature in {}.", dir.display());
+        println!(
+            "No log set found for this database's signature in {}.",
+            dir.display()
+        );
         println!("(Recovery status without logs is always Undetermined, not a synonym for clean.)");
         return;
     };
 
     let report = set.report(Some(db.header()));
 
-    println!("ESE TRANSACTION LOG SET -- base name {:?}", report.base_name);
+    println!(
+        "ESE TRANSACTION LOG SET -- base name {:?}",
+        report.base_name
+    );
     println!(
         "Generations present : {:?}{}",
         report.generations_present,
@@ -44,7 +52,10 @@ fn main() {
         }
     );
     if let Some(cp) = report.checkpoint {
-        println!("Checkpoint          : generation {}, sector {}, byte {}", cp.generation, cp.sector, cp.byte);
+        println!(
+            "Checkpoint          : generation {}, sector {}, byte {}",
+            cp.generation, cp.sector, cp.byte
+        );
     } else {
         println!("Checkpoint          : none found");
     }

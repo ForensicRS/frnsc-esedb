@@ -18,23 +18,38 @@ impl TryFrom<LogTime> for ForensicTimestamp {
         let bf = value.0.to_le_bytes();
         let seconds = bf[0];
         if seconds > 59 {
-            return Err(ForensicError::invalid_format("ESE", "Seconds must be between 0 and 59"));
+            return Err(ForensicError::invalid_format(
+                "ESE",
+                "Seconds must be between 0 and 59",
+            ));
         }
         let minutes = bf[1];
         if minutes > 59 {
-            return Err(ForensicError::invalid_format("ESE", "Minutes must be between 0 and 59"));
+            return Err(ForensicError::invalid_format(
+                "ESE",
+                "Minutes must be between 0 and 59",
+            ));
         }
         let hours = bf[2];
         if hours > 23 {
-            return Err(ForensicError::invalid_format("ESE", "Hours must be between 0 and 23"));
+            return Err(ForensicError::invalid_format(
+                "ESE",
+                "Hours must be between 0 and 23",
+            ));
         }
         let day = bf[3];
         if !(1..=31).contains(&day) {
-            return Err(ForensicError::invalid_format("ESE", "Day must be between 1 and 31"));
+            return Err(ForensicError::invalid_format(
+                "ESE",
+                "Day must be between 1 and 31",
+            ));
         }
         let month = bf[4];
         if !(1..=12).contains(&month) {
-            return Err(ForensicError::invalid_format("ESE", "Month must be between 1 and 12"));
+            return Err(ForensicError::invalid_format(
+                "ESE",
+                "Month must be between 1 and 12",
+            ));
         }
         let year = bf[5] as u64 + 1900;
 
@@ -47,8 +62,11 @@ impl TryFrom<LogTime> for ForensicTimestamp {
         };
         let days_years = to_days_since_begining(year);
         let days_elapsed = days_years + acumulated_day_month + (day as u64 - 1);
-        let total = ((days_elapsed * 24 + hours as u64) * 3600 + minutes as u64 * 60 + seconds as u64)
-            * 1000 * 1000 * 10;
+        let total =
+            ((days_elapsed * 24 + hours as u64) * 3600 + minutes as u64 * 60 + seconds as u64)
+                * 1000
+                * 1000
+                * 10;
         Ok(ForensicTimestamp::from_win_filetime(total))
     }
 }
@@ -73,7 +91,9 @@ fn should_convert_to_filetime() {
     // 2020-11-09 15:45:00 — verified directly against
     // `artifacts/sru/SRUDB.dat`'s header `shutdown_datetime` field
     // (bytes: sec=0, min=45, hour=15, day=9, month=11, year=120→2020).
-    let time = LogTime(u64::from_le_bytes([0x00, 0x2d, 0x0f, 0x09, 0x0b, 0x78, 0x00, 0x00]));
+    let time = LogTime(u64::from_le_bytes([
+        0x00, 0x2d, 0x0f, 0x09, 0x0b, 0x78, 0x00, 0x00,
+    ]));
     let ts: ForensicTimestamp = time.try_into().unwrap();
     assert_eq!(2020, ts.year());
     assert_eq!(11, ts.month());
@@ -88,7 +108,10 @@ fn all_zero_bytes_is_an_invalid_timestamp() {
     // month=0, day=0 are both out of the (now correctly) 1-based valid range.
     let time = LogTime(u64::from_le_bytes([0, 0, 0, 0, 0, 0, 0, 0]));
     let result: Result<ForensicTimestamp, _> = time.try_into();
-    assert!(result.is_err(), "day=0/month=0 must be rejected, not silently accepted");
+    assert!(
+        result.is_err(),
+        "day=0/month=0 must be rejected, not silently accepted"
+    );
 }
 
 #[test]
@@ -111,6 +134,10 @@ fn days_since_beginning_matches_naive_loop() {
         total
     }
     for year in [1601, 1602, 1700, 1900, 2000, 2020, 2024, 2100] {
-        assert_eq!(naive(year), to_days_since_begining(year), "mismatch for year {year}");
+        assert_eq!(
+            naive(year),
+            to_days_since_begining(year),
+            "mismatch for year {year}"
+        );
     }
 }

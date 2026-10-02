@@ -100,13 +100,15 @@ impl LogFileHeader {
         // Defense in depth: `declared_file_size` below also checks this, but
         // failing here means a caller can never even construct a
         // `LogFileHeader` whose own geometry cannot address itself.
-        (cb_sec as usize).checked_mul(csec_lg_file as usize).ok_or_else(|| {
-            forensic_rs::invalid_offset!(
-                "ESE log declared_file_size",
-                csec_lg_file as i64,
-                cb_sec as u64
-            )
-        })?;
+        (cb_sec as usize)
+            .checked_mul(csec_lg_file as usize)
+            .ok_or_else(|| {
+                forensic_rs::invalid_offset!(
+                    "ESE log declared_file_size",
+                    csec_lg_file as i64,
+                    cb_sec as u64
+                )
+            })?;
 
         let mut log_signature_raw = [0u8; 28];
         log_signature_raw.copy_from_slice(&repr.log_signature);
@@ -131,13 +133,15 @@ impl LogFileHeader {
     /// overflow at parse time; this is the accessor callers should use
     /// rather than repeating the multiplication.
     pub fn declared_file_size(&self) -> ForensicResult<usize> {
-        (self.sector_size as usize).checked_mul(self.file_sectors as usize).ok_or_else(|| {
-            forensic_rs::invalid_offset!(
-                "ESE log declared_file_size",
-                self.file_sectors as i64,
-                self.sector_size as u64
-            )
-        })
+        (self.sector_size as usize)
+            .checked_mul(self.file_sectors as usize)
+            .ok_or_else(|| {
+                forensic_rs::invalid_offset!(
+                    "ESE log declared_file_size",
+                    self.file_sectors as i64,
+                    self.sector_size as u64
+                )
+            })
     }
 
     /// The sector-index range that holds log data (excludes the header
@@ -152,8 +156,13 @@ impl LogFileHeader {
     pub fn verify_checksum(&self, sector0: &[u8]) -> ChecksumVerdict {
         match checksum::log_file_header_checksum(sector0, self.sector_size) {
             Ok(computed) if computed == self.checksum => ChecksumVerdict::Match,
-            Ok(computed) => ChecksumVerdict::Mismatch { stored: self.checksum, computed },
-            Err(_) => ChecksumVerdict::NotVerified { reason: NotVerifiedReason::RegionUnknown },
+            Ok(computed) => ChecksumVerdict::Mismatch {
+                stored: self.checksum,
+                computed,
+            },
+            Err(_) => ChecksumVerdict::NotVerified {
+                reason: NotVerifiedReason::RegionUnknown,
+            },
         }
     }
 }
@@ -239,7 +248,9 @@ mod tst {
         let short_sector = vec![0u8; 10];
         assert_eq!(
             header.verify_checksum(&short_sector),
-            ChecksumVerdict::NotVerified { reason: NotVerifiedReason::RegionUnknown }
+            ChecksumVerdict::NotVerified {
+                reason: NotVerifiedReason::RegionUnknown
+            }
         );
     }
 
@@ -264,7 +275,11 @@ mod tst {
             assert_eq!(header.file_sectors, 16, "{path}");
             assert_eq!(header.database_page_size, 4096, "{path}");
             assert_eq!(header.declared_file_size().unwrap(), bytes.len(), "{path}");
-            assert_eq!(header.verify_checksum(&bytes), ChecksumVerdict::Match, "{path}");
+            assert_eq!(
+                header.verify_checksum(&bytes),
+                ChecksumVerdict::Match,
+                "{path}"
+            );
             assert_eq!(header.major, 8, "{path}");
             assert_eq!(header.minor, 4000, "{path}");
             assert_eq!(header.update_major, 5, "{path}");
@@ -318,7 +333,10 @@ mod tst {
             signatures.push(LogFileHeader::from_buff(&bytes).unwrap().log_signature);
         }
         for sig in &signatures[1..] {
-            assert_eq!(sig, &signatures[0], "signLog mismatch across the fixture set");
+            assert_eq!(
+                sig, &signatures[0],
+                "signLog mismatch across the fixture set"
+            );
         }
     }
 }
