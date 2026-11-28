@@ -183,7 +183,7 @@ pub fn export_recovered<W: Write + 'static, S: Write + 'static>(
     for recovered in rows {
         let locus = recovered.locus();
         let id = source.mint(acquisition, recovered.recovery());
-        let mut data = ForensicData::new(evidence_id, Artifact::Unknown, id);
+        let mut data = ForensicData::new(evidence_id, Artifact::UNKNOWN, id);
 
         data.insert(
             FIELD_TABLE.into(),

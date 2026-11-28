@@ -120,7 +120,7 @@ impl Default for SrumParserFactory {
                 env!("CARGO_PKG_VERSION"),
             )
             // Never left empty: empty means "every artifact".
-            .with_artifacts(vec![Artifact::Windows(WindowsArtifacts::SRU)])
+            .with_artifacts(vec![Artifact::from(WindowsArtifacts::SRU)])
             .with_requirements(vec![Requirement::Artifact(ArtifactRef::from_static(
                 DEFINITION,
             ))]),
@@ -346,7 +346,7 @@ pub(crate) fn to_forensic_data(
     event: TimelineEvent,
 ) -> ForensicData {
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Windows(WindowsArtifacts::SRU), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(WindowsArtifacts::SRU), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, DEFINITION);
     data.set("srum.table", table_label(&event));
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(declared, vec![DEFINITION]);
         assert_eq!(
             parser.descriptor().artifacts.as_ref(),
-            &[Artifact::Windows(WindowsArtifacts::SRU)]
+            &[Artifact::from(WindowsArtifacts::SRU)]
         );
     }
 

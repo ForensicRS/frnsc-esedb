@@ -91,6 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Builds against forensic-rs 0.14 again: open `Artifact` names (`Artifact::from`,
+  `Artifact::UNKNOWN`) and the required `FormatFactory::version()`, which the ESE format factories
+  report as the crate version so a run manifest names them (forensic-rs ADR-0004).
 - **Documentation**: `.jfm` was described as a mountable ESE database (`.mdb`/`.edb`/`.dat`/`.jfm`) in `src/lib.rs`, `src/ese/format.rs`, and `AGENTS.md`. It is not — confirmed `SRUDB.jfm`'s magic word at offset 4 is `3`, not the ESE header signature `0x89abcdef`, so `EseFormatFactory::probe` has always correctly scored it `ProbeScore::No`. A `.jfm` is a flush map belonging to a database, parsed separately via `ese::log::flushmap::FlushMap`.
 
 ### Discovered, not yet acted on

@@ -110,11 +110,8 @@ struct Context<'a> {
 
 impl Context<'_> {
     fn record(&self, provenance: ProvenanceId, table: &'static str) -> ForensicData {
-        let mut data = ForensicData::new(
-            self.host,
-            Artifact::Windows(WindowsArtifacts::UAL),
-            provenance,
-        );
+        let mut data =
+            ForensicData::new(self.host, Artifact::from(WindowsArtifacts::UAL), provenance);
         data.set("ual.table", table);
         data.set("ual.database", self.path.to_string());
         data.set(dictionary::ARTIFACT_LOCATED_BY, self.found_by.as_str());
@@ -346,7 +343,7 @@ impl Default for UalParserFactory {
                  role first/last use, DNS, virtual machines and the server's identity",
                 env!("CARGO_PKG_VERSION"),
             )
-            .with_artifacts(vec![Artifact::Windows(WindowsArtifacts::UAL)])
+            .with_artifacts(vec![Artifact::from(WindowsArtifacts::UAL)])
             .with_requirements(vec![Requirement::Artifact(ArtifactRef::from_static(
                 DEFINITION,
             ))]),

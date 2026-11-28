@@ -39,6 +39,10 @@ use crate::ese::reader::VirtualFileReader;
 pub struct EseFormatFactory;
 
 impl FormatFactory for EseFormatFactory {
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn name(&self) -> &'static str {
         "ese"
     }
@@ -119,6 +123,10 @@ fn probe_inner(file: &mut dyn VirtualFile) -> ForensicResult<ProbeScore> {
 pub struct EseLogSetFactory;
 
 impl FormatFactory for EseLogSetFactory {
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn name(&self) -> &'static str {
         "ese_log_set"
     }
