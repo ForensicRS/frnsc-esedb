@@ -126,6 +126,35 @@ src/
 - **Do not claim the per-table loop separates "table absent" from "table unreadable". It does not.** An earlier version of this file and of `FINDINGS.md` said it did; that was wrong and is corrected in both. `EseDb::table()`'s only error is `DataAccess(Missing)`, the exact variant `tolerate_missing` swallows, and page-level corruption is absorbed inside `RowIter::next`. So the parser's per-table `Err` arm is unreachable today — it is kept, and marked, as defensive structure for when a table accessor gains a non-missing failure mode. A corrupt-but-present table currently emits zero records and zero errors, identical to an absent one. The honest signal is `RowIter::stats().pages_unparsable`, which nothing reads yet; see the workspace `FINDINGS.md` and FOR-12. If you make that distinction real, make a present-but-unreadable table prove it in a test — the reason this was wrong the first time is that nothing could exercise the claim. `fixtures::srum::srum_database_with_unreadable_table` now builds one, and `fixtures::srum::tst::a_present_but_unreadable_table_is_ok_with_zero_rows_not_missing` pins today's indistinguishable behaviour, so that change has a test it has to break.
 - **The SRUM parser locates `SRUDB.dat` only through the artifact catalog** (`ParseContext::resolve_artifact` over `parser::DEFINITION`), never a local glob list; `can_parse` returns `false` when a run configured no `ArtifactCatalog`. Its happy path is tested **unconditionally** against `fixtures::srum::srum_database()`, and *also* fixture-gated end to end on `artifacts/sru/SRUDB.dat`. Keep both: the synthetic database proves this crate's own layers agree on real bytes, the real sample is the only thing that shows they agree with Windows.
 
+## Fuzzing
+
+`fuzz/` holds cargo-fuzz targets over every public entry point that parses evidence bytes. A
+timeout or an out-of-memory report is a finding, like a crash: `-timeout`, `-malloc_limit_mb` and
+`-rss_limit_mb` are part of every run, and each target panics when a stream does not end within
+`MAX_CALLS` items.
+
+| Target | Entry point |
+|---|---|
+| `ese_db` | `EseDb::from_bytes` (and `from_virtual_file`): catalog, then every table read to the end through `Table::iter_rows` (data trees, long-value trees, tagged columns), the `ForensicDb` cursor, both `RecoverRows` sources and `EseDb::row_history` |
+| `ese_srum` | `SrumDatabase::from_db` over the same bytes: every SRUM table iterator, then the `with_all()` timeline |
+| `ese_ual` | `UalParserFactory` over an in-memory `SystemIdentity.mdb`, to the last record |
+| `ese_log` | `LogFile::from_bytes` (header, params, every sector, write frontier, residual spans), `CheckpointFile::from_buff`, `FlushMap::from_buff`, `probe_log_file` |
+
+Seeds are synthetic: the databases `frnsc_esedb::fixtures` builds (`srum::srum_database()`,
+`ual::system_identity_database()`, `ual::client_database()`), a synthetic log/checkpoint, and the
+public plaso UAL databases from forensic-testenv (`tools/fetch.py --id esedb-ual-systemidentity
+--id esedb-ual-guid`), which carry the branch pages and long-value trees the fixtures do not.
+Write each into `fuzz/corpus/<target>/`, then:
+
+```bash
+cargo +nightly fuzz run ese_db fuzz/corpus/ese_db -- -max_total_time=600 -timeout=10 \
+  -malloc_limit_mb=2048 -rss_limit_mb=2048
+```
+
+forensic-rs 0.14 resolves through the gitignored `.cargo/config.toml` patch, as for the crate
+itself. Never seed a target with a case database or log: crash inputs land in `fuzz/artifacts/`
+and carry the seed's bytes. Turn each finding into a synthetic unit test before fixing it.
+
 ## Testing
 
 ```sh

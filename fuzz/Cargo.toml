@@ -1,0 +1,46 @@
+[package]
+name = "frnsc-esedb-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the parent package's build: `cargo +nightly fuzz run <target>` from the repo root.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+forensic-rs = "0.14"
+
+[dependencies.frnsc-esedb]
+path = ".."
+
+[[bin]]
+name = "ese_db"
+path = "fuzz_targets/ese_db.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ese_srum"
+path = "fuzz_targets/ese_srum.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ese_ual"
+path = "fuzz_targets/ese_ual.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ese_log"
+path = "fuzz_targets/ese_log.rs"
+test = false
+doc = false
+bench = false
