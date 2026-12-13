@@ -106,6 +106,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On `artifacts/sru/SRUDB.dat`, 14 pages look defunct-tagged under a naive whole-file scan, and a separate whole-file scan finds 537 KB of non-zero page slack — but **neither** is reachable from any table's current B-tree (data, LV, or catalog). Both `recovery::defunct` and `recovery::slack` correctly report zero for this fixture (verified twice over, not a bug — see each module's `real_srum_fixture_*` tests, and `slack`'s note that the region-finding now also covers interior gaps, not just trailing ones). The actual recoverable content here sits in fully unlinked (freed) pages, or pages belonging to untracked trees (secondary indexes) — a materially riskier recovery source needing its own admission gate, since an orphaned page's original owning table can't be read off it directly without guessing a schema.
 - Individual transaction-log-record (LR) decoding, `.jfm`'s page-flush-state bitmap, the log data-sector checksum algorithm, and log replay are all out of scope for this release — see `src/ese/log/mod.rs`'s module documentation for why each was deliberately not attempted. Log-borne row recovery (a lighter-weight alternative once considered) was also skipped for the same reason: it would need the identical LR-decoding capability. This is also why `RecoverRows::row_history` is left at its trait default rather than implemented.
+- Memory amplification paths found by reading the code during the fuzzing pass (R7), not
+  reproduced by the fuzz targets and not yet bounded: (1) `EseDb::lv_cache` keeps one
+  `LongValueStore` per long-value root page for the life of the database, and distinct roots
+  whose branches lead into the same leaf pages each hold their own copy, so it can grow to about
+  (root pages × file size); (2) `RowIter` copies a long value into every column that names its
+  LVID, so a row with many long-value columns naming one large value holds that many copies;
+  (3) every decoded `Row` clones each column name, and `row_history` and both recovery sources
+  keep every row they read, so a hostile catalog with thousands of columns multiplies that by the
+  row count (and `decode_record` is O(columns × tagged columns) per row). Each needs a byte
+  budget with a reported refusal, and a multi-page synthetic fixture (catalog, long-value tree)
+  to test it.
 
 ## [0.2.0] - Unreleased
 
