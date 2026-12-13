@@ -91,6 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A page whose tags point at the same bytes over and over (at most 1,024 tags on a 4 KiB page,
+  each up to the whole page) was read as that many entries, so one page became a thousand copies
+  of a value: a few MB of hostile database held gigabytes in the long-value store, the catalog and
+  the recovery sources, which keep everything they read. A page's tags are disjoint slices of it,
+  so the tag array is now read only while the tags together address no more bytes than the page
+  holds; the rest are not read, with a `warn!`. Row counts on real databases are unchanged.
 - Builds against forensic-rs 0.14 again: open `Artifact` names (`Artifact::from`,
   `Artifact::UNKNOWN`) and the required `FormatFactory::version()`, which the ESE format factories
   report as the crate version so a run manifest names them (forensic-rs ADR-0004).

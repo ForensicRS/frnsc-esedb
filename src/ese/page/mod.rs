@@ -403,6 +403,11 @@ impl<'p> Page<'p> {
             {
                 let mut tags = Vec::with_capacity(page_header.available_page_tag as usize);
                 let tag_reader = TagReader::new(header.page_size, header.file_format_revision);
+                // The values of a page's tags are disjoint slices of that page, so together
+                // they never address more bytes than the page holds. Tags that point at the
+                // same bytes over and over would turn one page into a thousand copies of a
+                // value, so the array is read only as far as it stays within the page.
+                let mut addressed = 0usize;
                 for tag_n in 0..page_header.available_page_tag {
                     let tag_offset_rel = (tag_n as usize + 1) * 4;
                     if tag_offset_rel > page_size {
@@ -418,6 +423,15 @@ impl<'p> Page<'p> {
                         Err(_) => break,
                     };
                     if tag.value_offset as usize + tag.value_size as usize > data.len() {
+                        break;
+                    }
+                    addressed += tag.value_size as usize;
+                    if addressed > page_size {
+                        forensic_rs::warn!(
+                            "ESE: page {page_number}'s tags address more bytes than the page holds \
+                             (overlapping values); tags from {tag_n} of {} are not read",
+                            page_header.available_page_tag
+                        );
                         break;
                     }
                     tags.push(tag);
@@ -724,6 +738,37 @@ mod tst {
             page.process_page().is_ok(),
             "an empty table's root page parses"
         );
+    }
+
+    #[test]
+    fn overlapping_tags_never_address_more_bytes_than_the_page_holds() {
+        // Every tag of a 4 KiB page points at the same 3 KiB value. Each one used to be read as
+        // its own entry, so one page became 1,000 rows (or long-value segments, or catalog rows)
+        // of 3 KiB each: 3 MiB from 4 KiB, and a whole file of such pages held entirely in memory
+        // by the long-value store, the catalog and the recovery sources.
+        const SIZE: usize = crate::fixtures::PAGE_SIZE;
+        const TAGS: usize = 1000;
+        let header = Header::from_buff(&crate::fixtures::file_header_with(
+            SIZE as u32,
+            crate::fixtures::REVISION,
+        ))
+        .unwrap();
+        let mut page = vec![0u8; SIZE];
+        page[34..36].copy_from_slice(&(TAGS as u16).to_le_bytes());
+        page[36..40].copy_from_slice(&(ROOT_PAGE_FLAG | LEAF_PAGE_FLAG).to_le_bytes());
+        for n in 0..TAGS {
+            let tag = SIZE - (n + 1) * 4;
+            page[tag..tag + 2].copy_from_slice(&3072u16.to_le_bytes());
+            page[tag + 2..tag + 4].copy_from_slice(&0u16.to_le_bytes());
+        }
+        let page = Page::new(Cow::Owned(page), 1, &header).unwrap();
+        let addressed: usize = page.tags.iter().map(|t| t.value_size as usize).sum();
+        assert!(
+            addressed <= SIZE,
+            "{} tags address {addressed} bytes",
+            page.tags.len()
+        );
+        assert_eq!(1, page.tags.len());
     }
 
     #[test]
