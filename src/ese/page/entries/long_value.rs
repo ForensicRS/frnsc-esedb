@@ -22,11 +22,20 @@ pub struct LongValueEntry<'a> {
     /// Byte offset of this segment within the full long value.
     /// 0 for single-segment values or the first segment of multi-chunk values.
     pub segment_offset: u32,
+    /// The value's root entry (its key is the id alone): `data` is not content but the
+    /// reference count and the value's size.
+    pub is_root: bool,
 }
 
 impl<'a> LongValueEntry<'a> {
+    /// The size of the whole value, from a root entry.
+    pub fn declared_size(&self) -> Option<u32> {
+        let bytes = self.data.get(4..8).filter(|_| self.is_root)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
     /// Parse a long-value leaf tag, extracting LVID and segment offset from
-    /// the entry's `page_key` (first 4 bytes = LVID, next 4 bytes = offset).
+    /// the entry's whole key (first 4 bytes = LVID, next 4 bytes = offset).
     pub fn new(tag: TagData<'a>, page_key: &[u8]) -> ForensicResult<Self> {
         let lvid = if page_key.len() >= 4 {
             u32::from_be_bytes([page_key[0], page_key[1], page_key[2], page_key[3]])
@@ -42,6 +51,7 @@ impl<'a> LongValueEntry<'a> {
             lvid,
             data: tag.data,
             segment_offset,
+            is_root: page_key.len() == 4,
         })
     }
 }

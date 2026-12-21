@@ -42,7 +42,8 @@ use forensic_rs::err::{ForensicError, ForensicResult};
 
 use crate::ese::column::{ColumnDef, ColumnType};
 use crate::ese::header::{ESE_HEADER_SIGNATURE, HeaderRpr};
-use crate::ese::page::{LEAF_PAGE_FLAG, ROOT_PAGE_FLAG};
+use crate::ese::page::{LEAF_PAGE_FLAG, LONG_VALUE_PAGE_FLAG, ROOT_PAGE_FLAG};
+use crate::ese::tag::TAG_COMMON_KEY;
 
 /// Page size every fixture uses. 4096 keeps the page header at 40 bytes and the tag array on the
 /// 13-bit offset/size mask — the 16 KiB and 32 KiB sizes switch both
@@ -332,6 +333,15 @@ fn encode_tagged(
 // TableBuilder
 // ---------------------------------------------------------------------------
 
+/// One value of a table's long-value tree.
+#[derive(Debug, Clone)]
+pub struct LongValue {
+    pub lvid: u32,
+    /// The size the root entry declares.
+    pub size: u32,
+    pub chunks: Vec<Vec<u8>>,
+}
+
 /// One table: its name, its column definitions, and its rows.
 #[derive(Debug, Clone)]
 pub struct TableBuilder {
@@ -341,6 +351,8 @@ pub struct TableBuilder {
     /// When set, the catalog still lists this table but points its root data page past the end of
     /// the file. See [`Self::unreadable`].
     pub unreadable: bool,
+    /// The long-value tree's entries. See [`Self::long_value`].
+    pub long_values: Vec<LongValue>,
 }
 
 impl TableBuilder {
@@ -368,7 +380,28 @@ impl TableBuilder {
             columns,
             rows: Vec::new(),
             unreadable: false,
+            long_values: Vec::new(),
         }
+    }
+
+    /// Store long value `lvid` (below 256) in the table's long-value tree, one entry per chunk.
+    /// A row refers to it with a tagged column flagged
+    /// [`TAGGED_LONG_VALUE`](crate::ese::page::entries::table_value::TAGGED_LONG_VALUE)
+    /// holding `lvid` in little-endian order.
+    pub fn long_value(self, lvid: u8, chunks: &[&[u8]]) -> Self {
+        let size = chunks.iter().map(|c| c.len()).sum::<usize>() as u32;
+        self.long_value_declaring(lvid, size, chunks)
+    }
+
+    /// [`Self::long_value`] whose root entry gives `size` as the value's size, whatever the
+    /// chunks add up to: a lost tail, or chunks stored compressed.
+    pub fn long_value_declaring(mut self, lvid: u8, size: u32, chunks: &[&[u8]]) -> Self {
+        self.long_values.push(LongValue {
+            lvid: u32::from(lvid),
+            size,
+            chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+        });
+        self
     }
 
     pub fn with_row(mut self, row: Record) -> Self {
@@ -458,7 +491,13 @@ impl EseDbBuilder {
         let mut pages: Vec<Vec<u8>> = Vec::new();
         // One past the last page this file will contain, so a table pointed here is listed in the
         // catalog but its root page cannot be read.
-        let past_the_end = FIRST_TABLE_PAGE + self.tables.len() as u32;
+        let lv_tables = self
+            .tables
+            .iter()
+            .filter(|t| !t.long_values.is_empty())
+            .count();
+        let past_the_end = FIRST_TABLE_PAGE + (self.tables.len() + lv_tables) as u32;
+        let mut lv_pages: Vec<Vec<u8>> = Vec::new();
 
         for (i, table) in self.tables.iter().enumerate() {
             let table_id = FIRST_TABLE_ID + i as u32;
@@ -471,6 +510,11 @@ impl EseDbBuilder {
             catalog_rows.push(catalog_table_row(table_id, fdp_page, &table.name)?);
             for col in &table.columns {
                 catalog_rows.push(catalog_column_row(table_id, col)?);
+            }
+            if !table.long_values.is_empty() {
+                let page_number = FIRST_TABLE_PAGE + (self.tables.len() + lv_pages.len()) as u32;
+                catalog_rows.push(catalog_long_value_row(table_id, page_number)?);
+                lv_pages.push(long_value_page(page_number, &table.long_values)?);
             }
             let records = table
                 .rows
@@ -492,7 +536,7 @@ impl EseDbBuilder {
         let mut out = file_header();
         out.resize(PAGE_SIZE * (CATALOG_PAGE as usize + 1), 0);
         out.extend_from_slice(&leaf_page(CATALOG_PAGE, &catalog_records)?);
-        for page in pages {
+        for page in pages.into_iter().chain(lv_pages) {
             out.extend_from_slice(&page);
         }
         Ok(out)
@@ -553,6 +597,43 @@ fn catalog_column_row(table_id: u32, col: &ColumnDef) -> ForensicResult<Record> 
             i32::try_from(col.codepage).map_err(too_large("code page"))?,
         )
         .variable(128, col.name.as_bytes().to_vec()))
+}
+
+/// A `Type == 4` catalog row: the root page of `table_id`'s long-value tree.
+fn catalog_long_value_row(table_id: u32, fdp_page: u32) -> ForensicResult<Record> {
+    Ok(catalog_table_row(table_id, fdp_page, "LV")?
+        .long(1, i32::try_from(table_id).map_err(too_large("table id"))?)
+        .short(2, 4))
+}
+
+/// A long-value tree of one page, keyed as ESE does it: each value has a root entry (key: id;
+/// data: reference count and size) and segment entries (key: id and offset; data: bytes), and
+/// segment keys share their first three bytes with the page's common key.
+fn long_value_page(page_number: u32, values: &[LongValue]) -> ForensicResult<Vec<u8>> {
+    let mut tags: Vec<(u8, Vec<u8>)> = vec![(0, vec![0, 0, 0])];
+    for LongValue { lvid, size, chunks } in values {
+        let id = lvid.to_be_bytes();
+        let mut root = 4u16.to_le_bytes().to_vec();
+        root.extend_from_slice(&id);
+        root.extend_from_slice(&1u32.to_le_bytes());
+        root.extend_from_slice(&size.to_le_bytes());
+        tags.push((0, root));
+        let mut offset = 0u32;
+        for chunk in chunks {
+            let mut entry = 3u16.to_le_bytes().to_vec();
+            entry.extend_from_slice(&5u16.to_le_bytes());
+            entry.push(id[3]);
+            entry.extend_from_slice(&offset.to_be_bytes());
+            entry.extend_from_slice(chunk);
+            tags.push((TAG_COMMON_KEY, entry));
+            offset += chunk.len() as u32;
+        }
+    }
+    page(
+        page_number,
+        ROOT_PAGE_FLAG | LEAF_PAGE_FLAG | LONG_VALUE_PAGE_FLAG,
+        &tags,
+    )
 }
 
 fn too_large(what: &'static str) -> impl Fn(std::num::TryFromIntError) -> ForensicError {

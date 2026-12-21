@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Long values stored in a long-value tree are their content. The tree's root entry (reference
+  count and size) was read as the first segment, so **every such value came back as those 8 header
+  bytes** and the content was dropped; keys sharing a prefix with the page's common key were read
+  from their local part alone, filing values under the wrong id or losing them.
+- A long value whose bytes don't add up to the size its root entry declares (a lost segment, or
+  compressed chunks, which this crate does not decompress) comes back as bytes, never as text.
 - A long value that can't be resolved (no long-value tree for its table, or a recovered row, which
   never resolves one) is NULL. It used to be decoded from its 4-byte id, so a damaged catalog put
   the id in the column as if it were the text or the bytes.

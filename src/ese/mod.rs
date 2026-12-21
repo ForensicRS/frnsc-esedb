@@ -8,6 +8,8 @@ pub mod header;
 pub mod lgpos;
 pub mod log;
 #[cfg(test)]
+mod long_value_tests;
+#[cfg(test)]
 mod loss_tests;
 pub mod lv;
 pub mod page;

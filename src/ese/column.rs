@@ -418,7 +418,10 @@ impl TableSchema {
                                 tc.data[0], tc.data[1], tc.data[2], tc.data[3],
                             ]);
                             match lv_store.and_then(|store| store.get(lvid)) {
-                                Some(lv_data) if col.col_type == ColumnType::LongText => {
+                                Some(lv_data)
+                                    if col.col_type == ColumnType::LongText
+                                        && lv_store.is_some_and(|s| s.is_complete(lvid)) =>
+                                {
                                     ColumnValue::LongText(lv_data.to_vec())
                                 }
                                 Some(lv_data) => ColumnValue::LongBinary(lv_data.to_vec()),

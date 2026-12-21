@@ -112,7 +112,20 @@ impl<'a> LeafPageEntry<'a> {
         } else if page.is_space_tree() {
             LeafPageEntry::space_tree_entry(tag_i)?
         } else if page.is_long_value() {
-            LeafPageEntry::long_value_entry(page, tag_i, local_key)?
+            // The key says which value and where: the prefix it shares with the page's
+            // common key is part of it.
+            let mut key = page
+                .get_tag_data(0)?
+                .get(..usize::from(if has_common_key { common_key_size } else { 0 }))
+                .ok_or_else(|| {
+                    ForensicError::invalid_format(
+                        "ESE",
+                        "Leaf Entry shares more key bytes than the page has",
+                    )
+                })?
+                .to_vec();
+            key.extend_from_slice(local_key);
+            LeafPageEntry::long_value_entry(page, tag_i, &key)?
         } else {
             LeafPageEntry::table_value_entry(page, tag_i)?
         };
