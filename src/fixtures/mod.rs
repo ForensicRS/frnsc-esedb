@@ -353,6 +353,9 @@ pub struct TableBuilder {
     pub unreadable: bool,
     /// The long-value tree's entries. See [`Self::long_value`].
     pub long_values: Vec<LongValue>,
+    /// Entries written after the rows that are too short to be records. See
+    /// [`Self::damaged_row`].
+    pub damaged_rows: usize,
 }
 
 impl TableBuilder {
@@ -381,6 +384,7 @@ impl TableBuilder {
             rows: Vec::new(),
             unreadable: false,
             long_values: Vec::new(),
+            damaged_rows: 0,
         }
     }
 
@@ -401,6 +405,13 @@ impl TableBuilder {
             size,
             chunks: chunks.iter().map(|c| c.to_vec()).collect(),
         });
+        self
+    }
+
+    /// Add a leaf entry that can't be decoded as a record: a row the page lists and no reader
+    /// can return.
+    pub fn damaged_row(mut self) -> Self {
+        self.damaged_rows += 1;
         self
     }
 
@@ -436,6 +447,7 @@ impl TableBuilder {
 #[derive(Debug, Clone, Default)]
 pub struct EseDbBuilder {
     tables: Vec<TableBuilder>,
+    damaged_catalog_rows: usize,
 }
 
 impl EseDbBuilder {
@@ -445,6 +457,12 @@ impl EseDbBuilder {
 
     pub fn with_table(mut self, table: TableBuilder) -> Self {
         self.tables.push(table);
+        self
+    }
+
+    /// Add an `MSysObjects` entry that can't be decoded as a record.
+    pub fn with_damaged_catalog_row(mut self) -> Self {
+        self.damaged_catalog_rows += 1;
         self
     }
 
@@ -516,20 +534,22 @@ impl EseDbBuilder {
                 catalog_rows.push(catalog_long_value_row(table_id, page_number)?);
                 lv_pages.push(long_value_page(page_number, &table.long_values)?);
             }
-            let records = table
+            let mut records = table
                 .rows
                 .iter()
                 .map(|r| r.encode(&table.columns))
                 .collect::<ForensicResult<Vec<_>>>()?;
+            records.extend(vec![vec![0u8]; table.damaged_rows]);
             // The page is still written even for an unreadable table, so every other table keeps
             // its page number: what is broken is the catalog's pointer, not the file's shape.
             pages.push(leaf_page(data_page, &records)?);
         }
 
-        let catalog_records = catalog_rows
+        let mut catalog_records = catalog_rows
             .iter()
             .map(|r| r.encode(&msys_objects_columns()))
             .collect::<ForensicResult<Vec<_>>>()?;
+        catalog_records.extend(vec![vec![0u8]; self.damaged_catalog_rows]);
 
         // The header page is at file offset 0; page N is at `(N + 1) * PAGE_SIZE`, so page 0 is the
         // shadow header and pages 1..=3 are the engine's own bookkeeping — all left zero-filled.

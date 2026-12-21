@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use forensic_rs::err::ForensicResult;
 use forensic_rs::traits::db::ForensicColumnDef;
+use forensic_rs::traits::db::IncompleteScan;
 
 use crate::ese::{
     column::{ColumnDef, ColumnType, ColumnValue, TableSchema},
@@ -223,6 +224,8 @@ impl TableDef {
 #[derive(Debug, Clone)]
 pub struct Catalog {
     pub tables: Vec<TableDef>,
+    /// What could not be read of the catalog itself. See [`crate::EseDb::catalog_incomplete`].
+    pub(crate) damage: Option<IncompleteScan>,
 }
 
 impl Catalog {
@@ -237,11 +240,13 @@ impl Catalog {
 
         // Collect all leaf entries from the catalog B-tree (rooted at page 4).
         let mut leaf_entries: Vec<OwnedRow> = Vec::new();
-        tree::visit_leaves(reader, header, CATALOG_ROOT_PAGE, |entry| {
+        let mut undecodable = 0u64;
+        let stats = tree::visit_leaves(reader, header, CATALOG_ROOT_PAGE, |entry| {
             if let crate::ese::page::entries::PageEntry::TableValue(tv) = entry {
                 let decoded = schema.decode_record(tv, None);
-                if let Some(row) = OwnedRow::from_decoded(&decoded) {
-                    leaf_entries.push(row);
+                match OwnedRow::from_decoded(&decoded) {
+                    Some(row) => leaf_entries.push(row),
+                    None => undecodable += 1,
                 }
             }
         })?;
@@ -276,6 +281,7 @@ impl Catalog {
             .collect();
 
         // Second pass: column rows (Type == 2), index rows, LV rows.
+        let mut unknown_columns = 0u64;
         for row in &leaf_entries {
             let Some(&idx) = table_index.get(&(row.objid_table as u32)) else {
                 continue;
@@ -292,6 +298,7 @@ impl Catalog {
                         });
                     }
                     None => {
+                        unknown_columns += 1;
                         forensic_rs::warn!(
                             "ESE: table '{}' column '{}' has unrecognized type byte {:#04x}; column dropped",
                             tables[idx].name,
@@ -330,7 +337,10 @@ impl Catalog {
                 .collect();
         }
 
-        Ok(Catalog { tables })
+        Ok(Catalog {
+            tables,
+            damage: stats.incomplete(undecodable + unknown_columns),
+        })
     }
 
     /// Find a table definition by name (case-insensitive).

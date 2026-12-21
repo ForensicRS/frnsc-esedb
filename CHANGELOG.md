@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Added
+
+- A cursor reports what its scan lost, through `ForensicRows::incomplete_scan` and
+  `RowIter::incomplete_scan`: pages that can't be read, entries that aren't records, and long
+  values that are missing or not whole (compressed ones included). `EseDb::catalog_incomplete`
+  reports the same for the catalog, where damage hides whole tables or columns. Both were silent:
+  a damaged table read like a smaller one. Recovery cursors are unchanged.
+
 ### Fixed
 
 - Long values stored in a long-value tree are their content. The tree's root entry (reference

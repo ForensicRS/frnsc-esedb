@@ -321,6 +321,16 @@ impl TableSchema {
         entry: &'a crate::ese::page::entries::table_value::TableValueEntry<'a>,
         lv_store: Option<&crate::ese::lv::LongValueStore>,
     ) -> Vec<(String, ColumnValue<'a>)> {
+        self.decode_record_counting(entry, lv_store, &mut 0)
+    }
+
+    /// [`Self::decode_record`], adding to `lost` the long values that are missing or cut.
+    pub(crate) fn decode_record_counting<'a>(
+        &self,
+        entry: &'a crate::ese::page::entries::table_value::TableValueEntry<'a>,
+        lv_store: Option<&crate::ese::lv::LongValueStore>,
+        lost: &mut u64,
+    ) -> Vec<(String, ColumnValue<'a>)> {
         use crate::ese::page::entries::table_value::{TAGGED_COMPRESSED, TAGGED_LONG_VALUE};
 
         let hdr = &entry.header;
@@ -417,10 +427,14 @@ impl TableSchema {
                             let lvid = u32::from_le_bytes([
                                 tc.data[0], tc.data[1], tc.data[2], tc.data[3],
                             ]);
-                            match lv_store.and_then(|store| store.get(lvid)) {
+                            let found = lv_store.and_then(|store| store.get(lvid));
+                            let complete = lv_store.is_some_and(|s| s.is_complete(lvid));
+                            if found.is_none() || !complete {
+                                *lost += 1;
+                            }
+                            match found {
                                 Some(lv_data)
-                                    if col.col_type == ColumnType::LongText
-                                        && lv_store.is_some_and(|s| s.is_complete(lvid)) =>
+                                    if col.col_type == ColumnType::LongText && complete =>
                                 {
                                     ColumnValue::LongText(lv_data.to_vec())
                                 }

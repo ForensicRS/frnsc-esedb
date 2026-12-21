@@ -43,3 +43,83 @@ fn a_long_value_id_is_never_returned_as_the_value() {
     assert_eq!(rows.read_named("text").unwrap(), ForensicValue::Null);
     assert_eq!(rows.read_named("blob").unwrap(), ForensicValue::Null);
 }
+
+fn numbers(table: TableBuilder) -> TableBuilder {
+    table.with_row(Record::new().long(1, 1))
+}
+
+fn table_of_numbers(name: &str) -> TableBuilder {
+    numbers(TableBuilder::new(name, &[(1, ColumnType::Long, "n")]))
+}
+
+fn open(builder: EseDbBuilder) -> EseDb {
+    EseDb::from_bytes(builder.build().unwrap()).unwrap()
+}
+
+/// (rows read, note) through the trait.
+fn read_all(db: &EseDb, name: &str) -> (usize, Option<IncompleteScan>) {
+    let table = ForensicDb::table(db, name).unwrap();
+    let mut rows = table.iter_rows().unwrap();
+    let mut read = 0;
+    while rows.next().unwrap() {
+        read += 1;
+    }
+    (read, rows.incomplete_scan())
+}
+
+#[test]
+fn a_clean_table_has_no_note() {
+    let db = open(EseDbBuilder::new().with_table(table_of_numbers("t")));
+    assert_eq!(read_all(&db, "t"), (1, None));
+    assert_eq!(db.catalog_incomplete(), None);
+}
+
+#[test]
+fn an_entry_that_is_not_a_record_is_counted() {
+    let db = open(EseDbBuilder::new().with_table(table_of_numbers("t").damaged_row()));
+    assert_eq!(
+        read_all(&db, "t"),
+        (1, IncompleteScan::from_counts(1, false))
+    );
+}
+
+#[test]
+fn an_unreadable_page_is_a_truncated_scan_not_an_empty_table() {
+    let db = open(EseDbBuilder::new().with_table(table_of_numbers("t").unreadable()));
+    assert_eq!(
+        read_all(&db, "t"),
+        (0, IncompleteScan::from_counts(1, true))
+    );
+}
+
+#[test]
+fn unresolved_long_values_are_counted() {
+    let db = unresolvable_long_values();
+    assert_eq!(
+        read_all(&db, "t"),
+        (1, IncompleteScan::from_counts(2, false))
+    );
+}
+
+#[test]
+fn a_damaged_catalog_entry_is_reported_by_the_database() {
+    let db = open(
+        EseDbBuilder::new()
+            .with_table(table_of_numbers("t"))
+            .with_damaged_catalog_row(),
+    );
+    assert_eq!(
+        db.catalog_incomplete(),
+        IncompleteScan::from_counts(1, false)
+    );
+}
+
+#[test]
+fn a_long_value_cut_at_a_gap_is_known_to_be_cut() {
+    let (values, partial) = crate::ese::lv::reassemble(
+        [(1, vec![(0, vec![1, 2]), (5, vec![3])])].into(),
+        &Default::default(),
+    );
+    assert_eq!(values[&1], [1, 2]);
+    assert!(partial.contains(&1));
+}

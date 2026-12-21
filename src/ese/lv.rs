@@ -18,6 +18,45 @@ pub struct LongValueStore {
     /// Values whose bytes here are not the whole value: cut at a gap or an overlap, or of a
     /// size other than the one their root entry declares (a lost segment, or compressed chunks).
     partial: HashSet<u32>,
+    /// What the walk over the long-value tree lost.
+    damage: tree::TreeStats,
+}
+
+/// Segments by LVID, as `(offset, bytes)`.
+type Segments = HashMap<u32, Vec<(u32, Vec<u8>)>>;
+
+/// Sort each LVID's segments by offset and concatenate, stopping at the first gap or overlap.
+/// Returns the values and the ids of those that are not whole: cut, or of a size other than
+/// the one `sizes` gives them.
+pub(crate) fn reassemble(
+    segments: Segments,
+    sizes: &HashMap<u32, u32>,
+) -> (HashMap<u32, Vec<u8>>, HashSet<u32>) {
+    let mut values = HashMap::with_capacity(segments.len());
+    let mut partial = HashSet::new();
+    for (lvid, mut segs) in segments {
+        segs.sort_by_key(|(off, _)| *off);
+        let mut data = Vec::new();
+        for (off, seg) in segs {
+            if off as usize != data.len() {
+                forensic_rs::warn!(
+                    "ESE: long value {lvid:#x} has a segment gap/overlap at offset {off} (expected {}); value truncated",
+                    data.len()
+                );
+                partial.insert(lvid);
+                break;
+            }
+            data.extend_from_slice(&seg);
+        }
+        if sizes
+            .get(&lvid)
+            .is_some_and(|&size| data.len() != size as usize)
+        {
+            partial.insert(lvid);
+        }
+        values.insert(lvid, data);
+    }
+    (values, partial)
 }
 
 impl LongValueStore {
@@ -32,7 +71,7 @@ impl LongValueStore {
     pub fn from_db(reader: &dyn PageReader, header: &Header, lv_page: u32) -> ForensicResult<Self> {
         let mut segments: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
         let mut sizes: HashMap<u32, u32> = HashMap::new();
-        tree::visit_leaves(reader, header, lv_page, |entry| {
+        let stats = tree::visit_leaves(reader, header, lv_page, |entry| {
             if let PageEntry::LongValue(lv) = entry {
                 if let Some(size) = lv.declared_size() {
                     sizes.insert(lv.lvid, size);
@@ -45,40 +84,23 @@ impl LongValueStore {
             }
         })?;
 
-        // Sort each LVID's segments by offset and concatenate, stopping at
-        // the first gap or overlap.
-        let mut values = HashMap::with_capacity(segments.len());
-        let mut partial = HashSet::new();
-        for (lvid, mut segs) in segments {
-            segs.sort_by_key(|(off, _)| *off);
-            let mut data = Vec::new();
-            for (off, seg) in segs {
-                if off as usize != data.len() {
-                    forensic_rs::warn!(
-                        "ESE: long value {lvid:#x} has a segment gap/overlap at offset {off} (expected {}); value truncated",
-                        data.len()
-                    );
-                    partial.insert(lvid);
-                    break;
-                }
-                data.extend_from_slice(&seg);
-            }
-            values.insert(lvid, data);
-        }
-
-        for (lvid, size) in sizes {
-            if values.get(&lvid).is_some_and(|v| v.len() != size as usize) {
-                partial.insert(lvid);
-            }
-        }
-
-        Ok(Self { values, partial })
+        let (values, partial) = reassemble(segments, &sizes);
+        Ok(Self {
+            values,
+            partial,
+            damage: stats,
+        })
     }
 
     /// Whether `lvid`'s bytes are the whole value. When not, they are still what was stored,
     /// and must not be read as text.
     pub fn is_complete(&self, lvid: u32) -> bool {
         !self.partial.contains(&lvid)
+    }
+
+    /// What the walk over the long-value tree lost.
+    pub fn damage(&self) -> tree::TreeStats {
+        self.damage
     }
 
     /// Return the reassembled bytes for `lvid`, or `None` if not found.

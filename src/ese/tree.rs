@@ -14,11 +14,13 @@
 use std::collections::HashSet;
 
 use forensic_rs::err::ForensicResult;
+use forensic_rs::traits::db::IncompleteScan;
 
 use super::{
     header::Header,
     page::{Page, TreePage, entries::PageEntry, leaf::LeafPageEntry, root::RootEntry},
     reader::PageReader,
+    tag::TAG_DEFUNCT,
 };
 
 /// Load a single page via the reader. Shared by every B-tree consumer
@@ -48,6 +50,59 @@ pub struct TreeStats {
     pub pages_revisited: u64,
     /// Pages whose `process_page()` (branch/leaf/root dispatch) failed.
     pub pages_unparsable: u64,
+    /// Entries a readable page announces in its tag array but that could not be read.
+    pub entries_lost: u64,
+}
+
+impl TreeStats {
+    /// The note for a walk with these counters, `lost_values` being the values the caller
+    /// could not resolve on top of them. A lost page takes its whole subtree, so it makes the
+    /// walk truncated.
+    pub fn incomplete(&self, lost_values: u64) -> Option<IncompleteScan> {
+        let pages = self.pages_unreadable
+            + self.pages_invalid
+            + self.pages_revisited
+            + self.pages_unparsable;
+        IncompleteScan::from_counts(pages + self.entries_lost + lost_values, pages > 0)
+    }
+}
+
+/// Entries of `page` that `tree`, its parse, does not have: tags the page announces and could
+/// not be read, and entries that did not decode. Defunct entries are deleted rows, so one that
+/// does not decode is no loss to a live read.
+fn lost_entries(page: &Page<'_>, tree: &TreePage<'_>) -> u64 {
+    let announced = usize::from(page.header.available_page_tag).saturating_sub(1);
+    let unread = announced.saturating_sub(page.tags.len().saturating_sub(1));
+    let live_tags = page
+        .tags
+        .iter()
+        .skip(1)
+        .filter(|t| t.tag_flags & TAG_DEFUNCT == 0)
+        .count();
+    let live = |count: usize| live_tags.saturating_sub(count);
+    let unparsed = match tree {
+        TreePage::Leaf(leaf) => live(leaf.entries.iter().filter(|e| !e.defunct).count()),
+        TreePage::Branch(branch) => page
+            .tags
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(branch.entries.len()),
+        TreePage::Root(root) => {
+            let leaves = root.entries.iter().filter_map(|e| match e {
+                RootEntry::Leaf(leaf) => Some(leaf),
+                RootEntry::Branch(_) => None,
+            });
+            if page.is_leaf() {
+                live(leaves.filter(|e| !e.defunct).count())
+            } else {
+                page.tags
+                    .len()
+                    .saturating_sub(1)
+                    .saturating_sub(root.entries.len())
+            }
+        }
+    };
+    (unread + unparsed) as u64
 }
 
 /// Cycle-safe DFS cursor over one B-tree.
@@ -122,7 +177,11 @@ impl TreeWalker {
                     continue;
                 }
             };
-            if !page.valid_page() || page.empty_page() {
+            // A page flagged empty holds nothing: not a loss.
+            if page.empty_page() {
+                continue;
+            }
+            if !page.valid_page() {
                 self.stats.pages_invalid += 1;
                 continue;
             }
@@ -132,6 +191,11 @@ impl TreeWalker {
 
     pub fn stats(&self) -> TreeStats {
         self.stats
+    }
+
+    /// Count what `page` lists and `tree`, its parse, could not read. Call once per parsed page.
+    pub fn record_entries(&mut self, page: &Page<'_>, tree: &TreePage<'_>) {
+        self.stats.entries_lost += lost_entries(page, tree);
     }
 
     /// Record that `page`'s `process_page()` call failed, for diagnostics.
@@ -188,6 +252,7 @@ pub fn visit_leaves(
         match page.process_page() {
             Ok(tree) => {
                 walker.push_children(&tree);
+                walker.record_entries(&page, &tree);
                 for_each_leaf_entry(&tree, &mut visit);
             }
             Err(e) => {

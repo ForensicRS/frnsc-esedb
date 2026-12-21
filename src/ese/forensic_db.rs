@@ -16,6 +16,7 @@ use std::borrow::Cow;
 
 use forensic_rs::err::ForensicResult;
 use forensic_rs::provenance::{Locus, Recovery};
+use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::traits::db::{
     ForensicColumnType, ForensicDb, ForensicRows, ForensicTable, ForensicValueRef, RecoverRows,
 };
@@ -155,6 +156,10 @@ impl<'db> ForensicRows for EseRows<'db> {
     // only surfaces the first match for a given tagged column ID — extending
     // it to collect every match is a decoder change, not a migration change,
     // and is tracked as a follow-up rather than folded in here.
+
+    fn incomplete_scan(&self) -> Option<IncompleteScan> {
+        self.inner.incomplete_scan()
+    }
 
     // `allocated`/`recovery`/`locus` are overridden explicitly, not left at
     // the trait's defaults, even though the defaults already agree with the

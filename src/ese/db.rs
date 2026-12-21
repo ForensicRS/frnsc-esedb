@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use forensic_rs::err::{ForensicError, ForensicResult};
+use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
 use crate::ese::{
@@ -179,6 +180,12 @@ impl EseDb {
         crate::ese::recovery::history::row_history(self, table, key_columns)
     }
 
+    /// Damage to the catalog: entries or pages that could not be read, so whole tables or
+    /// columns may be missing.
+    pub fn catalog_incomplete(&self) -> Option<IncompleteScan> {
+        self.catalog.damage
+    }
+
     /// Look up (or build and cache) the long-value store rooted at `lv_page`.
     fn long_values(&self, lv_page: u32) -> Option<Arc<LongValueStore>> {
         if let Some(store) = self
@@ -252,6 +259,7 @@ impl<'db> Table<'db> {
             walker: TreeWalker::new(self.def.fdp_page),
             pending: Vec::new(),
             current_locus: None,
+            lost_values: 0,
         }
     }
 }
@@ -274,6 +282,8 @@ pub struct RowIter<'db> {
     pending: Vec<(Row, u32, u16)>,
     /// `(page, tag)` of the row most recently returned by `next()`.
     current_locus: Option<(u32, u16)>,
+    /// Long values that are missing or not whole in the rows decoded so far.
+    lost_values: u64,
 }
 
 impl<'db> Iterator for RowIter<'db> {
@@ -294,6 +304,7 @@ impl<'db> Iterator for RowIter<'db> {
             match page.process_page() {
                 Ok(tree) => {
                     self.walker.push_children(&tree);
+                    self.walker.record_entries(&page, &tree);
                     self.process_tree_page(&tree, page_number);
                 }
                 Err(e) => {
@@ -312,6 +323,14 @@ impl<'db> RowIter<'db> {
         self.walker.stats()
     }
 
+    /// What this walk has lost so far: pages and entries of the table's tree, of its
+    /// long-value tree, and long values that are missing or not whole. Ask after the last row.
+    pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
+        let lv = self.lv_store.as_ref().map(|s| s.damage());
+        let lv_lost = lv.and_then(|d| d.incomplete(0)).map_or(0, |n| n.skipped);
+        self.walker.stats().incomplete(self.lost_values + lv_lost)
+    }
+
     /// `(page, tag)` the row most recently returned by `next()` was decoded
     /// from — the address a `Locus::Record` needs. `None` before the first
     /// `next()`.
@@ -323,9 +342,10 @@ impl<'db> RowIter<'db> {
         schema: &TableSchema,
         lv_store: Option<&LongValueStore>,
         tv: &crate::ese::page::entries::table_value::TableValueEntry<'_>,
+        lost: &mut u64,
     ) -> Row {
         let cols: Vec<(String, OwnedColumnValue)> = schema
-            .decode_record(tv, lv_store)
+            .decode_record_counting(tv, lv_store, lost)
             .into_iter()
             .map(|(n, v)| (n, v.into()))
             .collect();
@@ -349,7 +369,12 @@ impl<'db> RowIter<'db> {
             }
             if let PageEntry::TableValue(tv) = &entry.data {
                 decoded.push((
-                    Self::decode_tv(&self.schema, self.lv_store.as_deref(), tv),
+                    Self::decode_tv(
+                        &self.schema,
+                        self.lv_store.as_deref(),
+                        tv,
+                        &mut self.lost_values,
+                    ),
                     page_number,
                     entry.tag_index,
                 ));
