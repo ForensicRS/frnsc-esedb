@@ -143,11 +143,11 @@ timeout or an out-of-memory report is a finding, like a crash: `-timeout`, `-mal
 | `ese_ual` | `UalParserFactory` over an in-memory `SystemIdentity.mdb`, to the last record |
 | `ese_log` | `LogFile::from_bytes` (header, params, every sector, write frontier, residual spans), `CheckpointFile::from_buff`, `FlushMap::from_buff`, `probe_log_file` |
 
-Seeds are synthetic: the databases `frnsc_esedb::fixtures` builds (`srum::srum_database()`,
-`ual::system_identity_database()`, `ual::client_database()`), a synthetic log/checkpoint, and the
-public plaso UAL databases from forensic-testenv (`tools/fetch.py --id esedb-ual-systemidentity
---id esedb-ual-guid`), which carry the branch pages and long-value trees the fixtures do not.
-Write each into `fuzz/corpus/<target>/`, then:
+Seeds are synthetic. `cargo run --example write_fuzz_seeds` writes the databases
+`frnsc_esedb::fixtures` builds into `fuzz/corpus/<target>/`; `shapes::database()` is the one with
+multi-level trees, shared keys, long values, compressed values and a deleted row. Add to them a
+synthetic log/checkpoint and the public plaso UAL databases from forensic-testenv
+(`tools/fetch.py --id esedb-ual-systemidentity --id esedb-ual-guid`), then:
 
 ```bash
 cargo +nightly fuzz run ese_db fuzz/corpus/ese_db -- -max_total_time=600 -timeout=10 \
@@ -167,6 +167,6 @@ cargo clippy --all-targets
 
 Test fixtures live in the gitignored `artifacts/` directory (not committed — `artifacts/sru/SRUDB.dat` for SRUM, plus its full log set in the same directory: `SRU.log`/`SRU000B6.log`/`SRU000B7.log`/`SRU000B8.log`/`SRUtmp.log` (generations 185/182/183/184/181), `SRU.chk`, `SRUDB.jfm`, `SRUres00001.jrs`/`SRUres00002.jrs`; `artifacts/SystemIdentity.mdb` and `artifacts/UAL/UAL/*.mdb` for the other two integration suites). Fixture-dependent tests check `Path::exists()` first and print `SKIP: fixture '...' unavailable` + return early rather than failing when a fixture is missing — preserve this pattern in new fixture-dependent tests (`let Some(db) = open_db() else { return };`, where `open_db()` does the existence check).
 
-`src/fixtures/` builds whole synthetic databases for the tests that need a real `EseDb` rather than a byte literal — `SrumDatabase` is constructed from a concrete `EseDb`, so there is no double to inject. It is a **reader** fixture: it omits everything this crate never reads (no fixed-column null bitmap, no branch pages, no space or long-value trees, no log set, zero checksums), so it proves this crate's layers agree with each other on real bytes, not that they agree with Microsoft. Never let it replace an `artifacts/` test; add to both. The builder refuses a record whose fixed region has a gap or a wrong-length value rather than emitting one whose columns are silently shifted — that class of fixture bug reads exactly like a parser bug.
+`src/fixtures/` builds whole synthetic databases for the tests that need a real `EseDb` rather than a byte literal — `SrumDatabase` is constructed from a concrete `EseDb`, so there is no double to inject. It is a **reader** fixture: it omits everything this crate never reads (no space trees, no log set, zero checksums; `TableBuilder::deep` adds branch pages and shared keys), so it proves this crate's layers agree with each other on real bytes, not that they agree with Microsoft. Never let it replace an `artifacts/` test; add to both. The builder refuses a record whose fixed region has a gap or a wrong-length value rather than emitting one whose columns are silently shifted — that class of fixture bug reads exactly like a parser bug.
 
 Byte-level parser tests (bounds checks on untrusted page bytes, cycle-protection, header signature/page-size validation) use inline byte literals — no fixture needed, and these are exactly the tests that catch the parser panicking on hostile input. Add one whenever you touch a function that indexes into or slices bytes sourced from evidence.

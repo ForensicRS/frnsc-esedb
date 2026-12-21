@@ -302,12 +302,7 @@ impl PageHeader {
     }
 
     pub fn is_branch(&self) -> bool {
-        self.page_flags
-            & (ROOT_PAGE_FLAG
-                | LEAF_PAGE_FLAG
-                | INDEX_PAGE_FLAG
-                | SPACE_TREE_PAGE_FLAG
-                | LONG_VALUE_PAGE_FLAG)
+        self.page_flags & (ROOT_PAGE_FLAG | LEAF_PAGE_FLAG | INDEX_PAGE_FLAG | SPACE_TREE_PAGE_FLAG)
             == 0
     }
 

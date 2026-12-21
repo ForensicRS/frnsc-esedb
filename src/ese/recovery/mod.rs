@@ -22,7 +22,7 @@
 //! data and its tag array). Log-borne row recovery is follow-up work -- see
 //! the crate's implementation plan.
 //!
-//! Both sources share the same admission gate ([`validate::decode_and_admit`])
+//! Both sources share the same admission gate ([`validate::Admission`])
 //! but differ in risk: a defunct tag is reliable evidence the engine itself
 //! produced (it explicitly marks deletion), while a slack candidate is
 //! located purely by structural plausibility with no such marker -- see

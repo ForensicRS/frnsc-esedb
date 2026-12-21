@@ -25,7 +25,7 @@
 //!    unrelated, adjacent stale record's bytes as if they belonged to this
 //!    one.
 //! 2. **The admission gate requires two non-null columns, not one** (see
-//!    [`super::validate::decode_and_admit`]'s documentation for why a
+//!    [`super::validate::Admission`]'s documentation for why a
 //!    single non-null column is not enough corroboration when there is no
 //!    governing tag).
 //!

@@ -12,7 +12,7 @@
 //! overflow, or the tag array itself after a shrink). This module therefore
 //! applies the same policy `frnsc-hive`'s deleted-cell carving does for its
 //! own, harder case: **every candidate is decoded through the exact same
-//! path the live row iterator uses** ([`TableSchema::decode_record`], the
+//! path the live row iterator uses** ([`TableSchema::decode_record`](crate::ese::column::TableSchema::decode_record), the
 //! same `LeafPageEntry::new` construction), so a candidate is at minimum
 //! structurally self-consistent with the schema; and a candidate whose
 //! decoded columns are **all** null is dropped rather than reported as a

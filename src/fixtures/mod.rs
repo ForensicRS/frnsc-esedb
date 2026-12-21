@@ -33,6 +33,7 @@
 //! crate agrees with Microsoft; only a real sample can do that, which is why the fixture-gated
 //! tests over `artifacts/` stay exactly where they are.
 
+pub mod shapes;
 pub mod srum;
 pub mod ual;
 
@@ -42,7 +43,7 @@ use forensic_rs::err::{ForensicError, ForensicResult};
 
 use crate::ese::column::{ColumnDef, ColumnType};
 use crate::ese::header::{ESE_HEADER_SIGNATURE, HeaderRpr};
-use crate::ese::page::{LEAF_PAGE_FLAG, LONG_VALUE_PAGE_FLAG, ROOT_PAGE_FLAG};
+use crate::ese::page::{LEAF_PAGE_FLAG, LONG_VALUE_PAGE_FLAG, PARENT_PAGE_FLAG, ROOT_PAGE_FLAG};
 use crate::ese::tag::{TAG_COMMON_KEY, TAG_DEFUNCT};
 
 /// Page size every fixture uses. 4096 keeps the page header at 40 bytes and the tag array on the
@@ -359,6 +360,8 @@ pub struct TableBuilder {
     pub damaged_rows: usize,
     /// Rows tagged as deleted, written after the live ones. See [`Self::deleted_row`].
     pub deleted_rows: Vec<Record>,
+    /// See [`Self::deep`].
+    pub deep: bool,
 }
 
 impl TableBuilder {
@@ -389,7 +392,16 @@ impl TableBuilder {
             long_values: Vec::new(),
             damaged_rows: 0,
             deleted_rows: Vec::new(),
+            deep: false,
         }
+    }
+
+    /// Lay the table's rows, and its long values, out as trees of three levels with prefix-
+    /// compressed keys, as ESE does once they outgrow a page. Rows added with
+    /// [`Self::deleted_row`] are not written in such a tree.
+    pub fn deep(mut self) -> Self {
+        self.deep = true;
+        self
     }
 
     /// Add `row` as a deleted one: its bytes are on the page and its tag says it is gone.
@@ -562,7 +574,11 @@ impl EseDbBuilder {
             .iter()
             .filter(|t| !t.long_values.is_empty())
             .count();
-        let past_the_end = FIRST_TABLE_PAGE + (self.tables.len() + lv_tables) as u32;
+        // Where the pages below the root of deep trees go.
+        let first_child = FIRST_TABLE_PAGE + (self.tables.len() + lv_tables) as u32;
+        let mut children: Vec<Vec<u8>> = Vec::new();
+        // Far enough past any file the builder writes.
+        let past_the_end = first_child + 0x0010_0000;
         let mut lv_pages: Vec<Vec<u8>> = Vec::new();
 
         for (i, table) in self.tables.iter().enumerate() {
@@ -580,7 +596,19 @@ impl EseDbBuilder {
             if !table.long_values.is_empty() {
                 let page_number = FIRST_TABLE_PAGE + (self.tables.len() + lv_pages.len()) as u32;
                 catalog_rows.push(catalog_long_value_row(table_id, page_number)?);
-                lv_pages.push(long_value_page(page_number, &table.long_values)?);
+                lv_pages.push(if table.deep {
+                    let (root, below) = deep_tree(
+                        page_number,
+                        first_child + children.len() as u32,
+                        LONG_VALUE_PAGE_FLAG,
+                        SHARED_ID,
+                        &long_value_entries(&table.long_values),
+                    )?;
+                    children.extend(below);
+                    root
+                } else {
+                    long_value_page(page_number, &table.long_values)?
+                });
             }
             let mut records = table
                 .rows
@@ -595,7 +623,28 @@ impl EseDbBuilder {
                 .collect::<ForensicResult<Vec<_>>>()?;
             // The page is still written even for an unreadable table, so every other table keeps
             // its page number: what is broken is the catalog's pointer, not the file's shape.
-            pages.push(leaf_page(data_page, &records, &deleted)?);
+            pages.push(if table.deep {
+                let entries: Vec<_> = records
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let mut key = vec![0; SHARED_ROW_KEY + 1 - 4];
+                        key.extend_from_slice(&(i as u32).to_be_bytes());
+                        (key, r.clone())
+                    })
+                    .collect();
+                let (root, below) = deep_tree(
+                    data_page,
+                    first_child + children.len() as u32,
+                    0,
+                    SHARED_ROW_KEY,
+                    &entries,
+                )?;
+                children.extend(below);
+                root
+            } else {
+                leaf_page(data_page, &records, &deleted)?
+            });
         }
 
         let mut catalog_records = catalog_rows
@@ -609,7 +658,7 @@ impl EseDbBuilder {
         let mut out = file_header();
         out.resize(PAGE_SIZE * (CATALOG_PAGE as usize + 1), 0);
         out.extend_from_slice(&leaf_page(CATALOG_PAGE, &catalog_records, &[])?);
-        for page in pages.into_iter().chain(lv_pages) {
+        for page in pages.into_iter().chain(lv_pages).chain(children) {
             out.extend_from_slice(&page);
         }
         Ok(out)
@@ -707,6 +756,97 @@ fn long_value_page(page_number: u32, values: &[LongValue]) -> ForensicResult<Vec
         ROOT_PAGE_FLAG | LEAF_PAGE_FLAG | LONG_VALUE_PAGE_FLAG,
         &tags,
     )
+}
+
+/// The entries of a long-value tree for [`deep_tree`]: every key, root entries included, shares
+/// its first three bytes with its page's common key.
+fn long_value_entries(values: &[LongValue]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut entries = Vec::new();
+    for LongValue { lvid, size, chunks } in values {
+        let id = lvid.to_be_bytes();
+        let mut root = 1u32.to_le_bytes().to_vec();
+        root.extend_from_slice(&size.to_le_bytes());
+        entries.push((id.to_vec(), root));
+        let mut offset = 0u32;
+        for (covers, chunk) in chunks {
+            let mut key = id.to_vec();
+            key.extend_from_slice(&offset.to_be_bytes());
+            entries.push((key, chunk.clone()));
+            offset += covers;
+        }
+    }
+    entries
+}
+
+/// Entries in each leaf of a [`deep_tree`].
+const DEEP_LEAF_ENTRIES: usize = 2;
+/// Bytes of each long-value key that a [`deep_tree`] page holds once, as its common key: the
+/// id but for its last byte.
+const SHARED_ID: usize = 3;
+/// The same for a row key, here 14 bytes of which the last differs: the sizes seen in a real
+/// `SRUDB.dat`. They matter. With 3 shared bytes and 1 local one, a reader that took the shared
+/// size for the key size would still find the child page, by coincidence.
+const SHARED_ROW_KEY: usize = 13;
+
+/// A tree of three levels, laid out as ESE lays out a tree that has outgrown one page: a root
+/// with one child, an internal page pointing at every leaf, and the leaves. The internal page and
+/// the leaves hold the first `shared_len` key bytes once, as the page's common key, and each entry
+/// only the rest. Returns the root page and the others, numbered from `first_child`.
+///
+/// `entries` are (key, data), ascending, all sharing their first `shared_len` bytes.
+fn deep_tree(
+    root_page: u32,
+    first_child: u32,
+    kind: u32,
+    shared_len: usize,
+    entries: &[(Vec<u8>, Vec<u8>)],
+) -> ForensicResult<(Vec<u8>, Vec<Vec<u8>>)> {
+    let prefix: Vec<u8> = entries
+        .first()
+        .and_then(|(key, _)| key.get(..shared_len))
+        .ok_or_else(|| ForensicError::invalid_format("ESE fixture", "a deep tree needs entries"))?
+        .to_vec();
+    let number = |i: usize| {
+        u32::try_from(i)
+            .ok()
+            .and_then(|i| first_child.checked_add(i))
+            .ok_or_else(|| ForensicError::invalid_format("ESE fixture", "too many pages"))
+    };
+    // [common key size][local key size][rest of the key][data]
+    let shared = |key: &[u8], data: &[u8]| {
+        let local = &key[shared_len..];
+        let mut entry = (shared_len as u16).to_le_bytes().to_vec();
+        entry.extend_from_slice(&(local.len() as u16).to_le_bytes());
+        entry.extend_from_slice(local);
+        entry.extend_from_slice(data);
+        (TAG_COMMON_KEY, entry)
+    };
+
+    let internal_page = first_child;
+    let mut leaves = Vec::new();
+    let mut pointers = vec![(0, prefix.clone())];
+    for (i, chunk) in entries.chunks(DEEP_LEAF_ENTRIES).enumerate() {
+        let leaf = number(i + 1)?;
+        let mut tags = vec![(0, prefix.clone())];
+        tags.extend(chunk.iter().map(|(key, data)| shared(key, data)));
+        leaves.push(page(leaf, LEAF_PAGE_FLAG | kind, &tags)?);
+        let last_key = &chunk[chunk.len() - 1].0;
+        pointers.push(shared(last_key, &leaf.to_le_bytes()));
+    }
+    let mut children = vec![page(internal_page, PARENT_PAGE_FLAG | kind, &pointers)?];
+    children.append(&mut leaves);
+
+    // The root's tag 0 is the space header, not a common key: its entry holds a whole key.
+    let last_key = &entries[entries.len() - 1].0;
+    let mut pointer = (last_key.len() as u16).to_le_bytes().to_vec();
+    pointer.extend_from_slice(last_key);
+    pointer.extend_from_slice(&internal_page.to_le_bytes());
+    let root = page(
+        root_page,
+        ROOT_PAGE_FLAG | PARENT_PAGE_FLAG | kind,
+        &[(0, vec![0; 16]), (0, pointer)],
+    )?;
+    Ok((root, children))
 }
 
 fn too_large(what: &'static str) -> impl Fn(std::num::TryFromIntError) -> ForensicError {

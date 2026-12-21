@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Tests
+
+- Synthetic databases with three-level data and long-value trees whose pages share key bytes
+  (`fixtures::shapes`, `TableBuilder::deep`), and `cargo run --example write_fuzz_seeds` to seed
+  the fuzzers with them.
+
 ### Security
 
 - What a database makes the reader hold or hand out is bounded by its size (8×, at least 4 MiB).
@@ -36,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Long-value trees of three or more levels were not read below their second level: an internal page
+  flagged as part of a long-value tree was taken for no kind of page, so its values were missing
+  (reported as such).
 - Long values stored in a long-value tree are their content. The tree's root entry (reference
   count and size) was read as the first segment, so **every such value came back as those 8 header
   bytes** and the content was dropped; keys sharing a prefix with the page's common key were read

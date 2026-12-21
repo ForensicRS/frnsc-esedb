@@ -18,6 +18,8 @@ mod memory_tests;
 pub mod page;
 pub mod reader;
 pub mod recovery;
+#[cfg(test)]
+mod shape_tests;
 pub mod signature;
 pub mod tag;
 pub mod time;
