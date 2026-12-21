@@ -297,6 +297,25 @@ impl ColumnDef {
     }
 }
 
+/// What a scan has lost, and how many bytes of long or decompressed values it may still copy
+/// into rows.
+pub(crate) struct Tally {
+    pub(crate) lost: u64,
+    pub(crate) left: u64,
+}
+
+impl Tally {
+    /// Take `len` bytes from what is left, if they are there.
+    fn affords(&mut self, len: usize) -> bool {
+        let len = len as u64;
+        let fits = len <= self.left;
+        if fits {
+            self.left -= len;
+        }
+        fits
+    }
+}
+
 /// Schema for one ESE table: its name and an ordered list of column definitions.
 #[derive(Debug, Clone)]
 pub struct TableSchema {
@@ -321,16 +340,25 @@ impl TableSchema {
         entry: &'a crate::ese::page::entries::table_value::TableValueEntry<'a>,
         lv_store: Option<&crate::ese::lv::LongValueStore>,
     ) -> Vec<(String, ColumnValue<'a>)> {
-        self.decode_record_counting(entry, lv_store, &mut 0)
+        let mut tally = Tally {
+            lost: 0,
+            left: lv_store.map_or_else(|| crate::ese::budget(0), |s| s.budget()),
+        };
+        self.columns
+            .iter()
+            .map(|c| c.name.clone())
+            .zip(self.decode_values(entry, lv_store, &mut tally))
+            .collect()
     }
 
-    /// [`Self::decode_record`], adding to `lost` the long values that are missing or cut.
-    pub(crate) fn decode_record_counting<'a>(
+    /// The values of [`Self::decode_record`] in column order, without the names, charging
+    /// `tally` for what it copies and counting there what it could not return.
+    pub(crate) fn decode_values<'a>(
         &self,
         entry: &'a crate::ese::page::entries::table_value::TableValueEntry<'a>,
         lv_store: Option<&crate::ese::lv::LongValueStore>,
-        lost: &mut u64,
-    ) -> Vec<(String, ColumnValue<'a>)> {
+        tally: &mut Tally,
+    ) -> Vec<ColumnValue<'a>> {
         use crate::ese::compression::decompress;
         use crate::ese::page::entries::table_value::{
             TAGGED_COMPRESSED, TAGGED_LONG_VALUE, TAGGED_MULTI_VALUE,
@@ -431,8 +459,9 @@ impl TableSchema {
                             let found = lvid.and_then(|id| lv_store?.get(id));
                             let complete =
                                 lvid.is_some_and(|id| lv_store.is_some_and(|s| s.is_complete(id)));
+                            let found = found.filter(|data| tally.affords(data.len()));
                             if found.is_none() || !complete {
-                                *lost += 1;
+                                tally.lost += 1;
                             }
                             match found {
                                 Some(lv_data)
@@ -451,12 +480,16 @@ impl TableSchema {
                                 .then(|| decompress(tc.data))
                                 .flatten();
                             match out {
+                                Some(out) if !tally.affords(out.len()) => {
+                                    tally.lost += 1;
+                                    ColumnValue::Nil
+                                }
                                 Some(out) if col.col_type == ColumnType::LongText => {
                                     ColumnValue::LongText(out)
                                 }
                                 Some(out) => ColumnValue::LongBinary(out),
                                 None => {
-                                    *lost += 1;
+                                    tally.lost += 1;
                                     ColumnValue::Binary(tc.data)
                                 }
                             }
@@ -467,7 +500,7 @@ impl TableSchema {
                     None => ColumnValue::Nil,
                 }
             };
-            result.push((col.name.clone(), value));
+            result.push(value);
         }
         result
     }

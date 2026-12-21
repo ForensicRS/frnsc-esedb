@@ -28,7 +28,7 @@ use forensic_rs::utils::time::ForensicTimestamp;
 
 use crate::ese::{
     catalog::{Catalog, TableDef},
-    column::{ColumnDef, OwnedColumnValue, TableSchema},
+    column::{ColumnDef, OwnedColumnValue, TableSchema, Tally},
     header::Header,
     lv::LongValueStore,
     page::entries::PageEntry,
@@ -205,11 +205,19 @@ impl EseDb {
                 return None;
             }
         };
-        self.lv_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(lv_page, store.clone());
+        let mut cache = self.lv_cache.write().unwrap_or_else(|e| e.into_inner());
+        // Kept only within the budget: tables beyond it rebuild theirs when scanned.
+        let held: u64 = cache.values().map(|s| s.held()).sum();
+        if held + store.held() <= store.budget() {
+            cache.insert(lv_page, store.clone());
+        }
         Some(store)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lv_cached_bytes(&self) -> u64 {
+        let cache = self.lv_cache.read().unwrap_or_else(|e| e.into_inner());
+        cache.values().map(|s| s.held()).sum()
     }
 }
 
@@ -252,14 +260,22 @@ impl<'db> Table<'db> {
             .def
             .lv_fdp_page
             .and_then(|lv_page| self.db.long_values(lv_page));
+        let schema = self.def.schema();
+        let columns = Arc::new(Columns::new(
+            schema.columns.iter().map(|c| c.name.clone()).collect(),
+        ));
         RowIter {
             db: self.db,
-            schema: self.def.schema(),
+            schema,
+            columns,
             lv_store,
             walker: TreeWalker::new(self.def.fdp_page),
             pending: Vec::new(),
             current_locus: None,
-            lost_values: 0,
+            tally: Tally {
+                lost: 0,
+                left: crate::ese::budget(self.db.reader.total_size()),
+            },
             rejected: 0,
         }
     }
@@ -283,8 +299,10 @@ pub struct RowIter<'db> {
     pending: Vec<(Row, u32, u16)>,
     /// `(page, tag)` of the row most recently returned by `next()`.
     current_locus: Option<(u32, u16)>,
-    /// Long values that are missing or not whole in the rows decoded so far.
-    lost_values: u64,
+    /// The column names every row shares.
+    columns: Arc<Columns>,
+    /// Values this scan could not return, and the bytes it may still copy into rows.
+    tally: Tally,
     /// Rows the caller could not use. See [`Self::reject`].
     rejected: u64,
 }
@@ -333,7 +351,7 @@ impl<'db> RowIter<'db> {
         let lv_lost = lv.and_then(|d| d.incomplete(0)).map_or(0, |n| n.skipped);
         self.walker
             .stats()
-            .incomplete(self.lost_values + lv_lost + self.rejected)
+            .incomplete(self.tally.lost + lv_lost + self.rejected)
     }
 
     /// Count a row this cursor returned that the caller had to drop, so the note includes it.
@@ -352,14 +370,17 @@ impl<'db> RowIter<'db> {
         schema: &TableSchema,
         lv_store: Option<&LongValueStore>,
         tv: &crate::ese::page::entries::table_value::TableValueEntry<'_>,
-        lost: &mut u64,
+        tally: &mut Tally,
+        columns: &Arc<Columns>,
     ) -> Row {
-        let cols: Vec<(String, OwnedColumnValue)> = schema
-            .decode_record_counting(tv, lv_store, lost)
-            .into_iter()
-            .map(|(n, v)| (n, v.into()))
-            .collect();
-        Row::from_pairs(cols)
+        Row {
+            columns: columns.clone(),
+            values: schema
+                .decode_values(tv, lv_store, tally)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        }
     }
 
     fn process_tree_page(&mut self, tree: &crate::ese::page::TreePage<'_>, page_number: u32) {
@@ -383,7 +404,8 @@ impl<'db> RowIter<'db> {
                         &self.schema,
                         self.lv_store.as_deref(),
                         tv,
-                        &mut self.lost_values,
+                        &mut self.tally,
+                        &self.columns,
                     ),
                     page_number,
                     entry.tag_index,
@@ -397,39 +419,49 @@ impl<'db> RowIter<'db> {
 
 // ─── Row ─────────────────────────────────────────────────────────────────────
 
+/// The column names of a row and where each is, shared by the rows of one scan.
+#[derive(Debug)]
+struct Columns {
+    names: Vec<String>,
+    /// Maps lowercased column name → index into `names` and a row's values.
+    index: HashMap<String, usize>,
+}
+
+impl Columns {
+    fn new(names: Vec<String>) -> Self {
+        let index = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.to_lowercase(), i))
+            .collect();
+        Columns { names, index }
+    }
+}
+
 /// A single decoded table row with owned column values.
 ///
 /// Column values are stored in insertion order (matching the schema) and indexed
 /// by lowercased column name for O(1) case-insensitive lookups.
 #[derive(Debug, Clone)]
 pub struct Row {
-    names: Vec<String>,
+    columns: Arc<Columns>,
     values: Vec<OwnedColumnValue>,
-    /// Maps lowercased column name → index into `names`/`values`.
-    index: HashMap<String, usize>,
 }
 
 impl Row {
     /// Build a `Row` from an ordered list of `(name, value)` pairs.
     pub(crate) fn from_pairs(pairs: Vec<(String, OwnedColumnValue)>) -> Self {
-        let mut names = Vec::with_capacity(pairs.len());
-        let mut values = Vec::with_capacity(pairs.len());
-        let mut index = HashMap::with_capacity(pairs.len());
-        for (i, (name, value)) in pairs.into_iter().enumerate() {
-            index.insert(name.to_lowercase(), i);
-            names.push(name);
-            values.push(value);
-        }
+        let (names, values) = pairs.into_iter().unzip();
         Row {
-            names,
+            columns: Arc::new(Columns::new(names)),
             values,
-            index,
         }
     }
 
     /// Look up a column value by name (case-insensitive).
     pub fn get(&self, name: &str) -> Option<&OwnedColumnValue> {
-        self.index
+        self.columns
+            .index
             .get(&name.to_lowercase())
             .map(|&i| &self.values[i])
     }
@@ -446,7 +478,8 @@ impl Row {
 
     /// Iterate over `(column_name, value)` pairs in schema order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &OwnedColumnValue)> {
-        self.names
+        self.columns
+            .names
             .iter()
             .zip(self.values.iter())
             .map(|(n, v)| (n.as_str(), v))
@@ -459,7 +492,7 @@ impl Row {
 
     /// Return the column name at the given position.
     pub fn column_name(&self, i: usize) -> Option<&str> {
-        self.names.get(i).map(|s| s.as_str())
+        self.columns.names.get(i).map(|s| s.as_str())
     }
 
     // ── Typed accessors ──────────────────────────────────────────────────────

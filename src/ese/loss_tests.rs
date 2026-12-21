@@ -119,6 +119,7 @@ fn a_long_value_cut_at_a_gap_is_known_to_be_cut() {
     let (values, partial) = crate::ese::lv::reassemble(
         [(1, vec![(0, vec![1, 2]), (5, vec![3])])].into(),
         &Default::default(),
+        u64::MAX,
     );
     assert_eq!(values[&1], [1, 2]);
     assert!(partial.contains(&1));

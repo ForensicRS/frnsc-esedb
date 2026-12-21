@@ -13,6 +13,8 @@ mod long_value_tests;
 #[cfg(test)]
 mod loss_tests;
 pub mod lv;
+#[cfg(test)]
+mod memory_tests;
 pub mod page;
 pub mod reader;
 pub mod recovery;
@@ -23,3 +25,10 @@ pub mod tree;
 
 #[cfg(test)]
 pub mod tst;
+
+/// How much a file of `input_len` bytes may make the reader hold or hand out, for the things
+/// that could otherwise grow without regard to it: decompressed long values, long-value stores
+/// kept between scans, and long or decompressed values copied into rows. Small files get a floor.
+pub(crate) fn budget(input_len: usize) -> u64 {
+    (input_len as u64).saturating_mul(8).max(4 << 20)
+}

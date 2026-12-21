@@ -127,6 +127,7 @@ src/
 - **Long values:** the tree has a root entry per value (key: id; data: reference count and size) and segments (key: id and offset), and keys may share a prefix with the page's common key, in leaf and in branch entries. Each chunk is compressed on its own and offsets count decompressed bytes (`ese::compression`); what does not decompress comes back as bytes and is counted as lost.
 
 - **The SRUM parser locates `SRUDB.dat` only through the artifact catalog** (`ParseContext::resolve_artifact` over `parser::DEFINITION`), never a local glob list; `can_parse` returns `false` when a run configured no `ArtifactCatalog`. Its happy path is tested **unconditionally** against `fixtures::srum::srum_database()`, and *also* fixture-gated end to end on `artifacts/sru/SRUDB.dat`. Keep both: the synthetic database proves this crate's own layers agree on real bytes, the real sample is the only thing that shows they agree with Windows.
+- **Bound what a file can ask for.** `ese::budget(input_len)` is the limit for long-value stores kept in `lv_cache`, for decompression within a store, and for the long or decompressed bytes one cursor copies into rows (`column::Tally`). A new place that keeps or multiplies data from the file needs to charge it, with a test in `ese/memory_tests.rs`.
 
 ## Fuzzing
 

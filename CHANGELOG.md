@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Security
+
+- What a database makes the reader hold or hand out is bounded by its size (8×, at least 4 MiB).
+  A crafted file could otherwise ask for far more: the cache kept a long-value store per table, a
+  row naming one long value in every column copied it once per column, and compressed values
+  expand up to 64 KiB from a few bytes. Stores past the budget are rebuilt rather than kept;
+  values past it are NULL (or left as stored) and counted as lost.
+- Rows of one scan share their column names instead of each cloning them.
 ### Added
 
 - Compressed values are decompressed (`ese::compression::decompress`): XPRESS (Plain LZ77,

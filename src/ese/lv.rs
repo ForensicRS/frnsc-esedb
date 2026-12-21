@@ -23,6 +23,8 @@ pub struct LongValueStore {
     partial: HashSet<u32>,
     /// What the walk over the long-value tree lost.
     damage: tree::TreeStats,
+    /// See [`crate::ese::budget`].
+    budget: u64,
 }
 
 /// Segments by LVID, as `(offset, bytes)`.
@@ -31,13 +33,18 @@ type Segments = HashMap<u32, Vec<(u32, Vec<u8>)>>;
 /// Sort each LVID's segments by offset and concatenate, stopping at the first gap or overlap.
 /// A segment shorter than the stretch it covers (up to the next offset, or to the size in
 /// `sizes`) is compressed on its own. Returns the values and the ids of those that are not
-/// whole: cut, or of a size other than the one `sizes` gives them.
+/// whole: cut, or of a size other than the one `sizes` gives them. Decompression stops adding
+/// bytes past `budget`: what is left stays as stored.
 pub(crate) fn reassemble(
     segments: Segments,
     sizes: &HashMap<u32, u32>,
+    mut budget: u64,
 ) -> (HashMap<u32, Vec<u8>>, HashSet<u32>) {
     let mut values = HashMap::with_capacity(segments.len());
     let mut partial = HashSet::new();
+    // In id order, so that which values fit the budget does not change from run to run.
+    let mut segments: Vec<_> = segments.into_iter().collect();
+    segments.sort_by_key(|(lvid, _)| *lvid);
     for (lvid, mut segs) in segments {
         segs.sort_by_key(|(off, _)| *off);
         let size = sizes.get(&lvid).copied();
@@ -59,8 +66,9 @@ pub(crate) fn reassemble(
             }
             let covers = end.and_then(|end| end.checked_sub(off)).map(|n| n as usize);
             let plain = covers
-                .filter(|&n| n != seg.len())
+                .filter(|&n| n != seg.len() && n as u64 <= budget)
                 .and_then(|n| decompress(&seg).filter(|plain| plain.len() == n));
+            budget -= plain.as_ref().map_or(0, |p| p.len() as u64);
             data.extend_from_slice(plain.as_deref().unwrap_or(&seg));
         }
         if size.is_some_and(|size| data.len() != size as usize) {
@@ -96,11 +104,13 @@ impl LongValueStore {
             }
         })?;
 
-        let (values, partial) = reassemble(segments, &sizes);
+        let budget = crate::ese::budget(reader.total_size());
+        let (values, partial) = reassemble(segments, &sizes, budget);
         Ok(Self {
             values,
             partial,
             damage: stats,
+            budget,
         })
     }
 
@@ -108,6 +118,15 @@ impl LongValueStore {
     /// and must not be read as text.
     pub fn is_complete(&self, lvid: u32) -> bool {
         !self.partial.contains(&lvid)
+    }
+
+    pub(crate) fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// Bytes of values held.
+    pub(crate) fn held(&self) -> u64 {
+        self.values.values().map(|v| v.len() as u64).sum()
     }
 
     /// What the walk over the long-value tree lost.
