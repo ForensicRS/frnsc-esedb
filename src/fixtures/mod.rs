@@ -339,7 +339,8 @@ pub struct LongValue {
     pub lvid: u32,
     /// The size the root entry declares.
     pub size: u32,
-    pub chunks: Vec<Vec<u8>>,
+    /// `(length of the value the chunk covers, stored bytes)`.
+    pub chunks: Vec<(u32, Vec<u8>)>,
 }
 
 /// One table: its name, its column definitions, and its rows.
@@ -397,13 +398,27 @@ impl TableBuilder {
         self.long_value_declaring(lvid, size, chunks)
     }
 
+    /// Long value `lvid` with compressed chunks, each given as `(length once decompressed, stored
+    /// bytes)`: offsets and the root's size count decompressed bytes, as ESE does.
+    pub fn long_value_compressed(mut self, lvid: u8, chunks: &[(u32, &[u8])]) -> Self {
+        self.long_values.push(LongValue {
+            lvid: u32::from(lvid),
+            size: chunks.iter().map(|c| c.0).sum(),
+            chunks: chunks.iter().map(|c| (c.0, c.1.to_vec())).collect(),
+        });
+        self
+    }
+
     /// [`Self::long_value`] whose root entry gives `size` as the value's size, whatever the
     /// chunks add up to: a lost tail, or chunks stored compressed.
     pub fn long_value_declaring(mut self, lvid: u8, size: u32, chunks: &[&[u8]]) -> Self {
         self.long_values.push(LongValue {
             lvid: u32::from(lvid),
             size,
-            chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+            chunks: chunks
+                .iter()
+                .map(|c| (c.len() as u32, c.to_vec()))
+                .collect(),
         });
         self
     }
@@ -663,14 +678,14 @@ fn long_value_page(page_number: u32, values: &[LongValue]) -> ForensicResult<Vec
         root.extend_from_slice(&size.to_le_bytes());
         tags.push((0, root));
         let mut offset = 0u32;
-        for chunk in chunks {
+        for (covers, chunk) in chunks {
             let mut entry = 3u16.to_le_bytes().to_vec();
             entry.extend_from_slice(&5u16.to_le_bytes());
             entry.push(id[3]);
             entry.extend_from_slice(&offset.to_be_bytes());
             entry.extend_from_slice(chunk);
             tags.push((TAG_COMMON_KEY, entry));
-            offset += chunk.len() as u32;
+            offset += covers;
         }
     }
     page(

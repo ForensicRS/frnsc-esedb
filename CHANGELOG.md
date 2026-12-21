@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Compressed values are decompressed (`ese::compression::decompress`): XPRESS (Plain LZ77,
+  `[MS-XCA]`) and the two 7-bit schemes, for inline values and for long-value chunks, each only
+  when the result is exactly the size it should be. They used to come back as raw bytes. The 7-bit
+  layout has no published specification; it was confirmed on real Windows Search databases.
 - A cursor reports what its scan lost, through `ForensicRows::incomplete_scan` and
   `RowIter::incomplete_scan`: pages that can't be read, entries that aren't records, and long
   values that are missing or not whole (compressed ones included). `EseDb::catalog_incomplete`
@@ -26,7 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bytes** and the content was dropped; keys sharing a prefix with the page's common key were read
   from their local part alone, filing values under the wrong id or losing them.
 - A long value whose bytes don't add up to the size its root entry declares (a lost segment, or
-  compressed chunks, which this crate does not decompress) comes back as bytes, never as text.
+  compressed chunk that does not decompress) comes back as bytes, never as text.
+- A long-value id that is not 4 bytes (newer formats can use 8) is NULL and counted, not returned
+  as the value.
 - A long value that can't be resolved (no long-value tree for its table, or a recovered row, which
   never resolves one) is NULL. It used to be decoded from its 4-byte id, so a damaged catalog put
   the id in the column as if it were the text or the bytes.

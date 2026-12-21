@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod checksum;
 pub mod column;
+pub mod compression;
 pub mod db;
 pub mod forensic_db;
 pub mod format;

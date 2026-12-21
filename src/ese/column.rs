@@ -331,7 +331,10 @@ impl TableSchema {
         lv_store: Option<&crate::ese::lv::LongValueStore>,
         lost: &mut u64,
     ) -> Vec<(String, ColumnValue<'a>)> {
-        use crate::ese::page::entries::table_value::{TAGGED_COMPRESSED, TAGGED_LONG_VALUE};
+        use crate::ese::compression::decompress;
+        use crate::ese::page::entries::table_value::{
+            TAGGED_COMPRESSED, TAGGED_LONG_VALUE, TAGGED_MULTI_VALUE,
+        };
 
         let hdr = &entry.header;
         let rec = &entry.data;
@@ -413,22 +416,21 @@ impl TableSchema {
                         let flags = tc.type_flags.unwrap_or(0);
                         let is_lv_type =
                             matches!(col.col_type, ColumnType::LongText | ColumnType::LongBinary);
-                        if flags & TAGGED_COMPRESSED != 0 {
-                            // This crate doesn't decompress: the bytes stay bytes, never text read
-                            // out of compressed data.
-                            ColumnValue::Binary(tc.data)
-                        } else if is_lv_type
-                            && tc.data.len() == 4
+                        let in_lv_tree = flags & TAGGED_MULTI_VALUE == 0
                             && (flags & TAGGED_LONG_VALUE != 0
-                                || (tc.type_flags.is_none() && lv_store.is_some()))
-                        {
-                            // A 4-byte long-value id: the value is in the table's LV tree. An id
-                            // that can't be resolved is no value: never the id itself.
-                            let lvid = u32::from_le_bytes([
-                                tc.data[0], tc.data[1], tc.data[2], tc.data[3],
-                            ]);
-                            let found = lv_store.and_then(|store| store.get(lvid));
-                            let complete = lv_store.is_some_and(|s| s.is_complete(lvid));
+                                || (tc.type_flags.is_none()
+                                    && is_lv_type
+                                    && tc.data.len() == 4
+                                    && lv_store.is_some()));
+                        if in_lv_tree {
+                            // The data is a long-value id: the value is in the table's LV tree.
+                            // An id that can't be followed (not 4 bytes, on a column that has no
+                            // long values, or not in the tree) is no value: never the id itself.
+                            let id = <[u8; 4]>::try_from(tc.data).ok().filter(|_| is_lv_type);
+                            let lvid = id.map(u32::from_le_bytes);
+                            let found = lvid.and_then(|id| lv_store?.get(id));
+                            let complete =
+                                lvid.is_some_and(|id| lv_store.is_some_and(|s| s.is_complete(id)));
                             if found.is_none() || !complete {
                                 *lost += 1;
                             }
@@ -440,6 +442,23 @@ impl TableSchema {
                                 }
                                 Some(lv_data) => ColumnValue::LongBinary(lv_data.to_vec()),
                                 None => ColumnValue::Nil,
+                            }
+                        } else if flags & TAGGED_COMPRESSED != 0 {
+                            // A multi-value compresses only its first entry, which this crate
+                            // doesn't take apart. What isn't decompressed stays bytes, never text
+                            // read out of compressed data.
+                            let out = (flags & TAGGED_MULTI_VALUE == 0 && is_lv_type)
+                                .then(|| decompress(tc.data))
+                                .flatten();
+                            match out {
+                                Some(out) if col.col_type == ColumnType::LongText => {
+                                    ColumnValue::LongText(out)
+                                }
+                                Some(out) => ColumnValue::LongBinary(out),
+                                None => {
+                                    *lost += 1;
+                                    ColumnValue::Binary(tc.data)
+                                }
                             }
                         } else {
                             ColumnValue::from_variable(col.col_type, tc.data)
