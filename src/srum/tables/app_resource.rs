@@ -1,6 +1,7 @@
 //! `{D10CA2FE-6FCF-4F6D-848E-B2E99266FA89}` — Application Resource Usage.
 //!
 //! Tracks CPU cycles, disk I/O, and context switches per app per interval.
+use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
 use crate::RowIter;
@@ -39,6 +40,12 @@ impl<'a> AppResourceUsageIter<'a> {
     pub(crate) fn new(rows: RowIter<'a>) -> Self {
         Self { rows }
     }
+
+    /// What this scan has lost so far, rows without the columns every event has among it. Ask
+    /// after the last row.
+    pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
+        self.rows.incomplete_scan()
+    }
 }
 
 impl<'a> Iterator for AppResourceUsageIter<'a> {
@@ -48,15 +55,19 @@ impl<'a> Iterator for AppResourceUsageIter<'a> {
         loop {
             let row = self.rows.next()?;
             let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
+                self.rows.reject();
                 continue;
             };
             let Some(timestamp) = row.get_datetime("TimeStamp") else {
+                self.rows.reject();
                 continue;
             };
             let Some(app_id) = row.get_i64("AppId") else {
+                self.rows.reject();
                 continue;
             };
             let Some(user_id) = row.get_i64("UserId") else {
+                self.rows.reject();
                 continue;
             };
             return Some(AppResourceUsage {

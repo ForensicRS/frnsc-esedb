@@ -1,10 +1,13 @@
 use forensic_rs::err::{DataAccessError, ForensicError, ForensicResult};
+use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
 use crate::srum::SrumDatabase;
 use crate::srum::tables::{
-    AppResourceUsage, AppTimelineRecord, EnergyEstimator, EnergyUsage, EnergyUsageLt,
-    NetworkConnectivity, NetworkUsage, PushNotification,
+    AppResourceUsage, AppResourceUsageIter, AppTimelineIter, AppTimelineRecord, EnergyEstimator,
+    EnergyEstimatorIter, EnergyUsage, EnergyUsageIter, EnergyUsageLt, EnergyUsageLtIter,
+    NetworkConnectivity, NetworkConnectivityIter, NetworkUsage, NetworkUsageIter, PushNotification,
+    PushNotificationIter,
 };
 
 // ---------------------------------------------------------------------------
@@ -98,6 +101,54 @@ impl TableFlags {
 /// empty stream, but every other error propagates. This is the explicit
 /// version of what `.into_iter().flatten()` over a `Result` would otherwise
 /// do implicitly and silently for *every* kind of error, not just "missing".
+/// A table cursor that can say what it lost.
+trait Lossy {
+    fn note(&self) -> Option<IncompleteScan>;
+}
+
+macro_rules! lossy {
+    ($($iter:ident),*) => {$(
+        impl Lossy for $iter<'_> {
+            fn note(&self) -> Option<IncompleteScan> {
+                self.incomplete_scan()
+            }
+        }
+    )*};
+}
+
+lossy!(
+    AppResourceUsageIter,
+    AppTimelineIter,
+    NetworkUsageIter,
+    NetworkConnectivityIter,
+    EnergyUsageIter,
+    EnergyUsageLtIter,
+    EnergyEstimatorIter,
+    PushNotificationIter
+);
+
+/// The rows of `it`, then one call to `report` if it lost something.
+fn reporting<'a, I>(
+    mut it: I,
+    table: &'static str,
+    report: &'a dyn Fn(&'static str, IncompleteScan),
+) -> impl Iterator<Item = I::Item> + 'a
+where
+    I: Iterator + Lossy + 'a,
+{
+    let mut reported = false;
+    std::iter::from_fn(move || {
+        let item = it.next();
+        if item.is_none() && !reported {
+            reported = true;
+            if let Some(note) = it.note() {
+                report(table, note);
+            }
+        }
+        item
+    })
+}
+
 fn tolerate_missing<T>(result: ForensicResult<T>) -> ForensicResult<Option<T>> {
     match result {
         Ok(v) => Ok(Some(v)),
@@ -190,13 +241,20 @@ impl<'a> TimelineBuilder<'a> {
     /// [`sorted`](Self::sorted) if ordering matters.
     ///
     /// A table that doesn't exist in this database (SRUM's table set varies
-    /// across Windows builds) is treated as empty. Today that is the only
-    /// failure mode a table accessor can produce — a corrupt B-tree or an
-    /// unreadable page is absorbed inside the row cursor and never reaches
-    /// this call, so it does *not* currently propagate as an `Err` here.
-    /// Surfacing that case is tracked as FOR-16; until it lands, do not read
-    /// `Ok` from this method as "no corruption in any selected table".
+    /// across Windows builds) is treated as empty. A corrupt tree or page does
+    /// not make this call fail: the rows that can be read come out and the
+    /// rest is silent here. Use [`iter_reporting`](Self::iter_reporting) to be
+    /// told.
     pub fn iter(self) -> ForensicResult<impl Iterator<Item = TimelineEvent> + 'a> {
+        self.iter_reporting(&|_, _| {})
+    }
+
+    /// [`Self::iter`], calling `report` with a table's name when its scan ends having lost
+    /// something.
+    pub fn iter_reporting(
+        self,
+        report: &'a dyn Fn(&'static str, IncompleteScan),
+    ) -> ForensicResult<impl Iterator<Item = TimelineEvent> + 'a> {
         let db = self.db;
         let flags = self.flags;
 
@@ -245,43 +303,48 @@ impl<'a> TimelineBuilder<'a> {
             .chain(
                 app_res
                     .into_iter()
-                    .flatten()
+                    .flat_map(move |it| reporting(it, "AppResourceUsage", report))
                     .map(|r| TimelineEvent::AppResource(Box::new(r))),
             )
             .chain(
                 app_tl
                     .into_iter()
-                    .flatten()
+                    .flat_map(move |it| reporting(it, "AppTimeline", report))
                     .map(|r| TimelineEvent::AppTimeline(Box::new(r))),
             )
             .chain(
                 net_use
                     .into_iter()
-                    .flatten()
+                    .flat_map(move |it| reporting(it, "NetworkUsage", report))
                     .map(TimelineEvent::NetworkUsage),
             )
             .chain(
                 net_con
                     .into_iter()
-                    .flatten()
+                    .flat_map(move |it| reporting(it, "NetworkConnectivity", report))
                     .map(TimelineEvent::NetworkConnectivity),
             )
-            .chain(en_use.into_iter().flatten().map(TimelineEvent::EnergyUsage))
+            .chain(
+                en_use
+                    .into_iter()
+                    .flat_map(move |it| reporting(it, "EnergyUsage", report))
+                    .map(TimelineEvent::EnergyUsage),
+            )
             .chain(
                 en_lt
                     .into_iter()
-                    .flatten()
+                    .flat_map(move |it| reporting(it, "EnergyUsageLongTerm", report))
                     .map(TimelineEvent::EnergyUsageLt),
             )
             .chain(
                 en_est
                     .into_iter()
-                    .flatten()
+                    .flat_map(move |it| reporting(it, "EnergyEstimator", report))
                     .map(TimelineEvent::EnergyEstimator),
             )
             .chain(
                 push.into_iter()
-                    .flatten()
+                    .flat_map(move |it| reporting(it, "PushNotification", report))
                     .map(TimelineEvent::PushNotification),
             ))
     }

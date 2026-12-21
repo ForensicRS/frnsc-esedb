@@ -32,6 +32,7 @@ pub use timeline::{TableFlags, TimelineBuilder, TimelineEvent};
 pub use volume::VolumeMap;
 
 use forensic_rs::err::ForensicResult;
+use forensic_rs::traits::db::IncompleteScan;
 
 use tables::{
     app_resource::{AppResourceUsageIter, TABLE_GUID as APP_RESOURCE_GUID},
@@ -88,6 +89,12 @@ impl SrumDatabase {
     // -----------------------------------------------------------------------
     // Per-table accessors
     // -----------------------------------------------------------------------
+
+    /// Damage to the database's catalog, which can hide whole tables. See
+    /// [`EseDb::catalog_incomplete`].
+    pub fn catalog_incomplete(&self) -> Option<IncompleteScan> {
+        self.db.catalog_incomplete()
+    }
 
     /// CPU + disk I/O usage per app — table `{D10CA2FE-…FA89}`.
     pub fn app_resource_usage(&self) -> ForensicResult<AppResourceUsageIter<'_>> {

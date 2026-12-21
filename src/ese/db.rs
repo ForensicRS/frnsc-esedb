@@ -260,6 +260,7 @@ impl<'db> Table<'db> {
             pending: Vec::new(),
             current_locus: None,
             lost_values: 0,
+            rejected: 0,
         }
     }
 }
@@ -284,6 +285,8 @@ pub struct RowIter<'db> {
     current_locus: Option<(u32, u16)>,
     /// Long values that are missing or not whole in the rows decoded so far.
     lost_values: u64,
+    /// Rows the caller could not use. See [`Self::reject`].
+    rejected: u64,
 }
 
 impl<'db> Iterator for RowIter<'db> {
@@ -328,7 +331,14 @@ impl<'db> RowIter<'db> {
     pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
         let lv = self.lv_store.as_ref().map(|s| s.damage());
         let lv_lost = lv.and_then(|d| d.incomplete(0)).map_or(0, |n| n.skipped);
-        self.walker.stats().incomplete(self.lost_values + lv_lost)
+        self.walker
+            .stats()
+            .incomplete(self.lost_values + lv_lost + self.rejected)
+    }
+
+    /// Count a row this cursor returned that the caller had to drop, so the note includes it.
+    pub(crate) fn reject(&mut self) {
+        self.rejected += 1;
     }
 
     /// `(page, tag)` the row most recently returned by `next()` was decoded

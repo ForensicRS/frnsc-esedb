@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values that are missing or not whole (compressed ones included). `EseDb::catalog_incomplete`
   reports the same for the catalog, where damage hides whole tables or columns. Both were silent:
   a damaged table read like a smaller one. Recovery cursors are unchanged.
+- The SRUM and UAL parsers emit an error for each table (and catalog, and SRUM id map) that lost
+  something, beside the records that were read. SRUM rows without the columns every event has are
+  counted too. For library use: `TimelineBuilder::iter_reporting`, `incomplete_scan` on the SRUM
+  table iterators and on `SrumIdIndex`, and `SrumDatabase::catalog_incomplete`.
 
 ### Fixed
 

@@ -1,4 +1,5 @@
 use crate::RowIter;
+use forensic_rs::traits::db::IncompleteScan;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -105,13 +106,14 @@ pub struct SrumIdIndex {
     pub app: HashMap<i64, AppEntry>,
     /// Canonical Windows SID string, e.g. `"S-1-5-5-0-174464526"`.
     pub user: HashMap<i64, String>,
+    incomplete: Option<IncompleteScan>,
 }
 
 impl SrumIdIndex {
     /// Load the index from the `SruDbIdMapTable` ESE table.
-    pub fn load(rows: RowIter<'_>) -> Self {
+    pub fn load(mut rows: RowIter<'_>) -> Self {
         let mut index = SrumIdIndex::default();
-        for row in rows {
+        for row in rows.by_ref() {
             let typ = match row.get_i64("IdType") {
                 Some(v) => v,
                 None => continue,
@@ -140,7 +142,13 @@ impl SrumIdIndex {
                 IdType::Unknown(_) => {} // forward-compat: ignore gracefully
             }
         }
+        index.incomplete = rows.incomplete_scan();
         index
+    }
+
+    /// What loading lost: ids that resolve to nothing may be among it.
+    pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
+        self.incomplete
     }
 
     /// Resolve an `AppId` foreign key to its [`AppEntry`].

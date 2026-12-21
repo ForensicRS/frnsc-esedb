@@ -8,43 +8,19 @@
 //! # Why one `TimelineBuilder` per table
 //!
 //! [`crate::srum::timeline::TimelineBuilder::iter`] selects every requested table up front and
-//! `?`-propagates the first failure, so one unreadable table would cost the whole database. This
-//! parser therefore drives one single-table builder per table in [`TABLES`]: a failure is scoped
-//! to the table that caused it, and the loop gives a cancellation check per table rather than
-//! per database.
+//! returns the first failure, so one `with_all().iter()` call would let one table cost the whole
+//! database. One builder per table also gives a cancellation check between tables.
 //!
-//! ## What that does *not* currently buy, and why the `Err` arm is still here
+//! # What was lost is said
 //!
-//! It would be natural to read the loop as making `timeline.rs`'s `tolerate_missing` split
-//! (absent table vs. unreadable table) observable at the parser boundary. **Today it does not**,
-//! and the difference matters enough to write down:
-//!
-//! * a table that is absent — SRUM's table set varies across Windows builds — contributes no
-//!   events and no error, because `tolerate_missing` turned it into an empty stream. This part
-//!   is real.
-//! * a table that exists but whose B-tree cannot be read **also** contributes no events and no
-//!   error. [`crate::ese::db::EseDb::table`]'s only failure is `DataAccess(Missing)`, which is
-//!   exactly the variant `tolerate_missing` swallows, so the `with_flags(..).iter()` call below
-//!   cannot return `Err` for any input. Page-level corruption is absorbed further down, inside
-//!   [`crate::RowIter::next`], which logs a `debug!`, counts the page in
-//!   [`crate::ese::tree::TreeStats::pages_unparsable`] and walks on.
-//!
-//! So the two cases are presently **indistinguishable in this parser's output**. The `Err` arm
-//! below is unreachable and kept as defensive structure: it becomes live the moment a table
-//! accessor gains a failure mode other than "missing", and removing it would mean re-deriving
-//! the reasoning when that happens.
-//!
-//! Making the distinction real needs the `pages_unparsable` counter — which `RowIter` already
-//! maintains and nothing reads — plumbed out through `timeline.rs` so a non-zero count after a
-//! table is drained becomes an `Err` item beside that table's records. That plumbing is tracked
-//! as FOR-16; the synthetic corrupt-but-present-table fixture it needs to be testable against
-//! already landed (`fixtures::srum::srum_database_with_unreadable_table`). Until FOR-16 lands,
-//! do not describe this loop as separating the two cases.
-//!
-//! What still holds regardless: calling `.with_all().iter()` once instead would make one table's
-//! failure cost the whole database, so the per-table loop is the right shape to build on.
+//! An absent table contributes nothing. A damaged one still yields what can be read, followed by
+//! an `Err` item from its cursor's note; damage to the catalog or to `SruDbIdMapTable` is
+//! reported once per database, before its records.
+
+use std::cell::Cell;
 
 use forensic_rs::prelude::*;
+use forensic_rs::traits::db::IncompleteScan;
 
 use crate::ese::db::EseDb;
 use crate::srum::SrumDatabase;
@@ -232,22 +208,34 @@ impl ArtifactParserFactory for SrumParserFactory {
                         continue;
                     }
                 };
+                // What could not be read of the database is said, never left to look absent.
+                let lost = |note: IncompleteScan, what: &str| {
+                    note.into_error("SRUM", &format!("{path}: {what}"))
+                };
+                let notes = [
+                    (db.catalog_incomplete(), "catalog"),
+                    (db.index.incomplete_scan(), "SruDbIdMapTable"),
+                ];
+                for (note, what) in notes {
+                    if let Some(note) = note {
+                        if out.emit(Err(lost(note, what))).is_stop() {
+                            return Ok(());
+                        }
+                    }
+                }
                 for (table, flag) in TABLES.iter().copied() {
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
                     // One builder per table: see this module's header for why the whole-database
                     // `with_all().iter()` shortcut is not used.
-                    let events = match db.timeline().with_flags(flag).iter() {
+                    let note = Cell::new(None);
+                    let report = |_, found| note.set(Some(found));
+                    let events = match db.timeline().with_flags(flag).iter_reporting(&report) {
                         Ok(events) => events,
                         Err(e) => {
-                            // UNREACHABLE TODAY, deliberately kept — see this module's header.
-                            // The only failure a table accessor can produce is
-                            // `DataAccess(Missing)`, which `tolerate_missing` has already turned
-                            // into an empty stream, and page-level corruption is absorbed inside
-                            // `RowIter::next`. So a corrupt-but-present table currently arrives
-                            // here as `Ok(empty)`, not as `Err`. This arm goes live when a table
-                            // accessor gains a non-missing failure mode (FOR-16).
+                            // Defensive: a table accessor only fails with `DataAccess(Missing)`
+                            // today, which is an empty stream. Damage arrives as the note below.
                             let e = ForensicError::other(
                                 "srum table",
                                 format!("{path}: reading {table} failed: {e}"),
@@ -272,6 +260,11 @@ impl ArtifactParserFactory for SrumParserFactory {
                         );
                         data.set(ARTIFACT_LOCATED_BY, found_by.as_str());
                         if out.emit(Ok(data)).is_stop() {
+                            return Ok(());
+                        }
+                    }
+                    if let Some(note) = note.take() {
+                        if out.emit(Err(lost(note, table))).is_stop() {
                             return Ok(());
                         }
                     }
@@ -1385,6 +1378,71 @@ mod tests {
                 .all(|r| field(r, "srum.table") == Some("PushNotification")),
             "the remaining table must still be read"
         );
+    }
+
+    fn synthetic_errors(bytes: Vec<u8>) -> (usize, Vec<String>) {
+        let items = run(&synthetic_sources(bytes));
+        let errors: Vec<String> = items
+            .iter()
+            .filter_map(|i| i.as_ref().err())
+            .map(|e| e.to_string())
+            .collect();
+        (items.len() - errors.len(), errors)
+    }
+
+    /// One error, naming the database, `what` lost something and saying so.
+    fn assert_one_loss(errors: &[String], what: &str) {
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        for part in [SRU_DIR, what, "incomplete scan"] {
+            assert!(errors[0].contains(part), "{part}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_an_error_not_an_empty_table() {
+        let full = synthetic_records(srum_database().unwrap()).len();
+        let (records, errors) = synthetic_errors(
+            fx::srum_database_with_unreadable_table(fx::NETWORK_USAGE_TABLE).unwrap(),
+        );
+        assert_one_loss(&errors, "NetworkUsage");
+        assert_eq!(records, full - fx::NETWORK_USAGE_ROWS);
+    }
+
+    #[test]
+    fn a_row_without_the_columns_every_event_has_is_counted() {
+        let full = synthetic_records(srum_database().unwrap()).len();
+        // AutoIncId, TimeStamp and AppId, but no UserId.
+        let row = crate::fixtures::Record::new()
+            .long(1, 9)
+            .datetime(2, 45000.0)
+            .long(3, 1);
+        let bytes = fx::srum_builder()
+            .with_row_in(fx::NETWORK_USAGE_TABLE, row)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (records, errors) = synthetic_errors(bytes);
+        assert_one_loss(&errors, "NetworkUsage");
+        assert_eq!(records, full);
+    }
+
+    #[test]
+    fn a_damaged_id_map_is_an_error() {
+        let bytes = fx::srum_builder()
+            .with_damaged_row("SruDbIdMapTable")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_one_loss(&synthetic_errors(bytes).1, "SruDbIdMapTable");
+    }
+
+    #[test]
+    fn a_damaged_catalog_is_an_error() {
+        let bytes = fx::srum_builder()
+            .with_damaged_catalog_row()
+            .build()
+            .unwrap();
+        assert_one_loss(&synthetic_errors(bytes).1, "catalog");
     }
 
     /// End to end on the real fixture. `artifacts/` is gitignored, so this skips (rather than

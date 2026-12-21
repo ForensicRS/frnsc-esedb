@@ -503,6 +503,30 @@ impl EseDbBuilder {
         Ok(self)
     }
 
+    /// [`TableBuilder::damaged_row`] on the table called `name` (case-insensitive).
+    pub fn with_damaged_row(mut self, name: &str) -> ForensicResult<Self> {
+        self.table_mut(name)?.damaged_rows += 1;
+        Ok(self)
+    }
+
+    /// Append `row` to the table called `name` (case-insensitive).
+    pub fn with_row_in(mut self, name: &str, row: Record) -> ForensicResult<Self> {
+        self.table_mut(name)?.rows.push(row);
+        Ok(self)
+    }
+
+    fn table_mut(&mut self, name: &str) -> ForensicResult<&mut TableBuilder> {
+        self.tables
+            .iter_mut()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                ForensicError::missing_data(
+                    "ESE fixture",
+                    format!("no table named '{name}'").into(),
+                )
+            })
+    }
+
     /// Serialize the database.
     pub fn build(&self) -> ForensicResult<Vec<u8>> {
         let mut catalog_rows: Vec<Record> = Vec::new();

@@ -2,6 +2,7 @@
 //!
 //! Long-term aggregated energy statistics: active/CS time on AC and DC,
 //! energy consumed, and battery health.
+use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
 use crate::RowIter;
@@ -42,6 +43,12 @@ impl<'a> EnergyUsageLtIter<'a> {
     pub(crate) fn new(rows: RowIter<'a>) -> Self {
         Self { rows }
     }
+
+    /// What this scan has lost so far, rows without the columns every event has among it. Ask
+    /// after the last row.
+    pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
+        self.rows.incomplete_scan()
+    }
 }
 
 impl<'a> Iterator for EnergyUsageLtIter<'a> {
@@ -51,15 +58,19 @@ impl<'a> Iterator for EnergyUsageLtIter<'a> {
         loop {
             let row = self.rows.next()?;
             let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
+                self.rows.reject();
                 continue;
             };
             let Some(timestamp) = row.get_datetime("TimeStamp") else {
+                self.rows.reject();
                 continue;
             };
             let Some(app_id) = row.get_i64("AppId") else {
+                self.rows.reject();
                 continue;
             };
             let Some(user_id) = row.get_i64("UserId") else {
+                self.rows.reject();
                 continue;
             };
             return Some(EnergyUsageLt {

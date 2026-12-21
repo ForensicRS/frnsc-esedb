@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 
+use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::{dictionary, prelude::*};
 
 use crate::ese::db::{EseDb, Row};
@@ -121,6 +122,11 @@ impl Context<'_> {
         data
     }
 
+    /// The error for what could not be read of `what`, so it never just looks absent.
+    fn lost(&self, note: IncompleteScan, what: &str) -> ForensicError {
+        note.into_error("UAL", &format!("{}: {what}", self.path))
+    }
+
     fn set_role(&self, data: &mut ForensicData, row: &Row) {
         let Some(role) = guid(row, "RoleGuid") else {
             return;
@@ -178,10 +184,14 @@ fn table_records(
         // A UAL database holds only some of the tables: absence is not an error.
         return;
     };
-    for row in handle.iter_rows() {
+    let mut rows = handle.iter_rows();
+    for row in rows.by_ref() {
         let mut data = context.record(mint(), table);
         fill(context, &mut data, &row);
         out.push(Ok(data));
+    }
+    if let Some(note) = rows.incomplete_scan() {
+        out.push(Err(context.lost(note, table)));
     }
 }
 
@@ -307,6 +317,9 @@ fn database_records(
         ("VIRTUALMACHINES", fill_virtual_machines),
     ];
     let mut out = Vec::new();
+    if let Some(note) = db.catalog_incomplete() {
+        out.push(Err(context.lost(note, "catalog")));
+    }
     for (table, fill) in fills {
         table_records(db, table, context, mint, &fill, &mut out);
     }

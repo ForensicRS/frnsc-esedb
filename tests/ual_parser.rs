@@ -9,10 +9,12 @@ use forensic_rs::catalog::{
 use forensic_rs::dictionary;
 use forensic_rs::prelude::*;
 use forensic_rs::utils::testing::{InMemoryVirtualFileSystem, collect_run};
+use frnsc_esedb::ese::column::ColumnType;
 use frnsc_esedb::fixtures::ual::{
     CREATION_TIME, INSERT_DATE, LAST_ACCESS, ROLE_AD_DS_TEXT, client_database,
     system_identity_database,
 };
+use frnsc_esedb::fixtures::{EseDbBuilder, Record, TableBuilder};
 use frnsc_esedb::ual::{self, UalParserFactory, decode_address};
 
 const SUM: &str = "Windows/System32/LogFiles/Sum";
@@ -242,5 +244,37 @@ fn a_collection_is_searched_by_name_and_an_access_database_is_skipped() {
         of(&records, "CLIENTS")
             .iter()
             .all(|r| r.field_as_str("ual.role_name").is_some())
+    );
+}
+
+#[test]
+fn a_damaged_table_or_catalog_is_an_error_beside_the_rows_that_were_read() {
+    let clients = TableBuilder::new("CLIENTS", &[(3, ColumnType::Long, "TotalAccesses")])
+        .with_row(Record::new().fixed(3, 1i32.to_le_bytes()));
+    let bytes = EseDbBuilder::new()
+        .with_table(clients.damaged_row())
+        .with_damaged_catalog_row()
+        .build()
+        .unwrap();
+    let items = run(TriageSources::builder()
+        .vfs(Arc::new(
+            InMemoryVirtualFileSystem::new().with_file(format!("{SUM}/Current.mdb"), bytes),
+        ))
+        .acquisition(Acquisition::ImageRead)
+        .build());
+    let errors: Vec<String> = items
+        .iter()
+        .filter_map(|i| i.as_ref().err())
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(items.len() - errors.len(), 1, "{errors:?}");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].contains("catalog"), "{errors:?}");
+    assert!(errors[1].contains("CLIENTS"), "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.contains("Current.mdb") && e.contains("incomplete scan")),
+        "{errors:?}"
     );
 }

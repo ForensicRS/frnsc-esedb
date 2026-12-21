@@ -401,12 +401,8 @@ mod tst {
         );
     }
 
-    /// An absent table and a present-but-unreadable one are, today, indistinguishable at every
-    /// layer above `RowIter`: the first reports `DataAccess(Missing)`, which `tolerate_missing`
-    /// turns into an empty stream, and the second reports `Ok` with zero rows. Only
-    /// [`crate::ese::tree::TreeStats`] — which `RowIter` maintains and nothing above it reads —
-    /// tells them apart. This pins that behaviour so the follow-up that makes the distinction
-    /// reach an analyst has a fixture to work against and a test that has to change.
+    /// An absent table reports `DataAccess(Missing)`; a present but unreadable one opens and
+    /// yields no rows. The cursor's note is what tells them apart.
     #[test]
     fn a_present_but_unreadable_table_is_ok_with_zero_rows_not_missing() {
         let bytes = srum_database_with_unreadable_table(NETWORK_USAGE).expect("must build");
