@@ -2,6 +2,7 @@
 //! something else, and a scan that lost rows or values says so.
 
 use forensic_rs::prelude::*;
+use forensic_rs::traits::db::RecoverRows;
 
 use crate::ese::column::ColumnType;
 use crate::ese::db::EseDb;
@@ -123,4 +124,22 @@ fn a_long_value_cut_at_a_gap_is_known_to_be_cut() {
     );
     assert_eq!(values[&1], [1, 2]);
     assert!(partial.contains(&1));
+}
+
+/// A recovery pass that could not read part of the table says so: no deleted rows there is not
+/// the same as none found.
+#[test]
+fn a_recovery_scan_that_lost_pages_says_so() {
+    let db = open(EseDbBuilder::new().with_table(table_of_numbers("t").unreadable()));
+    let mut rows = RecoverRows::recovered_rows(&db, "t").unwrap();
+    assert!(!rows.next().unwrap());
+    assert_eq!(rows.incomplete_scan(), IncompleteScan::from_counts(1, true));
+    assert_eq!(rows.scan_report().unwrap().unreadable, 1);
+}
+
+#[test]
+fn a_clean_recovery_scan_has_no_note() {
+    let db = open(EseDbBuilder::new().with_table(table_of_numbers("t")));
+    let rows = RecoverRows::recovered_rows(&db, "t").unwrap();
+    assert_eq!(rows.incomplete_scan(), None);
 }

@@ -43,7 +43,7 @@ use forensic_rs::err::{ForensicError, ForensicResult};
 use crate::ese::column::{ColumnDef, ColumnType};
 use crate::ese::header::{ESE_HEADER_SIGNATURE, HeaderRpr};
 use crate::ese::page::{LEAF_PAGE_FLAG, LONG_VALUE_PAGE_FLAG, ROOT_PAGE_FLAG};
-use crate::ese::tag::TAG_COMMON_KEY;
+use crate::ese::tag::{TAG_COMMON_KEY, TAG_DEFUNCT};
 
 /// Page size every fixture uses. 4096 keeps the page header at 40 bytes and the tag array on the
 /// 13-bit offset/size mask — the 16 KiB and 32 KiB sizes switch both
@@ -357,6 +357,8 @@ pub struct TableBuilder {
     /// Entries written after the rows that are too short to be records. See
     /// [`Self::damaged_row`].
     pub damaged_rows: usize,
+    /// Rows tagged as deleted, written after the live ones. See [`Self::deleted_row`].
+    pub deleted_rows: Vec<Record>,
 }
 
 impl TableBuilder {
@@ -386,7 +388,14 @@ impl TableBuilder {
             unreadable: false,
             long_values: Vec::new(),
             damaged_rows: 0,
+            deleted_rows: Vec::new(),
         }
+    }
+
+    /// Add `row` as a deleted one: its bytes are on the page and its tag says it is gone.
+    pub fn deleted_row(mut self, row: Record) -> Self {
+        self.deleted_rows.push(row);
+        self
     }
 
     /// Store long value `lvid` (below 256) in the table's long-value tree, one entry per chunk.
@@ -579,9 +588,14 @@ impl EseDbBuilder {
                 .map(|r| r.encode(&table.columns))
                 .collect::<ForensicResult<Vec<_>>>()?;
             records.extend(vec![vec![0u8]; table.damaged_rows]);
+            let deleted = table
+                .deleted_rows
+                .iter()
+                .map(|r| r.encode(&table.columns))
+                .collect::<ForensicResult<Vec<_>>>()?;
             // The page is still written even for an unreadable table, so every other table keeps
             // its page number: what is broken is the catalog's pointer, not the file's shape.
-            pages.push(leaf_page(data_page, &records)?);
+            pages.push(leaf_page(data_page, &records, &deleted)?);
         }
 
         let mut catalog_records = catalog_rows
@@ -594,7 +608,7 @@ impl EseDbBuilder {
         // shadow header and pages 1..=3 are the engine's own bookkeeping — all left zero-filled.
         let mut out = file_header();
         out.resize(PAGE_SIZE * (CATALOG_PAGE as usize + 1), 0);
-        out.extend_from_slice(&leaf_page(CATALOG_PAGE, &catalog_records)?);
+        out.extend_from_slice(&leaf_page(CATALOG_PAGE, &catalog_records, &[])?);
         for page in pages.into_iter().chain(lv_pages) {
             out.extend_from_slice(&page);
         }
@@ -710,10 +724,16 @@ fn too_large(what: &'static str) -> impl Fn(std::num::TryFromIntError) -> Forens
 /// of [`crate::ese::page::leaf::LeafPageEntry::new`] that reads the leading `u16` as the local key
 /// size. Keys are the entry's ordinal, big-endian, so they ascend the way a real primary key does;
 /// nothing in a table-value record's decoding reads the key.
-fn leaf_page(page_number: u32, records: &[Vec<u8>]) -> ForensicResult<Vec<u8>> {
-    let mut tags: Vec<(u8, Vec<u8>)> = Vec::with_capacity(records.len() + 1);
+fn leaf_page(
+    page_number: u32,
+    records: &[Vec<u8>],
+    deleted: &[Vec<u8>],
+) -> ForensicResult<Vec<u8>> {
+    let mut tags: Vec<(u8, Vec<u8>)> = Vec::with_capacity(records.len() + deleted.len() + 1);
     tags.push((0, Vec::new()));
-    for (i, record) in records.iter().enumerate() {
+    let live = records.iter().map(|r| (0, r));
+    let gone = deleted.iter().map(|r| (TAG_DEFUNCT, r));
+    for (i, (flags, record)) in live.chain(gone).enumerate() {
         let key = u32::try_from(i)
             .map_err(|_| ForensicError::invalid_format("ESE fixture", "too many rows"))?
             .to_be_bytes();
@@ -721,7 +741,7 @@ fn leaf_page(page_number: u32, records: &[Vec<u8>]) -> ForensicResult<Vec<u8>> {
         entry.extend_from_slice(&(key.len() as u16).to_le_bytes());
         entry.extend_from_slice(&key);
         entry.extend_from_slice(record);
-        tags.push((0, entry));
+        tags.push((flags, entry));
     }
     page(page_number, ROOT_PAGE_FLAG | LEAF_PAGE_FLAG, &tags)
 }
@@ -1054,7 +1074,8 @@ mod tst {
     #[test]
     fn a_page_that_does_not_fit_is_an_error_not_a_truncated_page() {
         let records = vec![vec![0u8; 1024]; 8];
-        let err = leaf_page(5, &records).expect_err("8 KiB of records cannot fit a 4 KiB page");
+        let err =
+            leaf_page(5, &records, &[]).expect_err("8 KiB of records cannot fit a 4 KiB page");
         assert!(err.to_string().contains("4096"), "{err}");
     }
 }

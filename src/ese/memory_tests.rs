@@ -150,3 +150,35 @@ fn cached_long_value_stores_are_bounded() {
         assert_eq!(db.lv_cached_bytes(), 40 * PLAIN as u64);
     }
 }
+
+/// Recovered rows share one budget and one set of names, like the rows of a live scan.
+#[test]
+fn recovered_rows_share_the_budget_and_the_names() {
+    let deleted = || {
+        (0..40).fold(Record::new(), |row, i| {
+            row.tagged_with_flags(256 + i, 0x03, BOMB.to_vec())
+        })
+    };
+    let db = open(
+        EseDbBuilder::new().with_table(
+            table("t", 40)
+                .with_row(Record::new())
+                .deleted_row(deleted())
+                .deleted_row(deleted()),
+        ),
+    );
+    let (rows, _) = crate::ese::recovery::defunct::recover_defunct_rows(&db, "t").unwrap();
+    let rows: Vec<_> = rows.into_iter().map(|r| r.into_value()).collect();
+    assert_eq!(rows.len(), 2);
+    let bytes: usize = rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .filter_map(|(_, v)| v.as_bytes())
+        .map(<[u8]>::len)
+        .sum();
+    assert_eq!(bytes, BUDGET / PLAIN * PLAIN);
+    assert!(std::ptr::eq(
+        rows[0].column_name(0).unwrap(),
+        rows[1].column_name(0).unwrap()
+    ));
+}

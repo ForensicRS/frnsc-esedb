@@ -9,39 +9,56 @@
 //! check is silently dropped, not reported with lower confidence — there is
 //! no partial-credit "maybe" a case report can act on.**
 
-use crate::ese::column::{ColumnValue, OwnedColumnValue, TableSchema};
-use crate::ese::db::Row;
+use std::sync::Arc;
+
+use crate::ese::column::{ColumnValue, TableSchema, Tally};
+use crate::ese::db::{Columns, Row};
 use crate::ese::page::entries::table_value::TableValueEntry;
 
-/// Decode `tv` against `schema` and admit it only if at least `min_non_null`
-/// columns decode to a **meaningful** value -- see [`is_meaningful`].
-///
-/// `min_non_null` is deliberately a caller-chosen parameter rather than a
-/// fixed constant: a candidate governed by a tag the engine itself wrote
-/// (defunct-tagged, [`super::defunct`]) is reliable evidence on its own, and
-/// one meaningful column is enough corroboration that real bytes, not
-/// noise, were decoded. A candidate found by pure structural plausibility
-/// with no governing tag ([`super::slack`]) has no such backing — one
-/// meaningful column reinterpreted from a stray byte sequence can pass by
-/// pure chance, so that source requires a higher bar. Long-value columns
-/// are never resolved here (every caller passes `lv_store: None`) — see the
-/// callers for source-specific reasoning on exactly why.
-pub fn decode_and_admit(
-    tv: &TableValueEntry<'_>,
-    schema: &TableSchema,
-    min_non_null: usize,
-) -> Option<Row> {
-    let pairs = schema.decode_record(tv, None);
-    if pairs.is_empty() {
-        return None;
+/// What one recovery pass decodes its candidates with: the table's schema, the column names its
+/// rows share, and one budget for what they may copy, however many candidates there are.
+pub struct Admission<'a> {
+    schema: &'a TableSchema,
+    columns: Arc<Columns>,
+    tally: Tally,
+}
+
+impl<'a> Admission<'a> {
+    pub(crate) fn new(schema: &'a TableSchema, input_len: usize) -> Self {
+        Self {
+            schema,
+            columns: Columns::of(schema),
+            tally: Tally {
+                lost: 0,
+                left: crate::ese::budget(input_len),
+            },
+        }
     }
-    let non_null = pairs.iter().filter(|(_, v)| is_meaningful(v)).count();
-    if non_null < min_non_null.max(1) {
-        return None;
+
+    /// Decode `tv` against the schema and admit it only if at least `min_non_null`
+    /// columns decode to a **meaningful** value -- see [`is_meaningful`].
+    ///
+    /// `min_non_null` is deliberately a caller-chosen parameter rather than a
+    /// fixed constant: a candidate governed by a tag the engine itself wrote
+    /// (defunct-tagged, [`super::defunct`]) is reliable evidence on its own, and
+    /// one meaningful column is enough corroboration that real bytes, not
+    /// noise, were decoded. A candidate found by pure structural plausibility
+    /// with no governing tag ([`super::slack`]) has no such backing — one
+    /// meaningful column reinterpreted from a stray byte sequence can pass by
+    /// pure chance, so that source requires a higher bar. Long-value columns
+    /// are never resolved here (every caller passes `lv_store: None`) — see the
+    /// callers for source-specific reasoning on exactly why.
+    pub(crate) fn admit(&mut self, tv: &TableValueEntry<'_>, min_non_null: usize) -> Option<Row> {
+        let values = self.schema.decode_values(tv, None, &mut self.tally);
+        let non_null = values.iter().filter(|v| is_meaningful(v)).count();
+        if values.is_empty() || non_null < min_non_null.max(1) {
+            return None;
+        }
+        Some(Row::shared(
+            self.columns.clone(),
+            values.into_iter().map(Into::into).collect(),
+        ))
     }
-    let owned: Vec<(String, OwnedColumnValue)> =
-        pairs.into_iter().map(|(n, v)| (n, v.into())).collect();
-    Some(Row::from_pairs(owned))
 }
 
 /// `Nil` is obviously not meaningful. Less obviously: a decoded numeric

@@ -47,6 +47,9 @@ pub mod sidecar;
 pub mod slack;
 pub mod validate;
 
+use forensic_rs::traits::db::IncompleteScan;
+
+use crate::ese::tree::TreeStats;
 use forensic_rs::provenance::Locus;
 
 use crate::ese::db::Row;
@@ -111,9 +114,19 @@ pub struct RecoveryStats {
     /// with lower confidence.
     pub rows_rejected: usize,
     pub pages_unparsable: usize,
+    /// Pages of the table the walk could not read at all.
+    pub pages_unreadable: usize,
+    /// What the walk lost of the table: deleted rows there cannot be found.
+    pub incomplete: Option<IncompleteScan>,
 }
 
 impl RecoveryStats {
+    /// Take what the walk over the table could not read.
+    pub(crate) fn record_walk(&mut self, walk: TreeStats) {
+        self.pages_unreadable = (walk.pages_unreadable + walk.pages_invalid) as usize;
+        self.incomplete = walk.incomplete(0);
+    }
+
     /// Convert to the framework's scan-level diagnostics shape, for
     /// `ForensicRows::scan_report()`. Field-for-field: `pages_scanned` is
     /// "units walked" (ESE's unit is a page), `candidate_tags_found` is
@@ -125,7 +138,7 @@ impl RecoveryStats {
             candidates_found: self.candidate_tags_found as u64,
             admitted: self.rows_recovered as u64,
             rejected: self.rows_rejected as u64,
-            unreadable: self.pages_unparsable as u64,
+            unreadable: (self.pages_unparsable + self.pages_unreadable) as u64,
         }
     }
 }

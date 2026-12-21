@@ -36,14 +36,13 @@ use forensic_rs::err::ForensicResult;
 use forensic_rs::prelude::Region;
 use forensic_rs::recovery::{looks_like_padding, slack_regions};
 
-use crate::ese::column::TableSchema;
 use crate::ese::db::EseDb;
 use crate::ese::page::Page;
 use crate::ese::page::TreePage;
 use crate::ese::tag::TagData;
 use crate::ese::tree::TreeWalker;
 
-use super::validate::decode_and_admit;
+use super::validate::Admission;
 use super::{RecoveredRow, RecoveryStats, slack_locus};
 
 /// A slack candidate must decode at least this many non-null columns to be
@@ -70,6 +69,7 @@ pub fn recover_slack_rows(
         )
     })?;
     let schema = def.schema();
+    let mut admission = Admission::new(&schema, db.reader().total_size());
     let fdp_page = def.fdp_page;
 
     let mut results = Vec::new();
@@ -84,8 +84,9 @@ pub fn recover_slack_rows(
         match page.process_page() {
             Ok(tree) => {
                 walker.push_children(&tree);
+                walker.record_entries(&page, &tree);
                 if let TreePage::Leaf(_) = &tree {
-                    scan_page_slack(&page, &schema, &mut results, &mut stats);
+                    scan_page_slack(&page, &mut admission, &mut results, &mut stats);
                 }
             }
             Err(e) => {
@@ -99,6 +100,7 @@ pub fn recover_slack_rows(
         }
     }
 
+    stats.record_walk(walker.stats());
     Ok((results, stats))
 }
 
@@ -150,7 +152,7 @@ fn page_slack_regions(page: &Page<'_>) -> Vec<Region> {
 
 fn scan_page_slack(
     page: &Page<'_>,
-    schema: &TableSchema,
+    admission: &mut Admission<'_>,
     results: &mut Vec<RecoveredRow>,
     stats: &mut RecoveryStats,
 ) {
@@ -178,13 +180,13 @@ fn scan_page_slack(
             continue;
         }
 
-        scan_one_region(page, schema, start, slack, results, stats);
+        scan_one_region(page, admission, start, slack, results, stats);
     }
 }
 
 fn scan_one_region(
     page: &Page<'_>,
-    schema: &TableSchema,
+    admission: &mut Admission<'_>,
     base: usize,
     slack: &[u8],
     results: &mut Vec<RecoveredRow>,
@@ -192,7 +194,7 @@ fn scan_one_region(
 ) {
     let mut i = 0usize;
     while i + 4 <= slack.len() {
-        match try_candidate_at(page, slack, i, schema) {
+        match try_candidate_at(page, slack, i, admission) {
             TryOutcome::NotAHeaderShape => {
                 i += 1;
             }
@@ -227,7 +229,12 @@ enum TryOutcome {
     },
 }
 
-fn try_candidate_at(page: &Page<'_>, slack: &[u8], i: usize, schema: &TableSchema) -> TryOutcome {
+fn try_candidate_at(
+    page: &Page<'_>,
+    slack: &[u8],
+    i: usize,
+    admission: &mut Admission<'_>,
+) -> TryOutcome {
     let variable_data_offset = u16::from_le_bytes([slack[i + 2], slack[i + 3]]) as usize;
     // Cheap structural pre-filter before spending a schema decode: the
     // declared region must be nonzero, at least as long as the 4-byte
@@ -249,7 +256,7 @@ fn try_candidate_at(page: &Page<'_>, slack: &[u8], i: usize, schema: &TableSchem
         return TryOutcome::Rejected;
     };
 
-    match decode_and_admit(&entry, schema, MIN_NON_NULL_COLUMNS) {
+    match admission.admit(&entry, MIN_NON_NULL_COLUMNS) {
         Some(row) => TryOutcome::Admitted {
             row,
             consumed: variable_data_offset,
@@ -261,6 +268,7 @@ fn try_candidate_at(page: &Page<'_>, slack: &[u8], i: usize, schema: &TableSchem
 #[cfg(test)]
 mod tst {
     use super::*;
+    use crate::ese::column::TableSchema;
     use crate::ese::column::{ColumnDef, ColumnType, OwnedColumnValue};
     use crate::ese::db::EseDb;
     use crate::ese::tag::Tag;
@@ -367,7 +375,12 @@ mod tst {
         let schema = two_fixed_columns_schema();
         let mut results = Vec::new();
         let mut stats = RecoveryStats::default();
-        scan_page_slack(&page, &schema, &mut results, &mut stats);
+        scan_page_slack(
+            &page,
+            &mut Admission::new(&schema, 0),
+            &mut results,
+            &mut stats,
+        );
 
         assert_eq!(results.len(), 1);
         let r = &results[0];
@@ -389,7 +402,12 @@ mod tst {
         let schema = two_fixed_columns_schema();
         let mut results = Vec::new();
         let mut stats = RecoveryStats::default();
-        scan_page_slack(&page, &schema, &mut results, &mut stats);
+        scan_page_slack(
+            &page,
+            &mut Admission::new(&schema, 0),
+            &mut results,
+            &mut stats,
+        );
         assert!(results.is_empty());
     }
 
@@ -406,7 +424,12 @@ mod tst {
         let schema = two_fixed_columns_schema();
         let mut results = Vec::new();
         let mut stats = RecoveryStats::default();
-        scan_page_slack(&page, &schema, &mut results, &mut stats);
+        scan_page_slack(
+            &page,
+            &mut Admission::new(&schema, 0),
+            &mut results,
+            &mut stats,
+        );
         assert!(
             results.is_empty(),
             "one non-null column must not be enough for a slack candidate"
@@ -449,7 +472,12 @@ mod tst {
         };
         let mut results = Vec::new();
         let mut stats = RecoveryStats::default();
-        scan_page_slack(&page, &schema, &mut results, &mut stats);
+        scan_page_slack(
+            &page,
+            &mut Admission::new(&schema, 0),
+            &mut results,
+            &mut stats,
+        );
         // Only one non-null column (Col1) can ever be decoded -- the
         // two-column bar rejects it regardless, but the real point of this
         // test is documented via `missing_table_returns_an_error_not_a_panic`-

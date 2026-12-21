@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row naming one long value in every column copied it once per column, and compressed values
   expand up to 64 KiB from a few bytes. Stores past the budget are rebuilt rather than kept;
   values past it are NULL (or left as stored) and counted as lost.
-- Rows of one scan share their column names instead of each cloning them.
+- Rows of one scan, or of one recovery pass, share their column names and one budget for long and
+  decompressed values instead of each having their own.
 ### Added
 
 - Compressed values are decompressed (`ese::compression::decompress`): XPRESS (Plain LZ77,
@@ -25,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RowIter::incomplete_scan`: pages that can't be read, entries that aren't records, and long
   values that are missing or not whole (compressed ones included). `EseDb::catalog_incomplete`
   reports the same for the catalog, where damage hides whole tables or columns. Both were silent:
-  a damaged table read like a smaller one. Recovery cursors are unchanged.
+  a damaged table read like a smaller one. Recovery cursors report the pages of the table they
+  could not read (`incomplete_scan`, and `unreadable` in `scan_report`), and `RecoveryStats`
+  gains `pages_unreadable` and `incomplete`.
 - The SRUM and UAL parsers emit an error for each table (and catalog, and SRUM id map) that lost
   something, beside the records that were read. SRUM rows without the columns every event has are
   counted too. For library use: `TimelineBuilder::iter_reporting`, `incomplete_scan` on the SRUM

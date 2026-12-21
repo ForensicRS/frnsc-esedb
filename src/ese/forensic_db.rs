@@ -312,4 +312,8 @@ impl<'db> ForensicRows for RecoveredEseRows<'db> {
     fn scan_report(&self) -> Option<forensic_rs::recovery::RecoveryReport> {
         Some(self.stats.to_report())
     }
+
+    fn incomplete_scan(&self) -> Option<IncompleteScan> {
+        self.stats.incomplete
+    }
 }

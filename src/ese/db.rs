@@ -261,9 +261,7 @@ impl<'db> Table<'db> {
             .lv_fdp_page
             .and_then(|lv_page| self.db.long_values(lv_page));
         let schema = self.def.schema();
-        let columns = Arc::new(Columns::new(
-            schema.columns.iter().map(|c| c.name.clone()).collect(),
-        ));
+        let columns = Columns::of(&schema);
         RowIter {
             db: self.db,
             schema,
@@ -421,13 +419,19 @@ impl<'db> RowIter<'db> {
 
 /// The column names of a row and where each is, shared by the rows of one scan.
 #[derive(Debug)]
-struct Columns {
+pub(crate) struct Columns {
     names: Vec<String>,
     /// Maps lowercased column name → index into `names` and a row's values.
     index: HashMap<String, usize>,
 }
 
 impl Columns {
+    pub(crate) fn of(schema: &TableSchema) -> Arc<Self> {
+        Arc::new(Self::new(
+            schema.columns.iter().map(|c| c.name.clone()).collect(),
+        ))
+    }
+
     fn new(names: Vec<String>) -> Self {
         let index = names
             .iter()
@@ -449,7 +453,13 @@ pub struct Row {
 }
 
 impl Row {
+    /// A row whose names are shared with the others of its scan.
+    pub(crate) fn shared(columns: Arc<Columns>, values: Vec<OwnedColumnValue>) -> Self {
+        Row { columns, values }
+    }
+
     /// Build a `Row` from an ordered list of `(name, value)` pairs.
+    #[cfg(test)]
     pub(crate) fn from_pairs(pairs: Vec<(String, OwnedColumnValue)>) -> Self {
         let (names, values) = pairs.into_iter().unzip();
         Row {

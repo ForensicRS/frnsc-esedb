@@ -27,7 +27,6 @@
 
 use forensic_rs::err::ForensicResult;
 
-use crate::ese::column::TableSchema;
 use crate::ese::db::EseDb;
 use crate::ese::page::TreePage;
 use crate::ese::page::entries::PageEntry;
@@ -35,7 +34,7 @@ use crate::ese::page::leaf::LeafPageEntry;
 use crate::ese::tag::TAG_DEFUNCT;
 use crate::ese::tree::TreeWalker;
 
-use super::validate::decode_and_admit;
+use super::validate::Admission;
 use super::{RecoveredRow, RecoveryStats, tagged_locus};
 
 /// Walk `table`'s data B-tree looking for tags marked [`TAG_DEFUNCT`], and
@@ -61,6 +60,7 @@ pub fn recover_defunct_rows(
         )
     })?;
     let schema = def.schema();
+    let mut admission = Admission::new(&schema, db.reader().total_size());
     let fdp_page = def.fdp_page;
 
     let mut results = Vec::new();
@@ -75,6 +75,7 @@ pub fn recover_defunct_rows(
         match page.process_page() {
             Ok(tree) => {
                 walker.push_children(&tree);
+                walker.record_entries(&page, &tree);
                 if let TreePage::Leaf(_) = &tree {
                     // Tag 0 is the page's own common-key/external header,
                     // never a row -- entries start at 1, matching every
@@ -85,7 +86,7 @@ pub fn recover_defunct_rows(
                             continue;
                         }
                         stats.candidate_tags_found += 1;
-                        match recover_one(&page, i, &schema) {
+                        match recover_one(&page, i, &mut admission) {
                             Some(row) => {
                                 results.push(row);
                                 stats.rows_recovered += 1;
@@ -106,19 +107,20 @@ pub fn recover_defunct_rows(
         }
     }
 
+    stats.record_walk(walker.stats());
     Ok((results, stats))
 }
 
 fn recover_one(
     page: &crate::ese::page::Page<'_>,
     tag_index: usize,
-    schema: &TableSchema,
+    admission: &mut Admission<'_>,
 ) -> Option<RecoveredRow> {
     let entry = LeafPageEntry::new(tag_index, page).ok()?;
     let PageEntry::TableValue(tv) = &entry.data else {
         return None;
     };
-    let row = decode_and_admit(tv, schema, 1)?;
+    let row = admission.admit(tv, 1)?;
     Some(RecoveredRow::new(
         row,
         forensic_rs::provenance::Recovery::DeletedMetadata,
@@ -129,6 +131,7 @@ fn recover_one(
 #[cfg(test)]
 mod tst {
     use super::*;
+    use crate::ese::column::TableSchema;
     use crate::ese::column::{ColumnType, OwnedColumnValue};
     use crate::ese::db::EseDb;
     use crate::ese::page::Page;
@@ -200,8 +203,8 @@ mod tst {
         );
 
         let schema = one_fixed_long_column_schema();
-        let recovered =
-            recover_one(&page, 1, &schema).expect("a valid defunct record must be recovered");
+        let recovered = recover_one(&page, 1, &mut Admission::new(&schema, 0))
+            .expect("a valid defunct record must be recovered");
 
         assert_eq!(
             recovered.recovery(),
@@ -234,7 +237,7 @@ mod tst {
                 codepage: 0,
             }],
         };
-        assert!(recover_one(&page, 1, &schema).is_none());
+        assert!(recover_one(&page, 1, &mut Admission::new(&schema, 0)).is_none());
     }
 
     #[test]
