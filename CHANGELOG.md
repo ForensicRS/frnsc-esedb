@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A long value that can't be resolved (no long-value tree for its table, or a recovered row, which
   never resolves one) is NULL. It used to be decoded from its 4-byte id, so a damaged catalog put
   the id in the column as if it were the text or the bytes.
+- Branch entries whose key shares a prefix with the page's common key (tag flag `0x04`) are read
+  with their layout. The common-key size was taken as the key size, so such an entry was dropped,
+  or followed to a wrong page, and every row below it was missing without a word. On three real
+  `SRUDB.dat` files one network table lost about 2,000 rows each.
 
 ### Added
 

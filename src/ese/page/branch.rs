@@ -3,6 +3,7 @@
 use forensic_rs::err::{ForensicError, ForensicResult};
 
 use super::Page;
+use crate::ese::tag::TAG_COMMON_KEY;
 
 #[derive(Clone, Debug)]
 pub struct BranchPage<'a> {
@@ -31,6 +32,25 @@ impl<'a> BranchPageHeader<'a> {
 }
 
 impl<'a> BranchPageEntry<'a> {
+    /// The entry held by a tag with `flags`. With [`TAG_COMMON_KEY`] the entry starts with the
+    /// number of bytes its key shares with the page's common key, before the local key.
+    pub fn from_tag(data: &'a [u8], flags: u8) -> ForensicResult<BranchPageEntry<'a>> {
+        if flags & TAG_COMMON_KEY == 0 {
+            return Self::new(data);
+        }
+        let local = data.get(2..).ok_or_else(|| {
+            ForensicError::invalid_format("ESE", "Branch Entry has no common key size")
+        })?;
+        // What follows is a plain entry, except that it may have no local key at all.
+        if local.len() < 6 {
+            return Err(ForensicError::invalid_format(
+                "ESE",
+                "Branch Entry must have 6 or more bytes after its common key size",
+            ));
+        }
+        Self::new(local)
+    }
+
     pub fn new(data: &'a [u8]) -> ForensicResult<BranchPageEntry<'a>> {
         if data.len() < 6 {
             return Err(ForensicError::invalid_format(
@@ -74,7 +94,7 @@ impl<'a> BranchPageEntry<'a> {
         Ok(if page.tags.len() > 1 {
             let mut entries = Vec::with_capacity(page.tags.len().saturating_sub(1));
             for i in 1..page.tags.len() {
-                let tag = match page.get_tag_data(i) {
+                let tag = match page.get_tag(i) {
                     Ok(v) => v,
                     Err(e) => {
                         forensic_rs::debug!(
@@ -84,7 +104,7 @@ impl<'a> BranchPageEntry<'a> {
                         continue;
                     }
                 };
-                let entry = match BranchPageEntry::new(tag) {
+                let entry = match BranchPageEntry::from_tag(tag.data, tag.flags) {
                     Ok(v) => v,
                     Err(e) => {
                         forensic_rs::debug!(
@@ -116,6 +136,34 @@ impl<'a> BranchPage<'a> {
 #[cfg(test)]
 mod tst {
     use super::*;
+
+    #[test]
+    fn an_entry_with_a_common_key_carries_its_size_before_the_local_key() {
+        // As found in a real SRUDB.dat: common key size 13, local key size 1, key, child page 66.
+        let data = [0x0d, 0x00, 0x01, 0x00, 0x0e, 0x42, 0x00, 0x00, 0x00];
+        let entry = BranchPageEntry::from_tag(&data, TAG_COMMON_KEY).expect("should parse");
+        assert_eq!(entry.page_key, [0x0e]);
+        assert_eq!(entry.child_page_number, 66);
+    }
+
+    #[test]
+    fn a_common_key_entry_with_no_local_key_parses() {
+        let data = [0x0e, 0x00, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00];
+        let entry = BranchPageEntry::from_tag(&data, TAG_COMMON_KEY).expect("should parse");
+        assert!(entry.page_key.is_empty());
+        assert_eq!(entry.child_page_number, 67);
+    }
+
+    #[test]
+    fn a_common_key_entry_cut_short_is_rejected() {
+        for len in 0..8 {
+            let data = [0x0e, 0x00, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00];
+            assert!(
+                BranchPageEntry::from_tag(&data[..len], TAG_COMMON_KEY).is_err(),
+                "{len}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_short_entry() {
