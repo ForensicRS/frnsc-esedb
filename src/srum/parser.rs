@@ -212,6 +212,11 @@ impl ArtifactParserFactory for SrumParserFactory {
                 let lost = |note: IncompleteScan, what: &str| {
                     note.into_error("SRUM", &format!("{path}: {what}"))
                 };
+                if let Some(e) = db.unreplayed_logs(path.as_str()) {
+                    if out.emit(Err(e)).is_stop() {
+                        return Ok(());
+                    }
+                }
                 let notes = [
                     (db.catalog_incomplete(), "catalog"),
                     (db.index.incomplete_scan(), "SruDbIdMapTable"),
@@ -782,6 +787,24 @@ mod tests {
         let store = ProvenanceStore::new();
         let handle = store.register_source(SourceKey::Path(format!("{SRU_DIR}/SRUDB.dat")));
         (store, handle)
+    }
+
+    #[test]
+    fn a_dirty_database_is_reported() {
+        let fs = InMemoryVirtualFileSystem::new().with_file(
+            format!("{SRU_DIR}/SRUDB.dat"),
+            crate::fixtures::srum::srum_builder()
+                .dirty()
+                .build()
+                .unwrap(),
+        );
+        let errors: Vec<String> = run(&sources(fs, true))
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|e| e.to_string())
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("transaction logs"), "{errors:?}");
     }
 
     #[test]

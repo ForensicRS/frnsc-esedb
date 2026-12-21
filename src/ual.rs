@@ -317,6 +317,9 @@ fn database_records(
         ("VIRTUALMACHINES", fill_virtual_machines),
     ];
     let mut out = Vec::new();
+    if let Some(e) = db.unreplayed_logs("UAL", context.path) {
+        out.push(Err(e));
+    }
     if let Some(note) = db.catalog_incomplete() {
         out.push(Err(context.lost(note, "catalog")));
     }

@@ -120,6 +120,16 @@ impl LongValueStore {
         !self.partial.contains(&lvid)
     }
 
+    /// A store for a table whose tree yields nothing.
+    pub(crate) fn empty(budget: u64) -> Self {
+        Self {
+            values: HashMap::new(),
+            partial: HashSet::new(),
+            damage: tree::TreeStats::default(),
+            budget,
+        }
+    }
+
     pub(crate) fn budget(&self) -> u64 {
         self.budget
     }

@@ -60,7 +60,8 @@ pub fn recover_defunct_rows(
         )
     })?;
     let schema = def.schema();
-    let mut admission = Admission::new(&schema, db.reader().total_size());
+    let mut admission = Admission::new(&schema, db.reader().total_size())
+        .with_long_value_tree(def.lv_fdp_page.is_some());
     let fdp_page = def.fdp_page;
 
     let mut results = Vec::new();

@@ -143,3 +143,57 @@ fn a_clean_recovery_scan_has_no_note() {
     let rows = RecoverRows::recovered_rows(&db, "t").unwrap();
     assert_eq!(rows.incomplete_scan(), None);
 }
+
+/// A dirty database lacks what only its logs hold, and the reader does not replay them: the
+/// parsers say so.
+#[test]
+fn a_dirty_database_is_reported_by_the_ual_parser() {
+    use std::sync::Arc;
+
+    use forensic_rs::utils::testing::{InMemoryVirtualFileSystem, collect_run};
+
+    let errors = |builder: EseDbBuilder| {
+        let fs = InMemoryVirtualFileSystem::new().with_file(
+            "Windows/System32/LogFiles/Sum/Current.mdb",
+            builder.build().unwrap(),
+        );
+        let sources = TriageSources::builder().vfs(Arc::new(fs)).build();
+        let triage = TriageContext::new("h", "t");
+        let cancel = CancellationToken::new();
+        let ctx = ParseContext::new(&sources, &triage, &cancel);
+        let run = crate::ual::UalParserFactory::new().open(&ctx).unwrap();
+        collect_run(run)
+            .unwrap()
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+    };
+    let database = || EseDbBuilder::new().with_table(table_of_numbers("CLIENTS"));
+    assert_eq!(errors(database()), Vec::<String>::new());
+    let dirty = errors(database().dirty());
+    assert_eq!(dirty.len(), 1, "{dirty:?}");
+    assert!(dirty[0].contains("transaction logs"), "{dirty:?}");
+}
+
+/// Without a flags byte, four bytes in a long-value column may be an id. A recovered row never
+/// follows one, so in a table that has a long-value tree it has no value there: not the id.
+#[test]
+fn a_recovered_row_never_shows_a_long_value_id_as_text() {
+    let db = open(
+        EseDbBuilder::new().with_table(
+            TableBuilder::new("t", &[(256, ColumnType::LongText, "text")])
+                .with_row(Record::new())
+                .deleted_row(
+                    Record::new()
+                        .tagged(256, 7u32.to_le_bytes())
+                        .tagged(257, [1]),
+                )
+                .long_value(7, &[b"content"]),
+        ),
+    );
+    let (rows, _) = crate::ese::recovery::defunct::recover_defunct_rows(&db, "t").unwrap();
+    for row in rows {
+        assert_eq!(row.into_value().get_str("text"), None);
+    }
+}

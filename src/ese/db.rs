@@ -187,6 +187,24 @@ impl EseDb {
     }
 
     /// Look up (or build and cache) the long-value store rooted at `lv_page`.
+    /// The error a parser reports for a database that needs its transaction logs, which this
+    /// reader does not replay.
+    pub(crate) fn unreplayed_logs(
+        &self,
+        artifact: &'static str,
+        path: &str,
+    ) -> Option<ForensicError> {
+        self.header.requires_log_replay().then(|| {
+            ForensicError::invalid_format(
+                artifact,
+                format!(
+                    "{path}: the database was not cleanly shut down and its transaction logs are \
+                     not replayed: what only they hold is not in these records"
+                ),
+            )
+        })
+    }
+
     fn long_values(&self, lv_page: u32) -> Option<Arc<LongValueStore>> {
         if let Some(store) = self
             .lv_cache
@@ -202,7 +220,10 @@ impl EseDb {
                 forensic_rs::warn!(
                     "ESE: long-value tree at page {lv_page} unreadable ({e}); LongText/LongBinary columns for this table will be NULL"
                 );
-                return None;
+                // Empty, not absent: an id must still be taken for an id, and counted as lost.
+                return Some(Arc::new(LongValueStore::empty(crate::ese::budget(
+                    self.reader.total_size(),
+                ))));
             }
         };
         let mut cache = self.lv_cache.write().unwrap_or_else(|e| e.into_inner());

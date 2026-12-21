@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::ese::column::{ColumnValue, TableSchema, Tally};
 use crate::ese::db::{Columns, Row};
+use crate::ese::lv::LongValueStore;
 use crate::ese::page::entries::table_value::TableValueEntry;
 
 /// What one recovery pass decodes its candidates with: the table's schema, the column names its
@@ -21,6 +22,9 @@ pub struct Admission<'a> {
     schema: &'a TableSchema,
     columns: Arc<Columns>,
     tally: Tally,
+    /// Stands for the table's long-value tree, never read here: an id is then taken for an id,
+    /// which a recovered row does not follow, and not for the value.
+    unfollowed: Option<LongValueStore>,
 }
 
 impl<'a> Admission<'a> {
@@ -32,7 +36,14 @@ impl<'a> Admission<'a> {
                 lost: 0,
                 left: crate::ese::budget(input_len),
             },
+            unfollowed: None,
         }
+    }
+
+    /// Say whether the table has a long-value tree.
+    pub(crate) fn with_long_value_tree(mut self, has_tree: bool) -> Self {
+        self.unfollowed = has_tree.then(|| LongValueStore::empty(0));
+        self
     }
 
     /// Decode `tv` against the schema and admit it only if at least `min_non_null`
@@ -49,7 +60,9 @@ impl<'a> Admission<'a> {
     /// are never resolved here (every caller passes `lv_store: None`) — see the
     /// callers for source-specific reasoning on exactly why.
     pub(crate) fn admit(&mut self, tv: &TableValueEntry<'_>, min_non_null: usize) -> Option<Row> {
-        let values = self.schema.decode_values(tv, None, &mut self.tally);
+        let values = self
+            .schema
+            .decode_values(tv, self.unfollowed.as_ref(), &mut self.tally);
         let non_null = values.iter().filter(|v| is_meaningful(v)).count();
         if values.is_empty() || non_null < min_non_null.max(1) {
             return None;

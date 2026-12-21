@@ -113,14 +113,11 @@ impl SrumIdIndex {
     /// Load the index from the `SruDbIdMapTable` ESE table.
     pub fn load(mut rows: RowIter<'_>) -> Self {
         let mut index = SrumIdIndex::default();
-        for row in rows.by_ref() {
-            let typ = match row.get_i64("IdType") {
-                Some(v) => v,
-                None => continue,
-            };
-            let id = match row.get_i64("IdIndex") {
-                Some(v) => v,
-                None => continue,
+        // Not a `for` loop: a row that cannot be filed is reported back to the cursor.
+        while let Some(row) = rows.next() {
+            let (Some(typ), Some(id)) = (row.get_i64("IdType"), row.get_i64("IdIndex")) else {
+                rows.reject();
+                continue;
             };
             // The blob itself: the reader has already removed the tagged-data flags byte this
             // used to check for (and drop the blob without), which also cost every identity
@@ -428,5 +425,35 @@ mod tests {
         assert_eq!(IdType::from_i64(2), IdType::App);
         assert_eq!(IdType::from_i64(3), IdType::User);
         assert_eq!(IdType::from_i64(99), IdType::Unknown(99));
+    }
+}
+
+#[cfg(test)]
+mod loss_tst {
+    use super::*;
+    use crate::ese::column::ColumnType;
+    use crate::fixtures::{EseDbBuilder, Record, TableBuilder};
+
+    /// An identity with no type or index cannot be filed: it is counted, not dropped. One with
+    /// no blob is how real databases are, and is not.
+    #[test]
+    fn an_identity_that_cannot_be_filed_is_counted() {
+        let table = TableBuilder::new(
+            "SruDbIdMapTable",
+            &[
+                (1, ColumnType::Long, "IdType"),
+                (2, ColumnType::Long, "IdIndex"),
+                (256, ColumnType::Binary, "IdBlob"),
+            ],
+        )
+        .with_row(Record::new().long(1, 0).long(2, 1))
+        .with_row(Record::new().tagged(256, [1, 0]));
+        let bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+        let db = crate::EseDb::from_bytes(bytes).unwrap();
+        let index = SrumIdIndex::load(db.table("SruDbIdMapTable").unwrap().iter_rows());
+        assert_eq!(
+            index.incomplete_scan(),
+            IncompleteScan::from_counts(1, false)
+        );
     }
 }

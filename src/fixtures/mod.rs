@@ -484,6 +484,7 @@ impl TableBuilder {
 pub struct EseDbBuilder {
     tables: Vec<TableBuilder>,
     damaged_catalog_rows: usize,
+    dirty: bool,
 }
 
 impl EseDbBuilder {
@@ -497,6 +498,12 @@ impl EseDbBuilder {
     }
 
     /// Add an `MSysObjects` entry that can't be decoded as a record.
+    /// Mark the database as not cleanly shut down: what its transaction logs hold is not in it.
+    pub fn dirty(mut self) -> Self {
+        self.dirty = true;
+        self
+    }
+
     pub fn with_damaged_catalog_row(mut self) -> Self {
         self.damaged_catalog_rows += 1;
         self
@@ -656,6 +663,11 @@ impl EseDbBuilder {
         // The header page is at file offset 0; page N is at `(N + 1) * PAGE_SIZE`, so page 0 is the
         // shadow header and pages 1..=3 are the engine's own bookkeeping — all left zero-filled.
         let mut out = file_header();
+        if self.dirty {
+            let at = std::mem::offset_of!(HeaderRpr, state);
+            out[at..at + 4]
+                .copy_from_slice(&crate::ese::header::DAABASE_DIRTY_SHUTDOWN.to_le_bytes());
+        }
         out.resize(PAGE_SIZE * (CATALOG_PAGE as usize + 1), 0);
         out.extend_from_slice(&leaf_page(CATALOG_PAGE, &catalog_records, &[])?);
         for page in pages.into_iter().chain(lv_pages).chain(children) {

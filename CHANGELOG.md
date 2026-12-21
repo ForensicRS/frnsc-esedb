@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Reporting
+
+- The SRUM and UAL parsers emit an error for a database that was not cleanly shut down: its
+  transaction logs are not replayed, so what only they hold is not in the records.
+- A `SruDbIdMapTable` row with no type or index is counted as lost instead of dropped.
+- A recovered row, or a row of a table whose long-value tree cannot be read, no longer returns a
+  long-value id as the value when the field has no flags byte.
+
 ### Tests
 
 - Synthetic databases with three-level data and long-value trees whose pages share key bytes
