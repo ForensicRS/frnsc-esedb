@@ -409,23 +409,20 @@ impl TableSchema {
                             ColumnValue::Binary(tc.data)
                         } else if is_lv_type
                             && tc.data.len() == 4
-                            && (flags & TAGGED_LONG_VALUE != 0 || tc.type_flags.is_none())
+                            && (flags & TAGGED_LONG_VALUE != 0
+                                || (tc.type_flags.is_none() && lv_store.is_some()))
                         {
-                            // A 4-byte long-value id: the value is in the table's LV tree.
-                            match lv_store {
-                                Some(store) => {
-                                    let lvid = u32::from_le_bytes([
-                                        tc.data[0], tc.data[1], tc.data[2], tc.data[3],
-                                    ]);
-                                    match store.get(lvid) {
-                                        Some(lv_data) if col.col_type == ColumnType::LongText => {
-                                            ColumnValue::LongText(lv_data.to_vec())
-                                        }
-                                        Some(lv_data) => ColumnValue::LongBinary(lv_data.to_vec()),
-                                        None => ColumnValue::Nil,
-                                    }
+                            // A 4-byte long-value id: the value is in the table's LV tree. An id
+                            // that can't be resolved is no value: never the id itself.
+                            let lvid = u32::from_le_bytes([
+                                tc.data[0], tc.data[1], tc.data[2], tc.data[3],
+                            ]);
+                            match lv_store.and_then(|store| store.get(lvid)) {
+                                Some(lv_data) if col.col_type == ColumnType::LongText => {
+                                    ColumnValue::LongText(lv_data.to_vec())
                                 }
-                                None => ColumnValue::from_variable(col.col_type, tc.data),
+                                Some(lv_data) => ColumnValue::LongBinary(lv_data.to_vec()),
+                                None => ColumnValue::Nil,
                             }
                         } else {
                             ColumnValue::from_variable(col.col_type, tc.data)

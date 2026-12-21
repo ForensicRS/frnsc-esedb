@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Fixed
+
+- A long value that can't be resolved (no long-value tree for its table, or a recovered row, which
+  never resolves one) is NULL. It used to be decoded from its 4-byte id, so a damaged catalog put
+  the id in the column as if it were the text or the bytes.
+
 ### Added
 
 - `fixtures` (`#[doc(hidden)]`, not part of the stable API) — synthetic ESE databases built byte by
