@@ -136,6 +136,46 @@ fn a_multi_value_is_split_into_its_values() {
     );
 }
 
+/// After a crash a branch page can be older than the leaves below it: the leaves it does not point
+/// at yet are reached through their neighbours' links.
+#[test]
+fn rows_only_the_leaf_links_reach_are_read_in_order() {
+    let table = (0..shapes::ROWS).fold(
+        TableBuilder::new("t", &[(256, ColumnType::LongBinary, "a")]).stale_branch(),
+        |table, i| table.with_row(Record::new().tagged(256, vec![i as u8])),
+    );
+    let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
+    let mut rows = db.rows("t").unwrap();
+    let values: Vec<_> = rows
+        .by_ref()
+        .map(|r| r.get_bytes("a").unwrap()[0])
+        .collect();
+    assert_eq!(values, (0..shapes::ROWS as u8).collect::<Vec<_>>());
+    assert_eq!(rows.incomplete_scan(), None);
+    assert_eq!(rows.stats().pages_revisited, 0);
+}
+
+/// A link to a page that does not link back is stale, a page since reused: not followed.
+#[test]
+fn a_leaf_link_that_is_not_returned_is_not_followed() {
+    const PREVIOUS_PAGE: usize = 16;
+    let table = (0..shapes::ROWS).fold(
+        TableBuilder::new("t", &[(256, ColumnType::LongBinary, "a")]).stale_branch(),
+        |table, i| table.with_row(Record::new().tagged(256, vec![i as u8])),
+    );
+    let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+    // The one table's root is page 5; its internal page is 6, then the leaves. Page N is the
+    // file's page N + 1. The second leaf, 8, is the one no branch names.
+    bytes[9 * PAGE_SIZE + PREVIOUS_PAGE] ^= 0x40;
+    let db = EseDb::from_bytes(bytes).unwrap();
+    let values: Vec<_> = db
+        .rows("t")
+        .unwrap()
+        .map(|r| r.get_bytes("a").unwrap()[0])
+        .collect();
+    assert_eq!(values, [0, 1, 4, 5, 6, 7, 8]);
+}
+
 /// Rows come in key order: the order of the tree's leaves, left to right.
 #[test]
 fn rows_of_a_tree_with_branches_come_in_key_order() {

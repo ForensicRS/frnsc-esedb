@@ -362,6 +362,8 @@ pub struct TableBuilder {
     pub deleted_rows: Vec<Record>,
     /// See [`Self::deep`].
     pub deep: bool,
+    /// See [`Self::stale_branch`].
+    pub stale_branch: bool,
     /// See [`Self::long_value_64`].
     pub wide_long_values: Vec<(u64, Vec<Vec<u8>>)>,
     /// See [`Self::undeclared`].
@@ -398,6 +400,7 @@ impl TableBuilder {
             damaged_rows: 0,
             deleted_rows: Vec::new(),
             deep: false,
+            stale_branch: false,
             undeclared: Vec::new(),
             wide_long_values: Vec::new(),
         }
@@ -424,6 +427,14 @@ impl TableBuilder {
     pub fn long_value_64(mut self, lvid: u64, chunks: &[&[u8]]) -> Self {
         self.wide_long_values
             .push((lvid, chunks.iter().map(|c| c.to_vec()).collect()));
+        self
+    }
+
+    /// A [`Self::deep`] table as a crash can leave it: the internal page does not yet point at the
+    /// second leaf nor at the last one, which only their left neighbours' links reach.
+    pub fn stale_branch(mut self) -> Self {
+        self.deep = true;
+        self.stale_branch = true;
         self
     }
 
@@ -652,6 +663,7 @@ impl EseDbBuilder {
                         LONG_VALUE_PAGE_FLAG,
                         SHARED_ID,
                         &long_value_entries(&table.long_values),
+                        false,
                     )?;
                     children.extend(below);
                     root
@@ -688,6 +700,7 @@ impl EseDbBuilder {
                     0,
                     SHARED_ROW_KEY,
                     &entries,
+                    table.stale_branch,
                 )?;
                 children.extend(below);
                 root
@@ -870,6 +883,11 @@ fn long_value_entries(values: &[LongValue]) -> Vec<(Vec<u8>, Vec<u8>)> {
     entries
 }
 
+/// Offsets of the sibling links in a page header.
+const PREVIOUS_PAGE: usize = 16;
+const NEXT_PAGE: usize = 20;
+/// Offset of the owning tree's id in a page header.
+const FATHER_DATA_PAGE: usize = 24;
 /// Entries in each leaf of a [`deep_tree`].
 const DEEP_LEAF_ENTRIES: usize = 2;
 /// Bytes of each long-value key that a [`deep_tree`] page holds once, as its common key: the
@@ -892,6 +910,7 @@ fn deep_tree(
     kind: u32,
     shared_len: usize,
     entries: &[(Vec<u8>, Vec<u8>)],
+    stale_branch: bool,
 ) -> ForensicResult<(Vec<u8>, Vec<Vec<u8>>)> {
     let prefix: Vec<u8> = entries
         .first()
@@ -917,13 +936,23 @@ fn deep_tree(
     let internal_page = first_child;
     let mut leaves = Vec::new();
     let mut pointers = vec![(0, prefix.clone())];
+    let count = entries.len().div_ceil(DEEP_LEAF_ENTRIES);
     for (i, chunk) in entries.chunks(DEEP_LEAF_ENTRIES).enumerate() {
         let leaf = number(i + 1)?;
         let mut tags = vec![(0, prefix.clone())];
         tags.extend(chunk.iter().map(|(key, data)| shared(key, data)));
-        leaves.push(page(leaf, LEAF_PAGE_FLAG | kind, &tags)?);
+        let mut bytes = page(leaf, LEAF_PAGE_FLAG | kind, &tags)?;
+        // Leaves are chained to their neighbours, as ESE chains them.
+        let previous = if i == 0 { 0 } else { number(i)? };
+        let next = if i + 1 == count { 0 } else { number(i + 2)? };
+        bytes[PREVIOUS_PAGE..PREVIOUS_PAGE + 4].copy_from_slice(&previous.to_le_bytes());
+        bytes[NEXT_PAGE..NEXT_PAGE + 4].copy_from_slice(&next.to_le_bytes());
+        bytes[FATHER_DATA_PAGE..FATHER_DATA_PAGE + 4].copy_from_slice(&root_page.to_le_bytes());
+        leaves.push(bytes);
         let last_key = &chunk[chunk.len() - 1].0;
-        pointers.push(shared(last_key, &leaf.to_le_bytes()));
+        if !(stale_branch && (i == 1 || i + 1 == count)) {
+            pointers.push(shared(last_key, &leaf.to_le_bytes()));
+        }
     }
     let mut children = vec![page(internal_page, PARENT_PAGE_FLAG | kind, &pointers)?];
     children.append(&mut leaves);

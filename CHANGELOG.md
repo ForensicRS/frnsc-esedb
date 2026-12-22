@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (reader compatibility)
 
+- Leaf pages are also followed along their sibling links. A database left dirty can hold branch
+  pages older than the leaves below them, and the rows of the leaves they did not point at yet
+  were missed. A link is followed only to a leaf of the same tree that links back.
 - A column holding several values is split into them (`OwnedColumnValue::MultiValue`,
   `as_multi_value`). It came back as the offset array and the values run together, as text for
   text columns. Through `ForensicDb`, which has no list type, it is now the stored bytes.
