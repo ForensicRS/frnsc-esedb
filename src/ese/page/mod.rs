@@ -226,6 +226,10 @@ impl From<&PageHeaderRepr> for PageHeader {
     }
 }
 
+/// From this format revision on, the top four bits of a page's tag count are reserved.
+const RESERVED_TAG_COUNT_REVISION: u32 = 0x122;
+const TAG_COUNT_MASK: u16 = 0x0fff;
+
 impl PageHeader {
     pub fn from_buff(buffer: &[u8], version: u32, revision: u32) -> ForensicResult<PageHeader> {
         forensic_rs::ensure_min_length!(
@@ -248,6 +252,9 @@ impl PageHeader {
         let mut page: PageHeader = (&data[0]).into();
         page.version = version;
         page.revision = revision;
+        if revision >= RESERVED_TAG_COUNT_REVISION {
+            page.available_page_tag &= TAG_COUNT_MASK;
+        }
         // 0x620, not 0x602 — verified against the real ESE version field
         // (`artifacts/sru/SRUDB.dat` bytes 8..12 = `20 06 00 00`). The typo
         // meant this entire checksum/extension-refinement block was dead for

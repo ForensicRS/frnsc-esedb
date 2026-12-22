@@ -2,7 +2,8 @@
 
 use crate::ese::column::ColumnType;
 use crate::ese::db::EseDb;
-use crate::fixtures::{EseDbBuilder, Record, TableBuilder};
+use crate::ese::header::HeaderRpr;
+use crate::fixtures::{CATALOG_PAGE, EseDbBuilder, PAGE_SIZE, Record, TableBuilder};
 
 /// A fixed `Binary` or `Text` column is as wide as the catalog says, and the columns after it
 /// start where it ends (Windows Search keeps FILETIMEs so).
@@ -29,4 +30,23 @@ fn a_fixed_binary_or_text_column_takes_the_width_the_catalog_gives() {
     assert_eq!(row.get_bytes("when"), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
     assert_eq!(row.get_str("code").as_deref(), Some("ab"));
     assert_eq!(row.get_i64("flags"), Some(2422));
+}
+
+/// From format revision 0x122 the top four bits of a page's tag count are reserved.
+#[test]
+fn reserved_bits_of_the_tag_count_are_ignored_from_revision_0x122() {
+    const TAG_COUNT: usize = 34;
+    let table =
+        TableBuilder::new("t", &[(1, ColumnType::Long, "n")]).with_row(Record::new().long(1, 7));
+    let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+    let revision = std::mem::offset_of!(HeaderRpr, file_format_revision);
+    bytes[revision..revision + 4].copy_from_slice(&0x122u32.to_le_bytes());
+    for page in bytes.chunks_mut(PAGE_SIZE).skip(CATALOG_PAGE as usize + 1) {
+        page[TAG_COUNT + 1] |= 0x20;
+    }
+    let db = EseDb::from_bytes(bytes).unwrap();
+    assert_eq!(db.catalog_incomplete(), None);
+    let mut rows = db.rows("t").unwrap();
+    assert_eq!(rows.next().and_then(|r| r.get_i64("n")), Some(7));
+    assert_eq!(rows.incomplete_scan(), None);
 }
