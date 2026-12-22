@@ -66,6 +66,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "ObjidTable".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 2,
@@ -73,6 +74,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "Type".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 3,
@@ -80,6 +82,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "Id".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 4,
@@ -87,6 +90,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "ColtypOrPgnoFDP".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 5,
@@ -94,6 +98,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "SpaceUsage".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 6,
@@ -101,6 +106,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "Flags".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 7,
@@ -108,6 +114,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "PagesOrLocale".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 8,
@@ -115,6 +122,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "RootFlag".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 9,
@@ -122,6 +130,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "RecordOffset".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 10,
@@ -129,6 +138,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "LCMapFlags".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 11,
@@ -136,6 +146,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "KeyMost".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             // Variable columns (IDs 128+)
             ColumnDef {
@@ -144,6 +155,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "Name".into(),
                 flags: 0,
                 codepage: 1252,
+                size: 0,
             },
             ColumnDef {
                 id: 129,
@@ -151,6 +163,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "TemplateTable".into(),
                 flags: 0,
                 codepage: 1252,
+                size: 0,
             },
             // Tagged columns (IDs 256+)
             ColumnDef {
@@ -159,6 +172,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "Stats".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 258,
@@ -166,6 +180,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "DefaultValue".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 259,
@@ -173,6 +188,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "KeyFldIDs".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
             ColumnDef {
                 id: 270,
@@ -180,6 +196,7 @@ fn msys_objects_schema() -> TableSchema {
                 name: "CallbackData".into(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             },
         ],
     }
@@ -295,6 +312,7 @@ impl Catalog {
                             name: row.name.clone(),
                             flags: row.flags as u32,
                             codepage: row.pages_or_locale as u32,
+                            size: u32::try_from(row.space_usage).unwrap_or(0),
                         });
                     }
                     None => {
@@ -361,6 +379,7 @@ struct OwnedRow {
     coltyp_or_pgno: i32, // column type (for column rows) or pgnoFDP (for table rows)
     flags: i32,
     pages_or_locale: i32,
+    space_usage: i32, // maximum size in bytes, for column rows
     name: String,
 }
 
@@ -392,6 +411,10 @@ impl OwnedRow {
             Some(ColumnValue::Long(v)) => *v,
             _ => 0,
         };
+        let space_usage = match get("SpaceUsage") {
+            Some(ColumnValue::Long(v)) => *v,
+            _ => 0,
+        };
         let name = match get("Name") {
             Some(ColumnValue::Text(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
             _ => String::new(),
@@ -404,6 +427,7 @@ impl OwnedRow {
             coltyp_or_pgno,
             flags,
             pages_or_locale,
+            space_usage,
             name,
         })
     }

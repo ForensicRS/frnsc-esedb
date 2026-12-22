@@ -192,7 +192,7 @@ impl Record {
             .iter()
             .filter(|c| c.is_fixed() && c.id <= last_fixed)
         {
-            let size = col.col_type.fixed_size().ok_or_else(|| {
+            let size = col.fixed_width().ok_or_else(|| {
                 ForensicError::invalid_format(
                     "ESE fixture",
                     format!(
@@ -381,6 +381,7 @@ impl TableBuilder {
                     ColumnType::Text | ColumnType::LongText => 1252,
                     _ => 0,
                 },
+                size: 0,
             })
             .collect();
         columns.sort_by_key(|c| c.id);
@@ -394,6 +395,15 @@ impl TableBuilder {
             deleted_rows: Vec::new(),
             deep: false,
         }
+    }
+
+    /// Declare column `id` `bytes` wide, as the catalog does for fixed `Binary` and `Text`
+    /// columns.
+    pub fn width(mut self, id: u16, bytes: u32) -> Self {
+        for col in self.columns.iter_mut().filter(|c| c.id == id) {
+            col.size = bytes;
+        }
+        self
     }
 
     /// Lay the table's rows, and its long values, out as trees of three levels with prefix-
@@ -721,7 +731,10 @@ fn catalog_column_row(table_id: u32, col: &ColumnDef) -> ForensicResult<Record> 
         .short(2, 2)
         .long(3, i32::from(col.id))
         .long(4, i32::from(col.col_type as u8))
-        .long(5, 0)
+        .long(
+            5,
+            i32::try_from(col.size).map_err(too_large("column size"))?,
+        )
         .long(
             6,
             i32::try_from(col.flags).map_err(too_large("column flags"))?,

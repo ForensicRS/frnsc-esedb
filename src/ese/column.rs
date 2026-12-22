@@ -283,9 +283,22 @@ pub struct ColumnDef {
     pub flags: u32,
     /// Code page (relevant for Text / LongText columns; 1200 = UTF-16LE, 1252 = Windows-1252).
     pub codepage: u32,
+    /// The catalog's `SpaceUsage`: the column's maximum size in bytes, and for a fixed
+    /// `Binary` or `Text` column the width it takes in every record. 0 when unknown.
+    pub size: u32,
 }
 
 impl ColumnDef {
+    /// The bytes this column takes in a record's fixed data, when its type or the catalog says.
+    pub fn fixed_width(&self) -> Option<usize> {
+        match self.col_type {
+            ColumnType::Binary | ColumnType::Text if self.is_fixed() && self.size > 0 => {
+                Some(self.size as usize)
+            }
+            other => other.fixed_size(),
+        }
+    }
+
     pub fn is_fixed(&self) -> bool {
         self.id >= 1 && self.id <= 127
     }
@@ -374,8 +387,8 @@ impl TableSchema {
             .columns
             .iter()
             .filter(|c| c.is_fixed() && c.id <= last_fixed)
-            .filter_map(|c| c.col_type.fixed_size())
-            .sum();
+            .filter_map(|c| c.fixed_width())
+            .fold(0, usize::saturating_add);
         let fixed_data = &rec.pre_tagged_data[..fixed_data_size.min(rec.pre_tagged_data.len())];
         let null_bitmap = rec
             .pre_tagged_data
@@ -393,8 +406,9 @@ impl TableSchema {
             std::collections::BTreeMap::new();
         for col in self.columns.iter().filter(|c| c.is_fixed()) {
             fixed_offsets.insert(col.id, fixed_offset);
-            if let Some(sz) = col.col_type.fixed_size() {
-                fixed_offset += sz;
+            if let Some(sz) = col.fixed_width() {
+                // Widths come from the catalog: a hostile one must not overflow.
+                fixed_offset = fixed_offset.saturating_add(sz);
             }
         }
 
@@ -410,11 +424,16 @@ impl TableSchema {
                     ColumnValue::Nil
                 } else {
                     let off = fixed_offsets.get(&col.id).copied().unwrap_or(usize::MAX);
-                    let sz = col.col_type.fixed_size().unwrap_or(0);
+                    let sz = col.fixed_width().unwrap_or(0);
                     match fixed_data.get(off..off.saturating_add(sz)) {
-                        Some(bytes) => {
-                            ColumnValue::from_fixed(col.col_type, bytes).unwrap_or(ColumnValue::Nil)
-                        }
+                        Some(bytes) => match col.col_type {
+                            ColumnType::Binary | ColumnType::Text => {
+                                ColumnValue::from_variable(col.col_type, bytes)
+                            }
+                            other => {
+                                ColumnValue::from_fixed(other, bytes).unwrap_or(ColumnValue::Nil)
+                            }
+                        },
                         None => ColumnValue::Nil,
                     }
                 }

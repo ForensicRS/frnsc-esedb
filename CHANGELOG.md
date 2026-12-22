@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Fixed (reader compatibility)
+
+- A fixed `Binary` or `Text` column is as wide as the catalog says. It was taken as zero bytes
+  wide, so every fixed column after it was read from the wrong offset, silently (Windows Search's
+  `SystemIndex_Gthr`). `ColumnDef` gains `size`, the catalog's `SpaceUsage`.
+
 ### Reporting
 
 - The SRUM and UAL parsers emit an error for a database that was not cleanly shut down: its

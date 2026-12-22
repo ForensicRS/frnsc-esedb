@@ -172,6 +172,7 @@ mod tst {
                 name: "Col1".to_string(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             }],
         }
     }
@@ -236,6 +237,7 @@ mod tst {
                 name: "Unrelated".to_string(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             }],
         };
         assert!(recover_one(&page, 1, &mut Admission::new(&schema, 0)).is_none());
