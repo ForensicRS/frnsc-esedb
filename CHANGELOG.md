@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (reader compatibility)
 
+- Entries flagged deleted in a long-value tree are no longer read. What an update or a delete
+  left behind could be appended to a value, or returned for one that no longer exists.
 - Text is decoded in the code page its column declares. It was guessed from the bytes, so UTF-16
   text with few zero bytes (Cyrillic, Japanese, Chinese) and Windows-1252 accents came out
   garbled, through `ForensicDb` too. The `Text` and `LongText` variants now hold `TextBytes`,
