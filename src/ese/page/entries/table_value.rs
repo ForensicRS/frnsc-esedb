@@ -58,6 +58,8 @@ pub const TAGGED_COMPRESSED: u8 = 0x02;
 pub const TAGGED_LONG_VALUE: u8 = 0x04;
 /// Tagged-data type flag: the column holds several values.
 pub const TAGGED_MULTI_VALUE: u8 = 0x08;
+/// Tagged-data type flag: the column holds two values, the first one's size in one byte.
+pub const TAGGED_TWO_VALUES: u8 = 0x10;
 
 /// One tagged column value decoded from the tagged descriptor array.
 #[derive(Debug, Clone)]

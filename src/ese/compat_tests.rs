@@ -1,5 +1,7 @@
 //! Layouts real databases use that the reader once misread.
 
+use forensic_rs::traits::db::IncompleteScan;
+
 use crate::ese::column::ColumnType;
 use crate::ese::db::EseDb;
 use crate::ese::header::HeaderRpr;
@@ -92,6 +94,46 @@ fn a_long_value_with_an_8_byte_id_is_read() {
     let row = rows.next().unwrap();
     assert_eq!(row.get_bytes("blob"), Some(&b"first, second"[..]));
     assert_eq!(rows.incomplete_scan(), None);
+}
+
+/// A column holding several values: offsets, then the values; or the two-value form, a size byte
+/// and both. A compressed multi-value compresses only its first entry.
+#[test]
+fn a_multi_value_is_split_into_its_values() {
+    let table = TableBuilder::new(
+        "t",
+        &[
+            (256, ColumnType::LongText, "names"),
+            (257, ColumnType::Long, "numbers"),
+            (258, ColumnType::LongText, "broken"),
+        ],
+    )
+    .with_row(
+        Record::new()
+            // two offsets (4 and 6), "ab", "cde"
+            .tagged_with_flags(256, 0x09, [4, 0, 6, 0, b'a', b'b', b'c', b'd', b'e'])
+            // two values, the first 4 bytes long
+            .tagged_with_flags(257, 0x18, [4, 1, 0, 0, 0, 2, 0, 0, 0])
+            // an offset past the end
+            .tagged_with_flags(258, 0x09, [4, 0, 99, 0, b'x']),
+    );
+    let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
+    let mut rows = db.rows("t").unwrap();
+    let row = rows.next().unwrap();
+    let values = |name| {
+        let all = row.get(name).and_then(|v| v.as_multi_value());
+        all.unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values("names"), ["ab", "cde"]);
+    assert_eq!(values("numbers"), ["1", "2"]);
+    assert_eq!(row.get_bytes("broken"), Some(&[4, 0, 99, 0, b'x'][..]));
+    assert_eq!(
+        rows.incomplete_scan(),
+        IncompleteScan::from_counts(1, false)
+    );
 }
 
 /// Rows come in key order: the order of the tree's leaves, left to right.

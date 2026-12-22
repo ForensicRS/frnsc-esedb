@@ -117,7 +117,8 @@ fn column_field(value: &OwnedColumnValue) -> Option<forensic_rs::field::Field> {
         // being a silent type-flattening: see the module documentation.
         OwnedColumnValue::GUID(_)
         | OwnedColumnValue::Binary(_)
-        | OwnedColumnValue::LongBinary(_) => Field::Text(value.to_string().into()),
+        | OwnedColumnValue::LongBinary(_)
+        | OwnedColumnValue::MultiValue(_) => Field::Text(value.to_string().into()),
         OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => {
             Field::Text(crate::ese::column::bytes_to_string(b).into())
         }
@@ -133,6 +134,7 @@ fn ambiguous_binary_type(value: &OwnedColumnValue) -> Option<&'static str> {
         OwnedColumnValue::GUID(_) => Some("GUID"),
         OwnedColumnValue::Binary(_) => Some("Binary"),
         OwnedColumnValue::LongBinary(_) => Some("LongBinary"),
+        OwnedColumnValue::MultiValue(_) => Some("MultiValue"),
         _ => None,
     }
 }

@@ -203,6 +203,10 @@ fn to_value_ref(value: &OwnedColumnValue, col_type: Option<ColumnType>) -> Foren
             None => ForensicValueRef::I64(v.raw() as i64),
         },
         OwnedColumnValue::GUID(b) => ForensicValueRef::Guid(*b),
+        // The framework has no list type: the stored bytes.
+        OwnedColumnValue::MultiValue(v) => {
+            ForensicValueRef::Binary(Cow::Borrowed(v.raw.as_slice()))
+        }
         OwnedColumnValue::Binary(b) | OwnedColumnValue::LongBinary(b) => {
             ForensicValueRef::Binary(Cow::Borrowed(b.as_slice()))
         }

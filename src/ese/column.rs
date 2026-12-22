@@ -145,6 +145,27 @@ impl fmt::Display for EseDateTime {
     }
 }
 
+/// The values of a column that holds several.
+#[derive(Debug, Clone)]
+pub struct MultiValue {
+    /// The column's bytes as stored. Offsets and long-value ids are not resolved in them.
+    pub raw: Vec<u8>,
+    /// The values, in order.
+    pub values: Vec<OwnedColumnValue>,
+}
+
+impl fmt::Display for MultiValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, value) in self.values.iter().enumerate() {
+            if i > 0 {
+                f.write_str("; ")?;
+            }
+            value.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ColumnValue<'a> {
     Nil,
@@ -165,6 +186,8 @@ pub enum ColumnValue<'a> {
     LongBinary(Vec<u8>),
     /// Long text value reassembled from long-value pages.
     LongText(Vec<u8>),
+    /// Several values in one column.
+    MultiValue(MultiValue),
     UnsignedLong(u32),
     LongLong(i64),
     GUID([u8; 16]),
@@ -268,6 +291,7 @@ impl fmt::Display for ColumnValue<'_> {
             ColumnValue::Text(b) => write!(f, "{}", bytes_to_string(b)),
             ColumnValue::LongBinary(b) => write!(f, "{}", bytes_to_hex(b)),
             ColumnValue::LongText(b) => write!(f, "{}", bytes_to_string(b)),
+            ColumnValue::MultiValue(v) => v.fmt(f),
         }
     }
 }
@@ -374,7 +398,7 @@ impl TableSchema {
     ) -> Vec<ColumnValue<'a>> {
         use crate::ese::compression::decompress;
         use crate::ese::page::entries::table_value::{
-            TAGGED_COMPRESSED, TAGGED_LONG_VALUE, TAGGED_MULTI_VALUE,
+            TAGGED_COMPRESSED, TAGGED_LONG_VALUE, TAGGED_MULTI_VALUE, TAGGED_TWO_VALUES,
         };
 
         let hdr = &entry.header;
@@ -464,25 +488,18 @@ impl TableSchema {
                         let flags = tc.type_flags.unwrap_or(0);
                         let is_lv_type =
                             matches!(col.col_type, ColumnType::LongText | ColumnType::LongBinary);
-                        let in_lv_tree = flags & TAGGED_MULTI_VALUE == 0
-                            && (flags & TAGGED_LONG_VALUE != 0
-                                || (tc.type_flags.is_none()
-                                    && is_lv_type
-                                    && tc.data.len() == 4
-                                    && lv_store.is_some()));
-                        if in_lv_tree {
+                        let in_lv_tree = flags & TAGGED_LONG_VALUE != 0
+                            || (tc.type_flags.is_none()
+                                && is_lv_type
+                                && tc.data.len() == 4
+                                && lv_store.is_some());
+                        if flags & (TAGGED_MULTI_VALUE | TAGGED_TWO_VALUES) != 0 {
+                            multi_value(col.col_type, flags, tc.data, lv_store, tally)
+                        } else if in_lv_tree {
                             // The data is a long-value id: the value is in the table's LV tree.
                             // An id that can't be followed (not 4 or 8 bytes, on a column that has no
                             // long values, or not in the tree) is no value: never the id itself.
-                            let lvid = match tc.data.len() {
-                                4 | 8 if is_lv_type => Some(
-                                    tc.data
-                                        .iter()
-                                        .rev()
-                                        .fold(0u64, |id, &byte| (id << 8) | u64::from(byte)),
-                                ),
-                                _ => None,
-                            };
+                            let lvid = long_value_id(tc.data).filter(|_| is_lv_type);
                             let found = lvid.and_then(|id| lv_store?.get(id));
                             let complete =
                                 lvid.is_some_and(|id| lv_store.is_some_and(|s| s.is_complete(id)));
@@ -500,12 +517,9 @@ impl TableSchema {
                                 None => ColumnValue::Nil,
                             }
                         } else if flags & TAGGED_COMPRESSED != 0 {
-                            // A multi-value compresses only its first entry, which this crate
-                            // doesn't take apart. What isn't decompressed stays bytes, never text
+                            // What isn't decompressed stays bytes, never text
                             // read out of compressed data.
-                            let out = (flags & TAGGED_MULTI_VALUE == 0 && is_lv_type)
-                                .then(|| decompress(tc.data))
-                                .flatten();
+                            let out = is_lv_type.then(|| decompress(tc.data)).flatten();
                             match out {
                                 Some(out) if !tally.affords(out.len()) => {
                                     tally.lost += 1;
@@ -533,6 +547,116 @@ impl TableSchema {
     }
 }
 
+/// The entries of a multi-value: `(is a long-value id, bytes)` each. `None` when the sizes or
+/// offsets don't fit the data.
+///
+/// The two-value form is the first value's size in one byte, then both values. Otherwise the data
+/// starts with a 16-bit offset per value, the first one saying how long that array is; bit 15 of
+/// an offset marks a value kept in the long-value tree.
+fn multi_value_entries(flags: u8, data: &[u8]) -> Option<Vec<(bool, &[u8])>> {
+    use crate::ese::page::entries::table_value::TAGGED_TWO_VALUES;
+
+    if flags & TAGGED_TWO_VALUES != 0 {
+        let (&size, rest) = data.split_first()?;
+        let (first, second) = rest.split_at_checked(usize::from(size))?;
+        return Some(vec![(false, first), (false, second)]);
+    }
+    let raw: Vec<u16> = {
+        let array = usize::from(u16::from_le_bytes(*data.first_chunk::<2>()?) & 0x7FFF);
+        if array < 2 || !array.is_multiple_of(2) {
+            return None;
+        }
+        data.get(..array)?
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    };
+    let ends = raw
+        .iter()
+        .skip(1)
+        .map(|next| usize::from(next & 0x7FFF))
+        .chain([data.len()]);
+    // Offsets ascend, so the entries are disjoint slices: together no longer than the data.
+    raw.iter()
+        .zip(ends)
+        .map(|(&start, end)| {
+            let bytes = data.get(usize::from(start & 0x7FFF)..end)?;
+            Some((start & 0x8000 != 0, bytes))
+        })
+        .collect()
+}
+
+/// A long-value id as a record holds it: 4 or 8 bytes, little-endian.
+fn long_value_id(bytes: &[u8]) -> Option<u64> {
+    matches!(bytes.len(), 4 | 8).then(|| {
+        bytes
+            .iter()
+            .rev()
+            .fold(0u64, |id, &byte| (id << 8) | u64::from(byte))
+    })
+}
+
+/// Decode a column holding several values. What can't be taken apart stays bytes; a value that
+/// can't be resolved is NULL; both are counted as lost.
+fn multi_value<'a>(
+    col_type: ColumnType,
+    flags: u8,
+    data: &'a [u8],
+    lv_store: Option<&crate::ese::lv::LongValueStore>,
+    tally: &mut Tally,
+) -> ColumnValue<'a> {
+    use crate::ese::page::entries::table_value::TAGGED_COMPRESSED;
+
+    let Some(entries) = multi_value_entries(flags, data) else {
+        tally.lost += 1;
+        return ColumnValue::Binary(data);
+    };
+    let is_lv_type = matches!(col_type, ColumnType::LongText | ColumnType::LongBinary);
+    let values = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, (separated, bytes))| {
+            if separated {
+                let id = long_value_id(bytes).filter(|_| is_lv_type);
+                let found = id.and_then(|id| lv_store?.get(id));
+                let complete = id.is_some_and(|id| lv_store.is_some_and(|s| s.is_complete(id)));
+                let found = found.filter(|value| tally.affords(value.len()));
+                if found.is_none() || !complete {
+                    tally.lost += 1;
+                }
+                return match found {
+                    Some(value) if col_type == ColumnType::LongText && complete => {
+                        OwnedColumnValue::LongText(value.to_vec())
+                    }
+                    Some(value) => OwnedColumnValue::LongBinary(value.to_vec()),
+                    None => OwnedColumnValue::Nil,
+                };
+            }
+            if i == 0 && flags & TAGGED_COMPRESSED != 0 {
+                let out = is_lv_type
+                    .then(|| crate::ese::compression::decompress(bytes))
+                    .flatten()
+                    .filter(|out| tally.affords(out.len()));
+                return match out {
+                    Some(out) if col_type == ColumnType::LongText => {
+                        OwnedColumnValue::LongText(out)
+                    }
+                    Some(out) => OwnedColumnValue::LongBinary(out),
+                    None => {
+                        tally.lost += 1;
+                        OwnedColumnValue::Binary(bytes.to_vec())
+                    }
+                };
+            }
+            ColumnValue::from_variable(col_type, bytes).into()
+        })
+        .collect();
+    ColumnValue::MultiValue(MultiValue {
+        raw: data.to_vec(),
+        values,
+    })
+}
+
 // ─── OwnedColumnValue ────────────────────────────────────────────────────────
 
 /// Owned variant of `ColumnValue`, suitable for use in long-lived structures
@@ -554,6 +678,8 @@ pub enum OwnedColumnValue {
     LongBinary(Vec<u8>),
     /// Raw long-text bytes; use `Display` for a decoded string.
     LongText(Vec<u8>),
+    /// Several values in one column; [`Self::as_multi_value`] gives them.
+    MultiValue(MultiValue),
     UnsignedLong(u32),
     LongLong(i64),
     GUID([u8; 16]),
@@ -576,6 +702,7 @@ impl<'a> From<ColumnValue<'a>> for OwnedColumnValue {
             ColumnValue::Text(b) => OwnedColumnValue::Text(b.to_vec()),
             ColumnValue::LongBinary(v) => OwnedColumnValue::LongBinary(v),
             ColumnValue::LongText(v) => OwnedColumnValue::LongText(v),
+            ColumnValue::MultiValue(v) => OwnedColumnValue::MultiValue(v),
             ColumnValue::UnsignedLong(v) => OwnedColumnValue::UnsignedLong(v),
             ColumnValue::LongLong(v) => OwnedColumnValue::LongLong(v),
             ColumnValue::GUID(b) => OwnedColumnValue::GUID(b),
@@ -638,6 +765,14 @@ impl OwnedColumnValue {
         }
     }
 
+    /// The values of a column that holds several.
+    pub fn as_multi_value(&self) -> Option<&[OwnedColumnValue]> {
+        match self {
+            OwnedColumnValue::MultiValue(v) => Some(&v.values),
+            _ => None,
+        }
+    }
+
     /// Return the boolean value of a `Bit` column.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -688,6 +823,7 @@ impl fmt::Display for OwnedColumnValue {
             OwnedColumnValue::Text(b) => write!(f, "{}", bytes_to_string(b)),
             OwnedColumnValue::LongBinary(b) => write!(f, "{}", bytes_to_hex(b)),
             OwnedColumnValue::LongText(b) => write!(f, "{}", bytes_to_string(b)),
+            OwnedColumnValue::MultiValue(v) => v.fmt(f),
         }
     }
 }
