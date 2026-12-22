@@ -92,6 +92,10 @@ impl LongValueStore {
         let mut segments: HashMap<u64, Vec<(u32, Vec<u8>)>> = HashMap::new();
         let mut sizes: HashMap<u64, u32> = HashMap::new();
         let stats = tree::visit_leaves(reader, header, lv_page, |leaf| {
+            // What an update or a delete left behind is no part of a value.
+            if leaf.defunct {
+                return;
+            }
             let entry = &leaf.data;
             if let PageEntry::LongValue(lv) = entry {
                 if let Some(size) = lv.declared_size() {

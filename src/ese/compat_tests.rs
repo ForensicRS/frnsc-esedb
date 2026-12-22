@@ -155,6 +155,29 @@ fn rows_only_the_leaf_links_reach_are_read_in_order() {
     assert_eq!(rows.stats().pages_revisited, 0);
 }
 
+/// Entries flagged deleted in the long-value tree are what an update or a delete left behind:
+/// they are no part of a live value.
+#[test]
+fn deleted_long_value_entries_are_not_read() {
+    let table = TableBuilder::new("t", &[(256, ColumnType::LongBinary, "a")])
+        .long_value(7, &[b"kept"])
+        .deleted_long_value_chunk(7, 4, b"left over")
+        .deleted_long_value_chunk(8, 0, b"gone")
+        .with_row(Record::new().tagged_with_flags(256, 0x05, [7, 0, 0, 0]))
+        .with_row(Record::new().tagged_with_flags(256, 0x05, [8, 0, 0, 0]));
+    let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
+    let mut rows = db.rows("t").unwrap();
+    let values: Vec<_> = rows
+        .by_ref()
+        .map(|r| r.get_bytes("a").map(<[u8]>::to_vec))
+        .collect();
+    assert_eq!(values, [Some(b"kept".to_vec()), None]);
+    assert_eq!(
+        rows.incomplete_scan(),
+        IncompleteScan::from_counts(1, false)
+    );
+}
+
 /// A link to a page that does not link back is stale, a page since reused: not followed.
 #[test]
 fn a_leaf_link_that_is_not_returned_is_not_followed() {

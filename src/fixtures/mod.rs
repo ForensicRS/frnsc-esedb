@@ -364,6 +364,8 @@ pub struct TableBuilder {
     pub deep: bool,
     /// See [`Self::stale_branch`].
     pub stale_branch: bool,
+    /// See [`Self::deleted_long_value_chunk`].
+    pub deleted_long_chunks: Vec<(u8, u32, Vec<u8>)>,
     /// See [`Self::long_value_64`].
     pub wide_long_values: Vec<(u64, Vec<Vec<u8>>)>,
     /// See [`Self::undeclared`].
@@ -402,6 +404,7 @@ impl TableBuilder {
             deep: false,
             stale_branch: false,
             undeclared: Vec::new(),
+            deleted_long_chunks: Vec::new(),
             wide_long_values: Vec::new(),
         }
     }
@@ -451,6 +454,13 @@ impl TableBuilder {
     /// [`Self::deleted_row`] are not written in such a tree.
     pub fn deep(mut self) -> Self {
         self.deep = true;
+        self
+    }
+
+    /// Add a deleted segment of long value `lvid` at `offset`: still on the page, tagged gone.
+    pub fn deleted_long_value_chunk(mut self, lvid: u8, offset: u32, chunk: &[u8]) -> Self {
+        self.deleted_long_chunks
+            .push((lvid, offset, chunk.to_vec()));
         self
     }
 
@@ -676,7 +686,7 @@ impl EseDbBuilder {
                     children.extend(below);
                     root
                 } else {
-                    long_value_page(page_number, &table.long_values, &table.wide_long_values)?
+                    long_value_page(page_number, table)?
                 });
             }
             let mut records = table
@@ -819,11 +829,8 @@ fn catalog_long_value_row(table_id: u32, fdp_page: u32) -> ForensicResult<Record
 /// A long-value tree of one page, keyed as ESE does it: each value has a root entry (key: id;
 /// data: reference count and size) and segment entries (key: id and offset; data: bytes), and
 /// segment keys share their first three bytes with the page's common key.
-fn long_value_page(
-    page_number: u32,
-    values: &[LongValue],
-    wide: &[(u64, Vec<Vec<u8>>)],
-) -> ForensicResult<Vec<u8>> {
+fn long_value_page(page_number: u32, table: &TableBuilder) -> ForensicResult<Vec<u8>> {
+    let (values, wide) = (&table.long_values, &table.wide_long_values);
     let mut tags: Vec<(u8, Vec<u8>)> = vec![(0, vec![0, 0, 0])];
     for LongValue { lvid, size, chunks } in values {
         let id = lvid.to_be_bytes();
@@ -842,6 +849,14 @@ fn long_value_page(
             tags.push((TAG_COMMON_KEY, entry));
             offset += covers;
         }
+    }
+    for (lvid, offset, chunk) in &table.deleted_long_chunks {
+        let mut entry = 3u16.to_le_bytes().to_vec();
+        entry.extend_from_slice(&5u16.to_le_bytes());
+        entry.push(*lvid);
+        entry.extend_from_slice(&offset.to_be_bytes());
+        entry.extend_from_slice(chunk);
+        tags.push((TAG_COMMON_KEY | TAG_DEFUNCT, entry));
     }
     // [key size u16][whole key][data], with no shared bytes.
     let whole = |key: &[u8], data: &[u8]| {
