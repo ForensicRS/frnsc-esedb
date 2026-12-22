@@ -258,8 +258,12 @@ impl Catalog {
         // Collect all leaf entries from the catalog B-tree (rooted at page 4).
         let mut leaf_entries: Vec<OwnedRow> = Vec::new();
         let mut undecodable = 0u64;
-        let stats = tree::visit_leaves(reader, header, CATALOG_ROOT_PAGE, |entry| {
-            if let crate::ese::page::entries::PageEntry::TableValue(tv) = entry {
+        let stats = tree::visit_leaves(reader, header, CATALOG_ROOT_PAGE, |leaf| {
+            // A deleted entry is a dropped table or column: not part of the catalog.
+            if leaf.defunct {
+                return;
+            }
+            if let crate::ese::page::entries::PageEntry::TableValue(tv) = &leaf.data {
                 let decoded = schema.decode_record(tv, None);
                 match OwnedRow::from_decoded(&decoded) {
                     Some(row) => leaf_entries.push(row),

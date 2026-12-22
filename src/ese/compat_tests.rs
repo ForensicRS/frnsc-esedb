@@ -50,3 +50,16 @@ fn reserved_bits_of_the_tag_count_are_ignored_from_revision_0x122() {
     assert_eq!(rows.next().and_then(|r| r.get_i64("n")), Some(7));
     assert_eq!(rows.incomplete_scan(), None);
 }
+
+/// A dropped table's catalog entry stays on its page until the space is reused. It is not a table.
+#[test]
+fn a_deleted_catalog_entry_is_not_a_table() {
+    let table =
+        TableBuilder::new("t", &[(1, ColumnType::Long, "n")]).with_row(Record::new().long(1, 7));
+    let builder = EseDbBuilder::new()
+        .with_table(table)
+        .with_dropped_table("t");
+    let db = EseDb::from_bytes(builder.build().unwrap()).unwrap();
+    assert_eq!(db.table_names(), ["t"]);
+    assert_eq!(db.catalog_incomplete(), None);
+}

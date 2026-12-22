@@ -91,7 +91,8 @@ impl LongValueStore {
     pub fn from_db(reader: &dyn PageReader, header: &Header, lv_page: u32) -> ForensicResult<Self> {
         let mut segments: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
         let mut sizes: HashMap<u32, u32> = HashMap::new();
-        let stats = tree::visit_leaves(reader, header, lv_page, |entry| {
+        let stats = tree::visit_leaves(reader, header, lv_page, |leaf| {
+            let entry = &leaf.data;
             if let PageEntry::LongValue(lv) = entry {
                 if let Some(size) = lv.declared_size() {
                     sizes.insert(lv.lvid, size);

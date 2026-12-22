@@ -494,6 +494,7 @@ impl TableBuilder {
 pub struct EseDbBuilder {
     tables: Vec<TableBuilder>,
     damaged_catalog_rows: usize,
+    dropped_tables: Vec<String>,
     dirty: bool,
 }
 
@@ -511,6 +512,12 @@ impl EseDbBuilder {
     /// Mark the database as not cleanly shut down: what its transaction logs hold is not in it.
     pub fn dirty(mut self) -> Self {
         self.dirty = true;
+        self
+    }
+
+    /// Add the catalog entry of a dropped table called `name`: still on the page, tagged deleted.
+    pub fn with_dropped_table(mut self, name: &str) -> Self {
+        self.dropped_tables.push(name.to_owned());
         self
     }
 
@@ -670,6 +677,16 @@ impl EseDbBuilder {
             .collect::<ForensicResult<Vec<_>>>()?;
         catalog_records.extend(vec![vec![0u8]; self.damaged_catalog_rows]);
 
+        let dropped = self
+            .dropped_tables
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let table_id = FIRST_TABLE_ID + (self.tables.len() + i) as u32;
+                catalog_table_row(table_id, past_the_end, name)?.encode(&msys_objects_columns())
+            })
+            .collect::<ForensicResult<Vec<_>>>()?;
+
         // The header page is at file offset 0; page N is at `(N + 1) * PAGE_SIZE`, so page 0 is the
         // shadow header and pages 1..=3 are the engine's own bookkeeping — all left zero-filled.
         let mut out = file_header();
@@ -679,7 +696,7 @@ impl EseDbBuilder {
                 .copy_from_slice(&crate::ese::header::DAABASE_DIRTY_SHUTDOWN.to_le_bytes());
         }
         out.resize(PAGE_SIZE * (CATALOG_PAGE as usize + 1), 0);
-        out.extend_from_slice(&leaf_page(CATALOG_PAGE, &catalog_records, &[])?);
+        out.extend_from_slice(&leaf_page(CATALOG_PAGE, &catalog_records, &dropped)?);
         for page in pages.into_iter().chain(lv_pages).chain(children) {
             out.extend_from_slice(&page);
         }

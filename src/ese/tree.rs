@@ -245,7 +245,7 @@ pub fn visit_leaves(
     reader: &dyn PageReader,
     header: &Header,
     root_page: u32,
-    mut visit: impl FnMut(&PageEntry<'_>),
+    mut visit: impl FnMut(&LeafPageEntry<'_>),
 ) -> ForensicResult<TreeStats> {
     let mut walker = TreeWalker::new(root_page);
     while let Some(page) = walker.next_page(reader, header) {
@@ -253,7 +253,7 @@ pub fn visit_leaves(
             Ok(tree) => {
                 walker.push_children(&tree);
                 walker.record_entries(&page, &tree);
-                for_each_leaf_entry(&tree, &mut visit);
+                for_each_leaf_page_entry(&tree, &mut visit);
             }
             Err(e) => {
                 forensic_rs::debug!("ESE: cannot process page {}: {e}", page.page_number);
