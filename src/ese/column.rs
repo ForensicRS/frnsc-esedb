@@ -145,6 +145,49 @@ impl fmt::Display for EseDateTime {
     }
 }
 
+/// A text value: the bytes as stored, and the code page its column declares. Reads as a byte
+/// slice; `Display` decodes it (see [`decode_text`]).
+#[derive(Debug, Clone)]
+pub struct TextBytes<B = Vec<u8>> {
+    pub bytes: B,
+    /// 1200 is UTF-16LE and 1252 Windows-1252; 0 when unknown.
+    pub codepage: u32,
+}
+
+impl<B: AsRef<[u8]>> TextBytes<B> {
+    pub fn decode(&self) -> String {
+        decode_text(self.bytes.as_ref(), self.codepage)
+    }
+
+    fn to_owned(&self) -> TextBytes {
+        TextBytes {
+            bytes: self.bytes.as_ref().to_vec(),
+            codepage: self.codepage,
+        }
+    }
+}
+
+/// Bytes of a code page nobody declared.
+impl<B> From<B> for TextBytes<B> {
+    fn from(bytes: B) -> Self {
+        TextBytes { bytes, codepage: 0 }
+    }
+}
+
+impl<B: AsRef<[u8]>> std::ops::Deref for TextBytes<B> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+impl<B: AsRef<[u8]>> fmt::Display for TextBytes<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.decode())
+    }
+}
+
 /// The values of a column that holds several.
 #[derive(Debug, Clone)]
 pub struct MultiValue {
@@ -179,13 +222,12 @@ pub enum ColumnValue<'a> {
     DateTime(EseDateTime),
     /// Variable-length binary data stored inline (≤255 bytes).
     Binary(&'a [u8]),
-    /// Variable-length text stored inline (≤255 bytes), raw bytes (encoding
-    /// depends on the column's code-page attribute).
-    Text(&'a [u8]),
+    /// Variable-length text stored inline (≤255 bytes).
+    Text(TextBytes<&'a [u8]>),
     /// Long binary value reassembled from long-value pages.
     LongBinary(Vec<u8>),
     /// Long text value reassembled from long-value pages.
-    LongText(Vec<u8>),
+    LongText(TextBytes),
     /// Several values in one column.
     MultiValue(MultiValue),
     UnsignedLong(u32),
@@ -195,6 +237,23 @@ pub enum ColumnValue<'a> {
 }
 
 impl<'a> ColumnValue<'a> {
+    /// Record the code page of the column a text value came from.
+    fn in_codepage(mut self, codepage: u32) -> Self {
+        match &mut self {
+            ColumnValue::Text(t) => t.codepage = codepage,
+            ColumnValue::LongText(t) => t.codepage = codepage,
+            ColumnValue::MultiValue(many) => {
+                for value in &mut many.values {
+                    if let OwnedColumnValue::Text(t) | OwnedColumnValue::LongText(t) = value {
+                        t.codepage = codepage;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+
     /// Decode a fixed-size column value from a raw byte slice.
     pub fn from_fixed(coltyp: ColumnType, data: &'a [u8]) -> Option<Self> {
         match coltyp {
@@ -254,9 +313,9 @@ impl<'a> ColumnValue<'a> {
     /// Decode an inline variable-length column value.
     pub fn from_variable(coltyp: ColumnType, data: &'a [u8]) -> Self {
         match coltyp {
-            ColumnType::Text => ColumnValue::Text(data),
+            ColumnType::Text => ColumnValue::Text(data.into()),
             ColumnType::Binary => ColumnValue::Binary(data),
-            ColumnType::LongText => ColumnValue::LongText(data.to_vec()),
+            ColumnType::LongText => ColumnValue::LongText(data.to_vec().into()),
             ColumnType::LongBinary => ColumnValue::LongBinary(data.to_vec()),
             // A fixed-size type stored as a tagged column (UAL's `Day1`..`Day366` are tagged
             // UnsignedShorts) is still that type when its data has that size. Any other size is
@@ -288,9 +347,9 @@ impl fmt::Display for ColumnValue<'_> {
             ColumnValue::UnsignedShort(v) => write!(f, "{v}"),
             ColumnValue::GUID(b) => write!(f, "{}", format_guid(b)),
             ColumnValue::Binary(b) => write!(f, "{}", bytes_to_hex(b)),
-            ColumnValue::Text(b) => write!(f, "{}", bytes_to_string(b)),
+            ColumnValue::Text(b) => b.fmt(f),
             ColumnValue::LongBinary(b) => write!(f, "{}", bytes_to_hex(b)),
-            ColumnValue::LongText(b) => write!(f, "{}", bytes_to_string(b)),
+            ColumnValue::LongText(b) => b.fmt(f),
             ColumnValue::MultiValue(v) => v.fmt(f),
         }
     }
@@ -511,7 +570,7 @@ impl TableSchema {
                                 Some(lv_data)
                                     if col.col_type == ColumnType::LongText && complete =>
                                 {
-                                    ColumnValue::LongText(lv_data.to_vec())
+                                    ColumnValue::LongText(lv_data.to_vec().into())
                                 }
                                 Some(lv_data) => ColumnValue::LongBinary(lv_data.to_vec()),
                                 None => ColumnValue::Nil,
@@ -526,7 +585,7 @@ impl TableSchema {
                                     ColumnValue::Nil
                                 }
                                 Some(out) if col.col_type == ColumnType::LongText => {
-                                    ColumnValue::LongText(out)
+                                    ColumnValue::LongText(out.into())
                                 }
                                 Some(out) => ColumnValue::LongBinary(out),
                                 None => {
@@ -541,7 +600,7 @@ impl TableSchema {
                     None => ColumnValue::Nil,
                 }
             };
-            result.push(value);
+            result.push(value.in_codepage(col.codepage));
         }
         result
     }
@@ -626,7 +685,7 @@ fn multi_value<'a>(
                 }
                 return match found {
                     Some(value) if col_type == ColumnType::LongText && complete => {
-                        OwnedColumnValue::LongText(value.to_vec())
+                        OwnedColumnValue::LongText(value.to_vec().into())
                     }
                     Some(value) => OwnedColumnValue::LongBinary(value.to_vec()),
                     None => OwnedColumnValue::Nil,
@@ -639,7 +698,7 @@ fn multi_value<'a>(
                     .filter(|out| tally.affords(out.len()));
                 return match out {
                     Some(out) if col_type == ColumnType::LongText => {
-                        OwnedColumnValue::LongText(out)
+                        OwnedColumnValue::LongText(out.into())
                     }
                     Some(out) => OwnedColumnValue::LongBinary(out),
                     None => {
@@ -673,11 +732,11 @@ pub enum OwnedColumnValue {
     IEEEDouble(f64),
     DateTime(EseDateTime),
     Binary(Vec<u8>),
-    /// Raw text bytes; use `Display` for a decoded string.
-    Text(Vec<u8>),
+    /// Text bytes as stored; `Display` decodes them.
+    Text(TextBytes),
     LongBinary(Vec<u8>),
-    /// Raw long-text bytes; use `Display` for a decoded string.
-    LongText(Vec<u8>),
+    /// Long-text bytes as stored; `Display` decodes them.
+    LongText(TextBytes),
     /// Several values in one column; [`Self::as_multi_value`] gives them.
     MultiValue(MultiValue),
     UnsignedLong(u32),
@@ -699,7 +758,7 @@ impl<'a> From<ColumnValue<'a>> for OwnedColumnValue {
             ColumnValue::IEEEDouble(v) => OwnedColumnValue::IEEEDouble(v),
             ColumnValue::DateTime(v) => OwnedColumnValue::DateTime(v),
             ColumnValue::Binary(b) => OwnedColumnValue::Binary(b.to_vec()),
-            ColumnValue::Text(b) => OwnedColumnValue::Text(b.to_vec()),
+            ColumnValue::Text(b) => OwnedColumnValue::Text(b.to_owned()),
             ColumnValue::LongBinary(v) => OwnedColumnValue::LongBinary(v),
             ColumnValue::LongText(v) => OwnedColumnValue::LongText(v),
             ColumnValue::MultiValue(v) => OwnedColumnValue::MultiValue(v),
@@ -722,7 +781,7 @@ impl OwnedColumnValue {
     /// Returns `None` for all other types.
     pub fn as_string(&self) -> Option<String> {
         match self {
-            OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => Some(bytes_to_string(b)),
+            OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => Some(b.decode()),
             _ => None,
         }
     }
@@ -820,9 +879,9 @@ impl fmt::Display for OwnedColumnValue {
             OwnedColumnValue::UnsignedShort(v) => write!(f, "{v}"),
             OwnedColumnValue::GUID(b) => write!(f, "{}", format_guid(b)),
             OwnedColumnValue::Binary(b) => write!(f, "{}", bytes_to_hex(b)),
-            OwnedColumnValue::Text(b) => write!(f, "{}", bytes_to_string(b)),
+            OwnedColumnValue::Text(b) => b.fmt(f),
             OwnedColumnValue::LongBinary(b) => write!(f, "{}", bytes_to_hex(b)),
-            OwnedColumnValue::LongText(b) => write!(f, "{}", bytes_to_string(b)),
+            OwnedColumnValue::LongText(b) => b.fmt(f),
             OwnedColumnValue::MultiValue(v) => v.fmt(f),
         }
     }
@@ -830,19 +889,51 @@ impl fmt::Display for OwnedColumnValue {
 
 // ─── Text / binary helpers ───────────────────────────────────────────────────
 
-/// Decode a byte slice as text: UTF-16LE when the data looks like it
+/// Decode text in the code page its column declares.
+///
+/// 1200 is UTF-16LE and 1252 Windows-1252. Some 1252 columns hold UTF-16 (Windows Search's
+/// `CatalogName`), so bytes that plainly are UTF-16 are read as such. An odd number of bytes under
+/// 1200, and any other code page, go to [`bytes_to_string`].
+pub fn decode_text(bytes: &[u8], codepage: u32) -> String {
+    match codepage {
+        1200 if bytes.len().is_multiple_of(2) => utf16le(bytes),
+        1252 if !is_likely_utf16le(bytes) => bytes.iter().map(|&b| windows_1252(b)).collect(),
+        _ => bytes_to_string(bytes),
+    }
+}
+
+/// The terminator a long value carries is not part of the text; a NUL inside it is kept.
+fn utf16le(bytes: &[u8]) -> String {
+    let units = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    let mut text: String = char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    text.truncate(text.trim_end_matches('\0').len());
+    text
+}
+
+/// Windows-1252 differs from Latin-1 only in 0x80..0xA0; the five bytes it leaves undefined stay
+/// the control characters.
+fn windows_1252(byte: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
+/// Decode a byte slice of unknown code page: UTF-16LE when the data looks like it
 /// (>50 % of second bytes in consecutive u16 pairs are zero), otherwise
 /// interprets as UTF-8 with lossy replacement.
 pub fn bytes_to_string(bytes: &[u8]) -> String {
     if is_likely_utf16le(bytes) {
-        let pairs: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        // The terminator a long value carries is not part of the text; a NUL inside it is kept.
-        String::from_utf16_lossy(&pairs)
-            .trim_end_matches('\0')
-            .to_string()
+        utf16le(bytes)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     }

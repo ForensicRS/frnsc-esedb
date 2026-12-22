@@ -119,9 +119,7 @@ fn column_field(value: &OwnedColumnValue) -> Option<forensic_rs::field::Field> {
         | OwnedColumnValue::Binary(_)
         | OwnedColumnValue::LongBinary(_)
         | OwnedColumnValue::MultiValue(_) => Field::Text(value.to_string().into()),
-        OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => {
-            Field::Text(crate::ese::column::bytes_to_string(b).into())
-        }
+        OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => Field::Text(b.decode().into()),
     })
 }
 
@@ -293,7 +291,7 @@ mod tst {
                 Row::from_pairs(vec![
                     (
                         "Name".to_string(),
-                        OwnedColumnValue::Text(b"He said \"hi\"".to_vec()),
+                        OwnedColumnValue::Text(b"He said \"hi\"".to_vec().into()),
                     ),
                     ("Count".to_string(), OwnedColumnValue::Long(42)),
                     ("Absent".to_string(), OwnedColumnValue::Nil),
@@ -391,7 +389,7 @@ mod tst {
                 ),
                 (
                     "Label".to_string(),
-                    OwnedColumnValue::Text(b"plain string".to_vec()),
+                    OwnedColumnValue::Text(b"plain string".to_vec().into()),
                 ),
             ]),
             Recovery::DeletedMetadata,

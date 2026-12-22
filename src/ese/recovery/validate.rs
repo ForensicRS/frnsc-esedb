@@ -100,14 +100,10 @@ pub fn is_meaningful(value: &ColumnValue<'_>) -> bool {
         ColumnValue::IEEESingle(f) if *f == 0.0 => false,
         ColumnValue::IEEEDouble(f) if *f == 0.0 => false,
         ColumnValue::GUID(bytes) if *bytes == [0u8; 16] => false,
-        ColumnValue::Binary(bytes) | ColumnValue::Text(bytes) if bytes.iter().all(|&b| b == 0) => {
-            false
-        }
-        ColumnValue::LongBinary(bytes) | ColumnValue::LongText(bytes)
-            if bytes.iter().all(|&b| b == 0) =>
-        {
-            false
-        }
+        ColumnValue::Binary(bytes) if bytes.iter().all(|&b| b == 0) => false,
+        ColumnValue::Text(text) if text.iter().all(|&b| b == 0) => false,
+        ColumnValue::LongBinary(bytes) if bytes.iter().all(|&b| b == 0) => false,
+        ColumnValue::LongText(text) if text.iter().all(|&b| b == 0) => false,
         _ => true,
     }
 }

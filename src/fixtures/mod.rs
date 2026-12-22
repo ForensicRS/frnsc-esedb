@@ -415,6 +415,14 @@ impl TableBuilder {
         self
     }
 
+    /// Declare `codepage` for column `id` (text columns default to 1252).
+    pub fn codepage(mut self, id: u16, codepage: u32) -> Self {
+        for col in self.columns.iter_mut().filter(|c| c.id == id) {
+            col.codepage = codepage;
+        }
+        self
+    }
+
     /// Leave column `id` out of the catalog while records still carry it, as a reader that does not
     /// know a column (a newer `MSysObjects`, say) sees them.
     pub fn undeclared(mut self, id: u16) -> Self {

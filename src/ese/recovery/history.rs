@@ -352,7 +352,10 @@ mod tst {
         ]);
         let b = Row::from_pairs(vec![
             ("Val".to_string(), OwnedColumnValue::Long(1)),
-            ("Extra".to_string(), OwnedColumnValue::Text(vec![1, 2, 3])),
+            (
+                "Extra".to_string(),
+                OwnedColumnValue::Text(vec![1, 2, 3].into()),
+            ),
         ]);
         let history = RowHistory {
             key: vec!["k".to_string()],

@@ -176,6 +176,59 @@ fn a_leaf_link_that_is_not_returned_is_not_followed() {
     assert_eq!(values, [0, 1, 4, 5, 6, 7, 8]);
 }
 
+/// Text is read in the code page its column declares: UTF-16LE under 1200, also when no byte is
+/// zero, and Windows-1252 under 1252. A 1252 column that plainly holds UTF-16 is read as such.
+#[test]
+fn text_is_decoded_by_the_code_page_of_its_column() {
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
+    let table = TableBuilder::new(
+        "t",
+        &[
+            (1, ColumnType::Text, "fixed"),
+            (128, ColumnType::Text, "latin"),
+            (129, ColumnType::Text, "wide_in_latin"),
+            (256, ColumnType::LongText, "japanese"),
+            (257, ColumnType::LongText, "short"),
+            (258, ColumnType::LongText, "many"),
+        ],
+    )
+    .width(1, 4)
+    .codepage(1, 1200)
+    .codepage(256, 1200)
+    .codepage(257, 1200)
+    .codepage(258, 1200)
+    .with_row(
+        Record::new()
+            .fixed(1, [0x3A, 0x04, 0x3E, 0x04])
+            .variable(128, *b"caf\xE9 \x80")
+            .variable(129, wide("Index"))
+            .tagged(256, wide("札幌"))
+            .tagged(257, wide("/\0"))
+            // two offsets (4 and 8), then two values
+            .tagged_with_flags(
+                258,
+                0x09,
+                [&[4, 0, 8, 0][..], &wide("юг"), &wide("日本")].concat(),
+            ),
+    );
+    let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
+    let row = db.rows("t").unwrap().next().unwrap();
+    let text = |name| row.get(name).unwrap().to_string();
+    assert_eq!(text("fixed"), "ко");
+    assert_eq!(text("latin"), "café €");
+    assert_eq!(text("wide_in_latin"), "Index");
+    assert_eq!(
+        row.get("japanese").unwrap().as_string().as_deref(),
+        Some("札幌")
+    );
+    assert_eq!(text("short"), "/");
+    assert_eq!(text("many"), "юг; 日本");
+}
+
 /// Rows come in key order: the order of the tree's leaves, left to right.
 #[test]
 fn rows_of_a_tree_with_branches_come_in_key_order() {

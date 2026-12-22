@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (reader compatibility)
 
+- Text is decoded in the code page its column declares. It was guessed from the bytes, so UTF-16
+  text with few zero bytes (Cyrillic, Japanese, Chinese) and Windows-1252 accents came out
+  garbled, through `ForensicDb` too. The `Text` and `LongText` variants now hold `TextBytes`,
+  which reads as the stored bytes and carries the code page.
 - Leaf pages are also followed along their sibling links. A database left dirty can hold branch
   pages older than the leaves below them, and the rows of the leaves they did not point at yet
   were missed. A link is followed only to a leaf of the same tree that links back.
