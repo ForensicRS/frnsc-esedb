@@ -11,7 +11,7 @@
 //! [`TreeWalker`] tracks visited pages directly, so each page is loaded and
 //! processed at most once.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use forensic_rs::err::ForensicResult;
 use forensic_rs::traits::db::IncompleteScan;
@@ -105,15 +105,28 @@ fn lost_entries(page: &Page<'_>, tree: &TreePage<'_>) -> u64 {
     (unread + unparsed) as u64
 }
 
+/// The leaf a sibling link was read from: what the page it names must agree with.
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    from: u32,
+    father_data_page_id: u32,
+}
+
 /// Cycle-safe DFS cursor over one B-tree.
 ///
 /// Every page number is pushed onto `stack` at most once: a page number is
 /// recorded into `visited` the moment it is queued (`push`/`push_children`),
 /// not when it is popped, so a branch page that names an already-queued
 /// child (including itself) never gets queued twice.
+///
+/// Leaves are also followed along their right-sibling links: a database left dirty can hold
+/// branch pages older than the leaves below them, which then point at only some of them.
 pub struct TreeWalker {
     stack: Vec<u32>,
     visited: HashSet<u32>,
+    /// Pages queued from a sibling link and not named by a branch page (so far), with the leaf
+    /// that linked to each.
+    linked: HashMap<u32, Link>,
     stats: TreeStats,
 }
 
@@ -125,6 +138,7 @@ impl TreeWalker {
         Self {
             stack: vec![root_page],
             visited,
+            linked: HashMap::new(),
             stats: TreeStats::default(),
         }
     }
@@ -133,7 +147,8 @@ impl TreeWalker {
     fn push(&mut self, page_n: u32) {
         if self.visited.insert(page_n) {
             self.stack.push(page_n);
-        } else {
+        } else if self.linked.remove(&page_n).is_none() {
+            // A page reached through its sibling first is named once by its branch: no loss.
             self.stats.pages_revisited += 1;
         }
     }
@@ -144,18 +159,34 @@ impl TreeWalker {
     pub fn push_children(&mut self, tree: &TreePage<'_>) {
         match tree {
             TreePage::Branch(branch) => {
-                for entry in &branch.entries {
+                // The stack pops the last push first: queue the children right to left.
+                for entry in branch.entries.iter().rev() {
                     self.push(entry.child_page_number);
                 }
             }
             TreePage::Root(root) => {
-                for entry in &root.entries {
+                for entry in root.entries.iter().rev() {
                     if let RootEntry::Branch(b) = entry {
                         self.push(b.child_page_number);
                     }
                 }
             }
             TreePage::Leaf(_) => {}
+        }
+    }
+
+    /// Queue `page`'s right sibling, to be read next unless a branch already queued it.
+    fn follow_link(&mut self, page: &Page<'_>) {
+        let next = page.header.next_page_number;
+        if page.is_leaf() && next != 0 && self.visited.insert(next) {
+            self.stack.push(next);
+            self.linked.insert(
+                next,
+                Link {
+                    from: page.page_number,
+                    father_data_page_id: page.header.father_data_page_id,
+                },
+            );
         }
     }
 
@@ -168,7 +199,18 @@ impl TreeWalker {
         header: &Header,
     ) -> Option<Page<'r>> {
         loop {
-            let page_n = self.stack.pop()?;
+            let Some(page_n) = self.stack.pop() else {
+                // What is still marked as linked was never named by a branch page.
+                if !self.linked.is_empty() {
+                    forensic_rs::warn!(
+                        "ESE: {} pages are reached only through sibling links: the branch \
+                         pages above them are older than the leaves",
+                        self.linked.len()
+                    );
+                    self.linked.clear();
+                }
+                return None;
+            };
             let page = match load_page(reader, header, page_n) {
                 Ok(p) => p,
                 Err(e) => {
@@ -177,7 +219,22 @@ impl TreeWalker {
                     continue;
                 }
             };
-            // A page flagged empty holds nothing: not a loss.
+            // A link is followed only to a leaf of the same tree that links back: a stale one can
+            // name a page since freed or reused, whose old rows are not live ones. A branch page
+            // may still name it, so it stays unvisited.
+            if let Some(link) = self.linked.get(&page_n) {
+                let header = &page.header;
+                if !page.is_leaf()
+                    || header.previous_page_number != link.from
+                    || header.father_data_page_id != link.father_data_page_id
+                {
+                    self.linked.remove(&page_n);
+                    self.visited.remove(&page_n);
+                    continue;
+                }
+            }
+            // A page flagged empty holds nothing: not a loss. Its link still leads on.
+            self.follow_link(&page);
             if page.empty_page() {
                 continue;
             }
@@ -245,7 +302,7 @@ pub fn visit_leaves(
     reader: &dyn PageReader,
     header: &Header,
     root_page: u32,
-    mut visit: impl FnMut(&PageEntry<'_>),
+    mut visit: impl FnMut(&LeafPageEntry<'_>),
 ) -> ForensicResult<TreeStats> {
     let mut walker = TreeWalker::new(root_page);
     while let Some(page) = walker.next_page(reader, header) {
@@ -253,7 +310,7 @@ pub fn visit_leaves(
             Ok(tree) => {
                 walker.push_children(&tree);
                 walker.record_entries(&page, &tree);
-                for_each_leaf_entry(&tree, &mut visit);
+                for_each_leaf_page_entry(&tree, &mut visit);
             }
             Err(e) => {
                 forensic_rs::debug!("ESE: cannot process page {}: {e}", page.page_number);

@@ -21,7 +21,7 @@ use forensic_rs::traits::db::{
     ForensicColumnType, ForensicDb, ForensicRows, ForensicTable, ForensicValueRef, RecoverRows,
 };
 
-use crate::ese::column::{ColumnDef, ColumnType, OwnedColumnValue};
+use crate::ese::column::{ColumnDef, OwnedColumnValue};
 use crate::ese::db::{EseDb, Row, RowIter, Table};
 use crate::ese::recovery::RecoveredRow;
 
@@ -140,14 +140,13 @@ impl<'db> ForensicRows for EseRows<'db> {
                 "call next() before read_ref()".into(),
             )
         })?;
-        let col_type = self.columns.get(i).map(|c| c.col_type);
         let value = row.get_by_index(i).ok_or_else(|| {
             forensic_rs::err::ForensicError::missing_data(
                 "column",
                 "column index out of range".into(),
             )
         })?;
-        Ok(to_value_ref(value, col_type))
+        Ok(to_value_ref(value))
     }
 
     // `read_multi_ref` is left at the trait's default (wraps the single value
@@ -184,7 +183,7 @@ impl<'db> ForensicRows for EseRows<'db> {
 /// Convert a decoded [`OwnedColumnValue`] to the framework's borrowed value
 /// type. `Binary`/`LongBinary` borrow zero-copy; `Text`/`LongText` must
 /// decode the raw bytes (codepage-aware), so those allocate.
-fn to_value_ref(value: &OwnedColumnValue, col_type: Option<ColumnType>) -> ForensicValueRef<'_> {
+fn to_value_ref(value: &OwnedColumnValue) -> ForensicValueRef<'_> {
     match value {
         OwnedColumnValue::Nil => ForensicValueRef::Null,
         OwnedColumnValue::Bit(v) => ForensicValueRef::Bool(*v),
@@ -203,12 +202,15 @@ fn to_value_ref(value: &OwnedColumnValue, col_type: Option<ColumnType>) -> Foren
             None => ForensicValueRef::I64(v.raw() as i64),
         },
         OwnedColumnValue::GUID(b) => ForensicValueRef::Guid(*b),
+        // The framework has no list type: the stored bytes.
+        OwnedColumnValue::MultiValue(v) => {
+            ForensicValueRef::Binary(Cow::Borrowed(v.raw.as_slice()))
+        }
         OwnedColumnValue::Binary(b) | OwnedColumnValue::LongBinary(b) => {
             ForensicValueRef::Binary(Cow::Borrowed(b.as_slice()))
         }
         OwnedColumnValue::Text(b) | OwnedColumnValue::LongText(b) => {
-            let _ = col_type; // reserved: codepage-aware decode lives on `bytes_to_string`
-            ForensicValueRef::Text(Cow::Owned(crate::ese::column::bytes_to_string(b)))
+            ForensicValueRef::Text(Cow::Owned(b.decode()))
         }
     }
 }
@@ -287,14 +289,13 @@ impl<'db> ForensicRows for RecoveredEseRows<'db> {
                 "call next() before read_ref()".into(),
             )
         })?;
-        let col_type = self.columns.get(i).map(|c| c.col_type);
         let value = recovered.value().get_by_index(i).ok_or_else(|| {
             forensic_rs::err::ForensicError::missing_data(
                 "column",
                 "column index out of range".into(),
             )
         })?;
-        Ok(to_value_ref(value, col_type))
+        Ok(to_value_ref(value))
     }
 
     fn allocated(&self) -> bool {

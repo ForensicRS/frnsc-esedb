@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Fixed (reader compatibility)
+
+- Text is decoded in the code page its column declares. It was guessed from the bytes, so UTF-16
+  text with few zero bytes (Cyrillic, Japanese, Chinese) and Windows-1252 accents came out
+  garbled, through `ForensicDb` too. The `Text` and `LongText` variants now hold `TextBytes`,
+  which reads as the stored bytes and carries the code page.
+- Leaf pages are also followed along their sibling links. A database left dirty can hold branch
+  pages older than the leaves below them, and the rows of the leaves they did not point at yet
+  were missed. A link is followed only to a leaf of the same tree that links back.
+- A column holding several values is split into them (`OwnedColumnValue::MultiValue`,
+  `as_multi_value`). It came back as the offset array and the values run together, as text for
+  text columns. Through `ForensicDb`, which has no list type, it is now the stored bytes.
+- Long values with 8-byte ids, which current Windows 11 databases use, are read. They were NULL
+  and counted as lost. `LongValueEntry::lvid`, `LongValueStore::get` and `is_complete` take `u64`.
+- The null bitmap is read from the end of a record's fixed data. It was looked for after the
+  columns the reader knows, so the newer catalog records of Windows 11, with more columns, read as
+  NULL, and their tables were missing.
+- Rows of a table with branch pages come in key order. The walk visited child pages right to
+  left.
+- A deleted catalog entry was read as a live one, so a dropped table was listed, and could hide
+  the table of the same name that replaced it.
+- From format revision 0x122 the top four bits of a page's tag count are reserved. They were
+  read as part of the count, so pages of current Windows 11 databases were dropped as unreadable.
+- A fixed `Binary` or `Text` column is as wide as the catalog says. It was taken as zero bytes
+  wide, so every fixed column after it was read from the wrong offset, silently (Windows Search's
+  `SystemIndex_Gthr`). `ColumnDef` gains `size`, the catalog's `SpaceUsage`.
+
 ### Reporting
 
 - The SRUM and UAL parsers emit an error for a database that was not cleanly shut down: its

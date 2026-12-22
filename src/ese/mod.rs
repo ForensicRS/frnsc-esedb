@@ -1,6 +1,8 @@
 pub mod catalog;
 pub mod checksum;
 pub mod column;
+#[cfg(test)]
+mod compat_tests;
 pub mod compression;
 pub mod db;
 pub mod forensic_db;

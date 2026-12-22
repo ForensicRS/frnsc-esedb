@@ -2,7 +2,7 @@
 //!
 //! ESE stores large binary and text column values (LongBinary, LongText) in a
 //! dedicated B-tree per table.  Each value is split into one or more segments,
-//! keyed by a 4-byte long-value ID (LVID, big-endian) plus an optional 4-byte
+//! keyed by a long-value ID of 4 or 8 bytes (LVID, big-endian) plus an optional 4-byte
 //! chunk offset.  `LongValueStore` traverses that B-tree and reassembles each
 //! LVID into a contiguous `Vec<u8>`.
 
@@ -16,11 +16,11 @@ use crate::ese::{
 
 /// Reassembled long values for one table, keyed by LVID.
 pub struct LongValueStore {
-    values: HashMap<u32, Vec<u8>>,
+    values: HashMap<u64, Vec<u8>>,
     /// Values whose bytes here are not the whole value: cut at a gap or an overlap, or of a
     /// size other than the one their root entry declares (a lost segment, or a chunk that does not
     /// decompress).
-    partial: HashSet<u32>,
+    partial: HashSet<u64>,
     /// What the walk over the long-value tree lost.
     damage: tree::TreeStats,
     /// See [`crate::ese::budget`].
@@ -28,7 +28,7 @@ pub struct LongValueStore {
 }
 
 /// Segments by LVID, as `(offset, bytes)`.
-type Segments = HashMap<u32, Vec<(u32, Vec<u8>)>>;
+type Segments = HashMap<u64, Vec<(u32, Vec<u8>)>>;
 
 /// Sort each LVID's segments by offset and concatenate, stopping at the first gap or overlap.
 /// A segment shorter than the stretch it covers (up to the next offset, or to the size in
@@ -37,9 +37,9 @@ type Segments = HashMap<u32, Vec<(u32, Vec<u8>)>>;
 /// bytes past `budget`: what is left stays as stored.
 pub(crate) fn reassemble(
     segments: Segments,
-    sizes: &HashMap<u32, u32>,
+    sizes: &HashMap<u64, u32>,
     mut budget: u64,
-) -> (HashMap<u32, Vec<u8>>, HashSet<u32>) {
+) -> (HashMap<u64, Vec<u8>>, HashSet<u64>) {
     let mut values = HashMap::with_capacity(segments.len());
     let mut partial = HashSet::new();
     // In id order, so that which values fit the budget does not change from run to run.
@@ -89,9 +89,10 @@ impl LongValueStore {
     /// across it — a silently-stitched value would misrepresent evidence
     /// that was actually incomplete or corrupted.
     pub fn from_db(reader: &dyn PageReader, header: &Header, lv_page: u32) -> ForensicResult<Self> {
-        let mut segments: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
-        let mut sizes: HashMap<u32, u32> = HashMap::new();
-        let stats = tree::visit_leaves(reader, header, lv_page, |entry| {
+        let mut segments: HashMap<u64, Vec<(u32, Vec<u8>)>> = HashMap::new();
+        let mut sizes: HashMap<u64, u32> = HashMap::new();
+        let stats = tree::visit_leaves(reader, header, lv_page, |leaf| {
+            let entry = &leaf.data;
             if let PageEntry::LongValue(lv) = entry {
                 if let Some(size) = lv.declared_size() {
                     sizes.insert(lv.lvid, size);
@@ -116,7 +117,7 @@ impl LongValueStore {
 
     /// Whether `lvid`'s bytes are the whole value. When not, they are still what was stored,
     /// and must not be read as text.
-    pub fn is_complete(&self, lvid: u32) -> bool {
+    pub fn is_complete(&self, lvid: u64) -> bool {
         !self.partial.contains(&lvid)
     }
 
@@ -145,7 +146,7 @@ impl LongValueStore {
     }
 
     /// Return the reassembled bytes for `lvid`, or `None` if not found.
-    pub fn get(&self, lvid: u32) -> Option<&[u8]> {
+    pub fn get(&self, lvid: u64) -> Option<&[u8]> {
         self.values.get(&lvid).map(Vec::as_slice)
     }
 }

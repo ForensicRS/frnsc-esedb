@@ -172,6 +172,7 @@ mod tst {
                 name: "Col1".to_string(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             }],
         }
     }
@@ -184,7 +185,8 @@ mod tst {
     /// reaching the table-value record.
     fn minimal_record_tag_data() -> Vec<u8> {
         let mut data = vec![0x00, 0x00]; // common_key_size = 0
-        data.extend_from_slice(&[0x01, 0x7F, 0x08, 0x00, 0xAB, 0xCD, 0xEF, 0x01]);
+        // The last byte is the null bitmap: every record carries one for its fixed columns.
+        data.extend_from_slice(&[0x01, 0x7F, 0x09, 0x00, 0xAB, 0xCD, 0xEF, 0x01, 0x00]);
         data
     }
 
@@ -236,6 +238,7 @@ mod tst {
                 name: "Unrelated".to_string(),
                 flags: 0,
                 codepage: 0,
+                size: 0,
             }],
         };
         assert!(recover_one(&page, 1, &mut Admission::new(&schema, 0)).is_none());
