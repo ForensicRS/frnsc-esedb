@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (reader compatibility)
 
+- Long values with 8-byte ids, which current Windows 11 databases use, are read. They were NULL
+  and counted as lost. `LongValueEntry::lvid`, `LongValueStore::get` and `is_complete` take `u64`.
 - The null bitmap is read from the end of a record's fixed data. It was looked for after the
   columns the reader knows, so the newer catalog records of Windows 11, with more columns, read as
   NULL, and their tables were missing.

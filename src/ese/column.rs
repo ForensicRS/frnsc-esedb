@@ -472,10 +472,17 @@ impl TableSchema {
                                     && lv_store.is_some()));
                         if in_lv_tree {
                             // The data is a long-value id: the value is in the table's LV tree.
-                            // An id that can't be followed (not 4 bytes, on a column that has no
+                            // An id that can't be followed (not 4 or 8 bytes, on a column that has no
                             // long values, or not in the tree) is no value: never the id itself.
-                            let id = <[u8; 4]>::try_from(tc.data).ok().filter(|_| is_lv_type);
-                            let lvid = id.map(u32::from_le_bytes);
+                            let lvid = match tc.data.len() {
+                                4 | 8 if is_lv_type => Some(
+                                    tc.data
+                                        .iter()
+                                        .rev()
+                                        .fold(0u64, |id, &byte| (id << 8) | u64::from(byte)),
+                                ),
+                                _ => None,
+                            };
                             let found = lvid.and_then(|id| lv_store?.get(id));
                             let complete =
                                 lvid.is_some_and(|id| lv_store.is_some_and(|s| s.is_complete(id)));

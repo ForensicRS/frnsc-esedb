@@ -16,7 +16,7 @@ use crate::ese::tag::TagData;
 #[derive(Clone, Debug)]
 pub struct LongValueEntry<'a> {
     /// Long-value identifier, derived from the first 4 bytes of the page key.
-    pub lvid: u32,
+    pub lvid: u64,
     /// Raw segment data bytes.
     pub data: &'a [u8],
     /// Byte offset of this segment within the full long value.
@@ -37,21 +37,22 @@ impl<'a> LongValueEntry<'a> {
     /// Parse a long-value leaf tag, extracting LVID and segment offset from
     /// the entry's whole key (first 4 bytes = LVID, next 4 bytes = offset).
     pub fn new(tag: TagData<'a>, page_key: &[u8]) -> ForensicResult<Self> {
-        let lvid = if page_key.len() >= 4 {
-            u32::from_be_bytes([page_key[0], page_key[1], page_key[2], page_key[3]])
-        } else {
-            0
-        };
-        let segment_offset = if page_key.len() >= 8 {
-            u32::from_be_bytes([page_key[4], page_key[5], page_key[6], page_key[7]])
-        } else {
-            0
-        };
+        // An id is 4 bytes of key, or 8 in databases with large ids, whose top bit is set: that
+        // tells a large id's root (8 bytes) from a small id's segment (also 8).
+        let wide = matches!(page_key.len(), 8 | 12) && page_key[0] & 0x80 != 0;
+        let id_len = if wide { 8 } else { 4 };
+        let (id, rest) = page_key.split_at_checked(id_len).unwrap_or((&[], &[]));
+        let lvid = id
+            .iter()
+            .fold(0u64, |lvid, &byte| (lvid << 8) | u64::from(byte));
+        let segment_offset = rest
+            .first_chunk::<4>()
+            .map_or(0, |offset| u32::from_be_bytes(*offset));
         Ok(Self {
             lvid,
             data: tag.data,
             segment_offset,
-            is_root: page_key.len() == 4,
+            is_root: page_key.len() == id_len,
         })
     }
 }

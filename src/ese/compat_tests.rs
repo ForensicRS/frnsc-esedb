@@ -3,6 +3,7 @@
 use crate::ese::column::ColumnType;
 use crate::ese::db::EseDb;
 use crate::ese::header::HeaderRpr;
+use crate::ese::page::entries::table_value::TAGGED_LONG_VALUE;
 use crate::fixtures::{CATALOG_PAGE, EseDbBuilder, PAGE_SIZE, Record, TableBuilder, shapes};
 
 /// A fixed `Binary` or `Text` column is as wide as the catalog says, and the columns after it
@@ -77,6 +78,20 @@ fn a_fixed_column_the_schema_does_not_know_does_not_move_the_null_bitmap() {
     let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
     let row = db.rows("t").unwrap().next().unwrap();
     assert_eq!(row.get_i64("n"), Some(7));
+}
+
+/// Databases with large long-value ids key the tree by 8 bytes, and records hold 8.
+#[test]
+fn a_long_value_with_an_8_byte_id_is_read() {
+    let lvid = 0x8000_0000_8000_0001u64;
+    let table = TableBuilder::new("t", &[(256, ColumnType::LongBinary, "blob")])
+        .with_row(Record::new().tagged_with_flags(256, TAGGED_LONG_VALUE, lvid.to_le_bytes()))
+        .long_value_64(lvid, &[b"first, ", b"second"]);
+    let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
+    let mut rows = db.rows("t").unwrap();
+    let row = rows.next().unwrap();
+    assert_eq!(row.get_bytes("blob"), Some(&b"first, second"[..]));
+    assert_eq!(rows.incomplete_scan(), None);
 }
 
 /// Rows come in key order: the order of the tree's leaves, left to right.

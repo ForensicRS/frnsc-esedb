@@ -362,6 +362,8 @@ pub struct TableBuilder {
     pub deleted_rows: Vec<Record>,
     /// See [`Self::deep`].
     pub deep: bool,
+    /// See [`Self::long_value_64`].
+    pub wide_long_values: Vec<(u64, Vec<Vec<u8>>)>,
     /// See [`Self::undeclared`].
     pub undeclared: Vec<u16>,
 }
@@ -397,6 +399,7 @@ impl TableBuilder {
             deleted_rows: Vec::new(),
             deep: false,
             undeclared: Vec::new(),
+            wide_long_values: Vec::new(),
         }
     }
 
@@ -413,6 +416,14 @@ impl TableBuilder {
     /// know a column (a newer `MSysObjects`, say) sees them.
     pub fn undeclared(mut self, id: u16) -> Self {
         self.undeclared.push(id);
+        self
+    }
+
+    /// Store long value `lvid` under an 8-byte id, as databases with large ids do. Its top bit is
+    /// set. A row refers to it with the 8 bytes in little-endian order.
+    pub fn long_value_64(mut self, lvid: u64, chunks: &[&[u8]]) -> Self {
+        self.wide_long_values
+            .push((lvid, chunks.iter().map(|c| c.to_vec()).collect()));
         self
     }
 
@@ -606,7 +617,7 @@ impl EseDbBuilder {
         let lv_tables = self
             .tables
             .iter()
-            .filter(|t| !t.long_values.is_empty())
+            .filter(|t| !t.long_values.is_empty() || !t.wide_long_values.is_empty())
             .count();
         // Where the pages below the root of deep trees go.
         let first_child = FIRST_TABLE_PAGE + (self.tables.len() + lv_tables) as u32;
@@ -631,7 +642,7 @@ impl EseDbBuilder {
             {
                 catalog_rows.push(catalog_column_row(table_id, col)?);
             }
-            if !table.long_values.is_empty() {
+            if !table.long_values.is_empty() || !table.wide_long_values.is_empty() {
                 let page_number = FIRST_TABLE_PAGE + (self.tables.len() + lv_pages.len()) as u32;
                 catalog_rows.push(catalog_long_value_row(table_id, page_number)?);
                 lv_pages.push(if table.deep {
@@ -645,7 +656,7 @@ impl EseDbBuilder {
                     children.extend(below);
                     root
                 } else {
-                    long_value_page(page_number, &table.long_values)?
+                    long_value_page(page_number, &table.long_values, &table.wide_long_values)?
                 });
             }
             let mut records = table
@@ -787,7 +798,11 @@ fn catalog_long_value_row(table_id: u32, fdp_page: u32) -> ForensicResult<Record
 /// A long-value tree of one page, keyed as ESE does it: each value has a root entry (key: id;
 /// data: reference count and size) and segment entries (key: id and offset; data: bytes), and
 /// segment keys share their first three bytes with the page's common key.
-fn long_value_page(page_number: u32, values: &[LongValue]) -> ForensicResult<Vec<u8>> {
+fn long_value_page(
+    page_number: u32,
+    values: &[LongValue],
+    wide: &[(u64, Vec<Vec<u8>>)],
+) -> ForensicResult<Vec<u8>> {
     let mut tags: Vec<(u8, Vec<u8>)> = vec![(0, vec![0, 0, 0])];
     for LongValue { lvid, size, chunks } in values {
         let id = lvid.to_be_bytes();
@@ -805,6 +820,27 @@ fn long_value_page(page_number: u32, values: &[LongValue]) -> ForensicResult<Vec
             entry.extend_from_slice(chunk);
             tags.push((TAG_COMMON_KEY, entry));
             offset += covers;
+        }
+    }
+    // [key size u16][whole key][data], with no shared bytes.
+    let whole = |key: &[u8], data: &[u8]| {
+        let mut entry = (key.len() as u16).to_le_bytes().to_vec();
+        entry.extend_from_slice(key);
+        entry.extend_from_slice(data);
+        (0, entry)
+    };
+    for (lvid, chunks) in wide {
+        let id = lvid.to_be_bytes();
+        let size = chunks.iter().map(Vec::len).sum::<usize>() as u32;
+        let mut root = 1u32.to_le_bytes().to_vec();
+        root.extend_from_slice(&size.to_le_bytes());
+        tags.push(whole(&id, &root));
+        let mut offset = 0u32;
+        for chunk in chunks {
+            let mut key = id.to_vec();
+            key.extend_from_slice(&offset.to_be_bytes());
+            tags.push(whole(&key, chunk));
+            offset += chunk.len() as u32;
         }
     }
     page(
