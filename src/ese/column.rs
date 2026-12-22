@@ -390,10 +390,11 @@ impl TableSchema {
             .filter_map(|c| c.fixed_width())
             .fold(0, usize::saturating_add);
         let fixed_data = &rec.pre_tagged_data[..fixed_data_size.min(rec.pre_tagged_data.len())];
-        let null_bitmap = rec
-            .pre_tagged_data
-            .get(fixed_data_size..)
-            .unwrap_or_default();
+        // The bitmap is the last bytes before the variable offset array, not what follows the
+        // columns this schema knows: a record can carry more.
+        let bitmap_len = usize::from(last_fixed).div_ceil(8);
+        let null_bitmap =
+            &rec.pre_tagged_data[rec.pre_tagged_data.len().saturating_sub(bitmap_len)..];
         let fixed_is_null = |id: u16| {
             let bit = (id - 1) as usize;
             null_bitmap

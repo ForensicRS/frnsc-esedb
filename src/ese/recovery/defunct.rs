@@ -185,7 +185,8 @@ mod tst {
     /// reaching the table-value record.
     fn minimal_record_tag_data() -> Vec<u8> {
         let mut data = vec![0x00, 0x00]; // common_key_size = 0
-        data.extend_from_slice(&[0x01, 0x7F, 0x08, 0x00, 0xAB, 0xCD, 0xEF, 0x01]);
+        // The last byte is the null bitmap: every record carries one for its fixed columns.
+        data.extend_from_slice(&[0x01, 0x7F, 0x09, 0x00, 0xAB, 0xCD, 0xEF, 0x01, 0x00]);
         data
     }
 

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (reader compatibility)
 
+- The null bitmap is read from the end of a record's fixed data. It was looked for after the
+  columns the reader knows, so the newer catalog records of Windows 11, with more columns, read as
+  NULL, and their tables were missing.
 - Rows of a table with branch pages come in key order. The walk visited child pages right to
   left.
 - A deleted catalog entry was read as a live one, so a dropped table was listed, and could hide

@@ -64,6 +64,21 @@ fn a_deleted_catalog_entry_is_not_a_table() {
     assert_eq!(db.catalog_incomplete(), None);
 }
 
+/// The null bitmap ends the fixed data, wherever the columns this reader knows of end: newer
+/// catalog records carry fixed columns it does not know.
+#[test]
+fn a_fixed_column_the_schema_does_not_know_does_not_move_the_null_bitmap() {
+    let table = TableBuilder::new(
+        "t",
+        &[(1, ColumnType::Long, "n"), (2, ColumnType::Long, "newer")],
+    )
+    .undeclared(2)
+    .with_row(Record::new().long(1, 7).long(2, -1));
+    let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
+    let row = db.rows("t").unwrap().next().unwrap();
+    assert_eq!(row.get_i64("n"), Some(7));
+}
+
 /// Rows come in key order: the order of the tree's leaves, left to right.
 #[test]
 fn rows_of_a_tree_with_branches_come_in_key_order() {

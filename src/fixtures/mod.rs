@@ -362,6 +362,8 @@ pub struct TableBuilder {
     pub deleted_rows: Vec<Record>,
     /// See [`Self::deep`].
     pub deep: bool,
+    /// See [`Self::undeclared`].
+    pub undeclared: Vec<u16>,
 }
 
 impl TableBuilder {
@@ -394,6 +396,7 @@ impl TableBuilder {
             damaged_rows: 0,
             deleted_rows: Vec::new(),
             deep: false,
+            undeclared: Vec::new(),
         }
     }
 
@@ -403,6 +406,13 @@ impl TableBuilder {
         for col in self.columns.iter_mut().filter(|c| c.id == id) {
             col.size = bytes;
         }
+        self
+    }
+
+    /// Leave column `id` out of the catalog while records still carry it, as a reader that does not
+    /// know a column (a newer `MSysObjects`, say) sees them.
+    pub fn undeclared(mut self, id: u16) -> Self {
+        self.undeclared.push(id);
         self
     }
 
@@ -614,7 +624,11 @@ impl EseDbBuilder {
                 data_page
             };
             catalog_rows.push(catalog_table_row(table_id, fdp_page, &table.name)?);
-            for col in &table.columns {
+            for col in table
+                .columns
+                .iter()
+                .filter(|c| !table.undeclared.contains(&c.id))
+            {
                 catalog_rows.push(catalog_column_row(table_id, col)?);
             }
             if !table.long_values.is_empty() {
