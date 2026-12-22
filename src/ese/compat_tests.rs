@@ -3,7 +3,7 @@
 use crate::ese::column::ColumnType;
 use crate::ese::db::EseDb;
 use crate::ese::header::HeaderRpr;
-use crate::fixtures::{CATALOG_PAGE, EseDbBuilder, PAGE_SIZE, Record, TableBuilder};
+use crate::fixtures::{CATALOG_PAGE, EseDbBuilder, PAGE_SIZE, Record, TableBuilder, shapes};
 
 /// A fixed `Binary` or `Text` column is as wide as the catalog says, and the columns after it
 /// start where it ends (Windows Search keeps FILETIMEs so).
@@ -62,4 +62,19 @@ fn a_deleted_catalog_entry_is_not_a_table() {
     let db = EseDb::from_bytes(builder.build().unwrap()).unwrap();
     assert_eq!(db.table_names(), ["t"]);
     assert_eq!(db.catalog_incomplete(), None);
+}
+
+/// Rows come in key order: the order of the tree's leaves, left to right.
+#[test]
+fn rows_of_a_tree_with_branches_come_in_key_order() {
+    let db = EseDb::from_bytes(shapes::database().unwrap()).unwrap();
+    let values: Vec<_> = db
+        .rows("rows")
+        .unwrap()
+        .map(|r| r.get_bytes("a").unwrap().to_vec())
+        .collect();
+    let expected: Vec<_> = (0..shapes::ROWS)
+        .map(|i| format!("row {i}").into_bytes())
+        .collect();
+    assert_eq!(values, expected);
 }

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (reader compatibility)
 
+- Rows of a table with branch pages come in key order. The walk visited child pages right to
+  left.
 - A deleted catalog entry was read as a live one, so a dropped table was listed, and could hide
   the table of the same name that replaced it.
 - From format revision 0x122 the top four bits of a page's tag count are reserved. They were

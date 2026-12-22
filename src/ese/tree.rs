@@ -144,12 +144,13 @@ impl TreeWalker {
     pub fn push_children(&mut self, tree: &TreePage<'_>) {
         match tree {
             TreePage::Branch(branch) => {
-                for entry in &branch.entries {
+                // The stack pops the last push first: queue the children right to left.
+                for entry in branch.entries.iter().rev() {
                     self.push(entry.child_page_number);
                 }
             }
             TreePage::Root(root) => {
-                for entry in &root.entries {
+                for entry in root.entries.iter().rev() {
                     if let RootEntry::Branch(b) = entry {
                         self.push(b.child_page_number);
                     }
