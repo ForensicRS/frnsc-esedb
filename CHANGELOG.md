@@ -71,9 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Redo of row changes, in memory (`ese::log::replay`, hidden from the docs while it is partial,
   and `examples/replay_logs.rs`): the database reads as the file and the logs together have it,
-  and every row change is listed with its transaction and how that ended. A log set that creates
-  or reshapes pages, or holds a transaction never ended, is refused; the changes are listed
-  anyway. A log record cut off at the very end of the logs ends the replay there.
+  and every row and long-value change is listed with its transaction and how that ended. A log
+  set that creates or reshapes pages, holds a transaction never ended, or is damaged with later
+  logs after the damage, is refused; the changes read up to there are listed anyway. A log record
+  cut off at the very end of the logs ends the replay there. A database shut down cleanly comes
+  back as it is, with the changes its logs still hold listed.
 - `ese::log::survey` and `examples/log_survey.rs`: what a log set holds for a database, and what
   would stop a strict replay of it. Nothing is replayed.
 - `ese::log::stream::RecordStream`: the records of a log set in order, fragmented records put

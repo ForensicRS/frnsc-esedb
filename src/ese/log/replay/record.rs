@@ -11,6 +11,8 @@ const NODE: usize = 44;
 
 /// Page flag of a record that left a version behind, to be undone if never committed.
 const VERSIONED: u8 = 0x01;
+/// Page flag of an operation on a tree's space bookkeeping, not on what the tree stores.
+const SPACE: u8 = 0x08;
 
 /// What was being undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,7 @@ pub(crate) struct RowRecord<'a> {
     pub level: u8,
     pub line: usize,
     pub versioned: bool,
+    pub space: bool,
     /// Names the version the change left, which undoing it asks for.
     pub version: u32,
     /// First page of the tree the node belongs to.
@@ -180,6 +183,7 @@ impl<'a> RowRecord<'a> {
             level: *r.get(28)?,
             line: usize::from(le_u16(r, 29)),
             versioned: r.get(31)? & VERSIONED != 0,
+            space: r.get(31)? & SPACE != 0,
             version: le_u32(r, 32),
             tree: le_u32(r, 36),
             object: le_u32(r, 40),

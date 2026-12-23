@@ -85,6 +85,8 @@ pub struct Change {
     /// The table whose rows or long values the tree holds; `None` for an index or a tree the
     /// catalog on disk does not name.
     pub table: Option<String>,
+    /// The tree is the table's long values, not its rows.
+    pub long_value: bool,
     pub object: u32,
     pub page: u32,
     /// The node's key, empty when neither the record nor the page give it.
@@ -166,12 +168,15 @@ pub struct Report {
     pub skipped: u64,
     /// Numbers of the pages the replay changed, in order.
     pub pages_changed: Vec<u32>,
-    /// Where a record left unfinished ends the newest log.
-    pub torn: Option<Lgpos>,
+    /// Where reading stopped short of the end of the logs: what follows is neither applied nor
+    /// listed.
+    pub cut_off: Option<Lgpos>,
 }
 
-/// The database as the file and `set` together have it. `events` receives every row change in
-/// log order, and how each transaction ended, whether or not the replay succeeds.
+/// The database as the file and `set` together have it. `events` receives every row change the
+/// logs hold in order, and how each transaction ended, whether or not the replay succeeds. A
+/// database shut down cleanly needs no replay: it comes back as it is, and the changes its logs
+/// still hold are listed without being checked against it.
 pub fn replay(
     db: &EseDb,
     set: &EseLogSet,
@@ -192,10 +197,9 @@ pub fn replay(
         sessions: HashMap::new(),
         report: Report::default(),
         failed: None,
+        listing: last == 0,
     };
-    if last != 0 {
-        replay.run(set, first, last);
-    }
+    replay.run(set, first, last);
     replay.finish()
 }
 
@@ -230,6 +234,8 @@ struct Replay<'a, 'e> {
     report: Report,
     /// The first reason not to hand the database back. Changes are still listed after it.
     failed: Option<ReplayError>,
+    /// The database was shut down cleanly: its logs are read to list their changes only.
+    listing: bool,
 }
 
 /// The page `number` of `db`'s file.
@@ -282,6 +288,8 @@ struct Applied {
     key: Vec<u8>,
     before: Option<Vec<u8>>,
     after: Option<Vec<u8>>,
+    /// The deleted data an insert over its key wrote over: needed to undo it, not a change.
+    replaced: Option<Vec<u8>>,
 }
 
 /// Applies `record` to `page`, taking what an undo needs from `saved`.
@@ -342,6 +350,7 @@ fn apply(
                 }
                 Op::FlagInsertReplace { data, .. } => {
                     flags &= !DELETED;
+                    change.replaced = Some(old.clone());
                     value.truncate(at);
                     value.extend_from_slice(data);
                     change.after = Some(data.to_vec());
@@ -518,6 +527,10 @@ fn changes_no_page(kind: u8) -> bool {
 
 impl Replay<'_, '_> {
     fn fail(&mut self, error: ReplayError) {
+        // Nothing is applied while only listing, so what can't be applied doesn't matter.
+        if self.listing && matches!(error, ReplayError::Unsupported { .. }) {
+            return;
+        }
         if self.failed.is_none() {
             // Nothing half applied is kept.
             self.pages.clear();
@@ -537,11 +550,11 @@ impl Replay<'_, '_> {
             Err(error) => return self.fail(ReplayError::Open(error.to_string())),
         };
         let newest = logs.last().map_or(0, |log| log.header().generation);
-        if logs
+        let short = logs
             .first()
             .is_none_or(|log| log.header().generation != first)
-            || newest < last
-        {
+            || newest < last;
+        if short && !self.listing {
             self.fail(ReplayError::MissingRequired(last));
         }
         let signature = self.db.header().database_signature.raw;
@@ -557,12 +570,16 @@ impl Replay<'_, '_> {
             let record = match item {
                 Ok(record) => record,
                 Err(error) => {
-                    // Past what the database requires, a log left unfinished is just its end.
-                    let torn = error.kind == StreamErrorKind::Unfinished
+                    // A record left unfinished ends the logs. So does a damaged segment in
+                    // the newest one, past what the database requires: with later logs
+                    // unread it would leave a hole.
+                    let torn = (error.kind == StreamErrorKind::Unfinished
+                        && error.at.generation >= last)
                         || (error.kind == StreamErrorKind::BadChecksum
-                            && error.at.generation > last);
-                    if torn && error.at.generation >= last {
-                        self.report.torn = Some(error.at);
+                            && error.at.generation > last
+                            && error.at.generation == newest);
+                    if torn || self.listing {
+                        self.report.cut_off = Some(error.at);
                     } else {
                         self.fail(ReplayError::Stream(error));
                     }
@@ -681,6 +698,8 @@ impl Replay<'_, '_> {
         if let Op::UndoInfo { before } = record.op {
             return self.save(session, record.version, Saved::Data(before.to_vec()));
         }
+        // Recovery skips what was logged before the database was attached.
+        let before_attach = at <= self.db.header().attach_position;
         let transaction = (record.level > 0).then(|| {
             let state = self.sessions.entry(session).or_default();
             state.level = state.level.max(record.level);
@@ -692,20 +711,27 @@ impl Replay<'_, '_> {
         });
         let (mut change, mut verified, mut in_file) = (None, false, false);
         let mut rows = true;
-        let loaded = self.failed.is_none();
-        if loaded {
+        let apply_it = self.failed.is_none() && !self.listing && !before_attach;
+        if apply_it {
             match self.page(record.page) {
                 None => self.fail(ReplayError::BadPage {
                     page: record.page,
                     at,
                 }),
-                Some(mut page) => {
+                Some((mut page, held)) => {
                     rows = page.flags() & LEAF != 0 && page.flags() & SPACE_TREE == 0;
                     let dbtime = page.dbtime();
                     if dbtime >= record.dbtime {
                         in_file = true;
                         self.report.skipped += 1;
-                        self.keep(record.page, page);
+                        // A delta can be undone without the page having held its old value.
+                        if matches!(record.op, Op::Delta { .. }) {
+                            self.remember(&record, &Applied::default());
+                        }
+                        // A page only read stays as the file has it.
+                        if held {
+                            self.keep(record.page, page);
+                        }
                     } else if dbtime != record.dbtime_before {
                         self.fail(ReplayError::Mismatch {
                             page: record.page,
@@ -739,22 +765,25 @@ impl Replay<'_, '_> {
         let Some(kind) = change_kind(&record.op) else {
             return;
         };
-        if !rows {
+        if !rows || record.space {
             return;
         }
         let change = change.unwrap_or_else(|| unverified(&record));
+        let tree = Some(record.tree);
         let table = self
             .db
             .catalog()
             .tables
             .iter()
-            .find(|t| t.fdp_page == record.tree || t.lv_fdp_page == Some(record.tree))
-            .map(|t| t.name.clone());
+            .find(|t| Some(t.fdp_page) == tree || t.lv_fdp_page == tree);
+        let long_value = table.is_some_and(|t| t.lv_fdp_page == tree);
+        let table = table.map(|t| t.name.clone());
         (self.events)(Event::Change(Box::new(Change {
             at,
             transaction,
             kind,
             table,
+            long_value,
             object: record.object,
             page: record.page,
             key: change.key,
@@ -776,7 +805,7 @@ impl Replay<'_, '_> {
                 (record.version, applied.before.clone().map(Saved::Data))
             }
             Op::FlagInsertReplace { replaced, .. } => {
-                (replaced, applied.before.clone().map(Saved::Data))
+                (replaced, applied.replaced.clone().map(Saved::Data))
             }
             Op::Delta {
                 offset,
@@ -798,13 +827,13 @@ impl Replay<'_, '_> {
         }
     }
 
-    /// The page as replayed so far, taken out of the store.
-    fn page(&mut self, number: u32) -> Option<EditPage> {
+    /// The page as replayed so far, taken out of the store, and whether it was in it.
+    fn page(&mut self, number: u32) -> Option<(EditPage, bool)> {
         if let Some(page) = self.pages.remove(&number) {
             self.held = self.held.saturating_sub(page.weight());
-            return Some(page);
+            return Some((page, true));
         }
-        load(self.db, number)
+        load(self.db, number).map(|page| (page, false))
     }
 
     fn keep(&mut self, number: u32, page: EditPage) {
@@ -823,7 +852,7 @@ impl Replay<'_, '_> {
             .map(|(&id, _)| id)
             .collect();
         open.sort_unstable();
-        if !open.is_empty() {
+        if !open.is_empty() && !self.listing {
             self.fail(ReplayError::Unfinished);
         }
         for session in open {
@@ -1015,6 +1044,10 @@ pub(crate) mod tst {
 
     /// A table with the rows 1 "one" and 2 "two", its page at `dbtime`, requiring generation 1.
     fn database(dbtime: u64) -> EseDb {
+        database_with(dbtime, |_| {})
+    }
+
+    fn database_with(dbtime: u64, change: impl FnOnce(&mut Vec<u8>)) -> EseDb {
         let table = TableBuilder::new(
             "T",
             &[(1, ColumnType::Long, "Id"), (128, ColumnType::Text, "Name")],
@@ -1030,6 +1063,7 @@ pub(crate) mod tst {
         bytes[300..304].copy_from_slice(&1u32.to_le_bytes());
         let at = (PAGE as usize + 1) * PAGE_SIZE + 8;
         bytes[at..at + 8].copy_from_slice(&dbtime.to_le_bytes());
+        change(&mut bytes);
         EseDb::from_bytes(bytes).unwrap()
     }
 
@@ -1134,6 +1168,7 @@ pub(crate) mod tst {
         let (replayed, report) = result.unwrap();
         assert_eq!(names(&replayed), ["one", "two"]);
         assert_eq!((report.applied, report.skipped), (0, 1));
+        assert!(report.pages_changed.is_empty());
         let changes = changes(&events);
         assert_eq!(changes.len(), 1);
         assert!(changes[0].in_file && !changes[0].verified);
@@ -1246,7 +1281,7 @@ pub(crate) mod tst {
         let (result, _) = run_files("torn", files, &database(5), 1 << 20);
         let (replayed, report) = result.unwrap();
         assert_eq!(names(&replayed), ["one", "two", "three"]);
-        assert!(report.torn.is_some());
+        assert!(report.cut_off.is_some());
     }
 
     #[test]
@@ -1254,5 +1289,185 @@ pub(crate) mod tst {
         let records = [begin(), insert(2, 5, 3, "three"), commit()];
         let (result, _) = run_files("budget", files(&records, 4), &database(5), 100);
         assert_eq!(result.err(), Some(ReplayError::Budget));
+    }
+    /// The key of the node on `line` of the table's page.
+    fn key_of(line: usize) -> Vec<u8> {
+        let db = database(5);
+        let page = super::load(&db, PAGE).unwrap();
+        super::node_key(&page, page.line(line).unwrap()).unwrap()
+    }
+
+    fn split_record() -> Vec<u8> {
+        let mut split = vec![0u8; 102];
+        split[0] = 27;
+        split[3] = DBID;
+        split
+    }
+
+    /// `record` marked as an operation on a tree's space bookkeeping.
+    fn space(mut record: Vec<u8>) -> Vec<u8> {
+        record[31] |= 0x08;
+        record
+    }
+
+    #[test]
+    fn space_operations_are_not_listed_as_rows() {
+        let records = [begin(), space(insert(2, 5, 3, "three")), commit()];
+        let (result, events) = run("space", &records);
+        result.unwrap();
+        assert!(changes(&events).is_empty());
+        // Nor when a refusal leaves the pages unread.
+        let records = [
+            begin(),
+            split_record(),
+            space(insert(2, 5, 3, "three")),
+            commit(),
+        ];
+        let (_, events) = run("space-refused", &records);
+        assert!(changes(&events).is_empty());
+    }
+
+    #[test]
+    fn records_from_before_the_attach_position_are_not_applied() {
+        let db = database_with(5, |bytes| {
+            let at = std::mem::offset_of!(crate::ese::header::HeaderRpr, attach_position);
+            // Byte 0 of sector 9 of generation 1: past every record here.
+            bytes[at..at + 8].copy_from_slice(&[0, 0, 9, 0, 1, 0, 0, 0]);
+        });
+        let records = [begin(), insert(2, 5, 3, "three"), commit()];
+        let (result, events) = run_files("attach", files(&records, 4), &db, 1 << 20);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two"]);
+        assert_eq!((report.applied, report.skipped), (0, 0));
+        let listed = changes(&events);
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].verified && !listed[0].in_file);
+    }
+
+    #[test]
+    fn an_insert_over_a_deleted_key_can_be_rolled_back() {
+        let key = key_of(0);
+        let data = data(1, "uno");
+        let mut body = words(&[key.len(), data.len()]);
+        body.extend_from_slice(&7u32.to_le_bytes());
+        body.extend_from_slice(&key);
+        body.extend(data);
+        let over = row(Rec {
+            kind: 31,
+            before: 6,
+            after: 7,
+            version: 6,
+            body,
+            ..Rec::default()
+        });
+        let records = [
+            begin(),
+            row(Rec {
+                kind: 32,
+                version: 5,
+                ..Rec::default()
+            }),
+            over,
+            undo(0, 7, 6, 1, &key),
+            undo(0, 8, 7, 2, &key),
+            undo(0, 9, 5, 3, &key),
+            rollback(),
+        ];
+        let (result, events) = run("over", &records);
+        assert_eq!(names(&result.unwrap().0), ["one", "two"]);
+        assert_eq!(outcomes(&events), [Outcome::RolledBack]);
+    }
+
+    #[test]
+    fn a_delta_the_file_holds_can_still_be_rolled_back() {
+        let key = key_of(0);
+        let mut body = words(&[key.len(), 0]);
+        body.extend_from_slice(&5i32.to_le_bytes());
+        body.extend(words(&[4]));
+        body.extend_from_slice(&key);
+        let delta = row(Rec {
+            kind: 37,
+            version: 3,
+            body,
+            ..Rec::default()
+        });
+        let records = [begin(), delta, undo(0, 6, 3, 4, &key), rollback()];
+        let (result, _) = run_files("delta", files(&records, 4), &database(6), 1 << 20);
+        let (_, report) = result.unwrap();
+        assert_eq!((report.applied, report.skipped), (1, 1));
+    }
+
+    #[test]
+    fn damage_with_logs_after_it_refuses() {
+        // Each of these fills most of a log's one segment; they are another database's.
+        let filler = || {
+            let mut body = words(&[1, 0, 3000]);
+            body.resize(6 + 3001, 0);
+            row(Rec {
+                dbid: DBID + 1,
+                body,
+                ..Rec::default()
+            })
+        };
+        let records = [filler(), filler(), filler()];
+        let mut logs = files(&records, 1);
+        assert_eq!(logs.len(), 3);
+        logs[1][4096 + 100] ^= 1;
+        let (result, _) = run_files("damage", logs, &database(5), 1 << 20);
+        assert!(matches!(result.err(), Some(ReplayError::Stream(_))));
+    }
+
+    #[test]
+    fn a_clean_database_has_its_logs_listed_and_nothing_applied() {
+        let db = database_with(5, |bytes| bytes[296..304].fill(0));
+        let records = [begin(), insert(2, 5, 3, "three"), commit()];
+        let (result, events) = run_files("clean", files(&records, 4), &db, 1 << 20);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two"]);
+        assert_eq!(report.applied, 0);
+        assert_eq!(changes(&events).len(), 1);
+        assert!(!changes(&events)[0].verified);
+        assert_eq!(outcomes(&events), [Outcome::Committed]);
+    }
+
+    #[test]
+    fn long_value_changes_are_told_from_row_changes() {
+        let table = TableBuilder::new("T", &[(1, ColumnType::Long, "Id")])
+            .with_rows([Record::new().long(1, 1)])
+            .long_value(1, &[b"chunk"]);
+        let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+        bytes[24..52].copy_from_slice(&SIGNATURE);
+        bytes[296..300].copy_from_slice(&1u32.to_le_bytes());
+        bytes[300..304].copy_from_slice(&1u32.to_le_bytes());
+        let db = EseDb::from_bytes(bytes).unwrap();
+        let def = db.catalog().table("T").unwrap();
+        let in_tree = |tree: u32| {
+            let mut record = split_free(tree);
+            record[36..40].copy_from_slice(&tree.to_le_bytes());
+            record
+        };
+        let records = [
+            begin(),
+            split_record(),
+            in_tree(def.fdp_page),
+            in_tree(def.lv_fdp_page.unwrap()),
+            commit(),
+        ];
+        let (_, events) = run_files("lv", files(&records, 4), &db, 1 << 20);
+        assert_eq!(
+            changes(&events)
+                .iter()
+                .map(|c| (c.table.as_deref(), c.long_value))
+                .collect::<Vec<_>>(),
+            [(Some("T"), false), (Some("T"), true)]
+        );
+    }
+
+    fn split_free(page: u32) -> Vec<u8> {
+        row(Rec {
+            page,
+            body: vec![0; 6],
+            ..Rec::default()
+        })
     }
 }
