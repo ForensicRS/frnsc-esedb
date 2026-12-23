@@ -17,6 +17,9 @@ use crate::ese::header::Header;
 use crate::ese::page::Page;
 
 /// Which of the two files.
+/// Page flag bits that count writes to disk: two copies with the same content need not agree.
+const FLUSH_COUNT: u32 = 0x18000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     A,
@@ -111,7 +114,10 @@ fn compare_page(
     if dbtimes.0 != dbtimes.1 {
         found.push(Difference::Dbtime(number, dbtimes.0, dbtimes.1));
     }
-    let flags = (a.header.page_flags, b.header.page_flags);
+    let flags = (
+        a.header.page_flags & !FLUSH_COUNT,
+        b.header.page_flags & !FLUSH_COUNT,
+    );
     if flags.0 != flags.1 {
         found.push(Difference::Flags(number, flags.0, flags.1));
     }
@@ -259,6 +265,16 @@ mod tests {
             compare(&a, &b).unwrap(),
             [Difference::Flags(FIRST_TABLE_PAGE, flags, flags ^ 0x40)]
         );
+    }
+
+    #[test]
+    fn the_count_of_flushes_is_not_a_difference() {
+        let a = database();
+        let mut b = a.clone();
+        // Bits 15 and 16 cycle every time the page is written to disk.
+        b[start(FIRST_TABLE_PAGE) + 37] ^= 0x80;
+        b[start(FIRST_TABLE_PAGE) + 38] ^= 0x01;
+        assert_eq!(compare(&a, &b).unwrap(), []);
     }
 
     #[test]
