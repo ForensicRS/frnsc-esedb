@@ -1,18 +1,450 @@
 //! What each scenario does to its databases. Data comes from fixed rules, so two runs do the
 //! same operations.
+//!
+//! Every scenario first creates its schema and shuts the engine down cleanly, so that recovery
+//! starts from a known state. It then works in two rounds, with a pause between them where a
+//! live copy takes the database, and leaves the engine running.
 
-use crate::jet::Engine;
+use windows_sys::Win32::Storage::Jet as j;
 
-pub const NAMES: &[&str] = &["probe"];
+use crate::jet::{Engine, Table};
+
+pub const NAMES: &[&str] = &[
+    "rows",
+    "values",
+    "structure",
+    "open",
+    "two",
+    "space",
+    "longlog",
+    "large",
+];
+
+/// Bytes that do not compress, from a fixed rule.
+fn noise(seed: u32, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as u8
+        })
+        .collect()
+}
+
+fn text(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Calls `each` for `range`, committing every `batch` items.
+fn batched(engine: &Engine, range: std::ops::Range<u32>, batch: u32, mut each: impl FnMut(u32)) {
+    engine.begin();
+    for (done, i) in range.enumerate() {
+        each(i);
+        if (done as u32 + 1) % batch == 0 {
+            engine.commit();
+            engine.begin();
+        }
+    }
+    engine.commit();
+}
+
+/// Visits every row, committing every `batch` rows.
+fn each_row(engine: &Engine, table: &Table, batch: u32, mut each: impl FnMut(u32)) {
+    engine.begin();
+    let mut more = table.first();
+    let mut index = 0;
+    while more {
+        each(index);
+        index += 1;
+        if index % batch == 0 {
+            engine.commit();
+            engine.begin();
+        }
+        more = table.step(1);
+    }
+    engine.commit();
+}
+
+/// The columns of the plain table.
+#[derive(Clone, Copy)]
+struct Plain {
+    id: u32,
+    name: u32,
+    number: u32,
+    hits: u32,
+    total: u32,
+}
+
+fn create_plain(engine: &Engine, database: u32, name: &str) -> Plain {
+    let table = engine.create_table(database, name);
+    let fixed = j::JET_bitColumnFixed;
+    let escrow = fixed | j::JET_bitColumnEscrowUpdate;
+    let plain = Plain {
+        id: table.add_column("id", j::JET_coltypLong, fixed, None),
+        hits: table.add_column("hits", j::JET_coltypLong, escrow, Some(&[0; 4])),
+        total: table.add_column("total", j::JET_coltypLongLong, escrow, Some(&[0; 8])),
+        number: table.add_column("number", j::JET_coltypLongLong, fixed, None),
+        name: table.add_column("name", j::JET_coltypText, 0, None),
+    };
+    table.add_index("pk", &["+id"], true, true);
+    // A table with an open cursor cannot be dropped.
+    table.close();
+    plain
+}
+
+fn insert_plain(table: &Table, c: Plain, i: u32) {
+    table.insert();
+    table.set(c.id, &i.to_le_bytes());
+    table.set(c.number, &(u64::from(i) * 1_000_003).to_le_bytes());
+    table.set(
+        c.name,
+        &text(&format!("row {i} {}", "x".repeat(i as usize % 40))),
+    );
+    table.save();
+}
+
+/// Inserts, replacements, in-place changes, deletions and escrow updates.
+fn plain_work(engine: &Engine, database: u32, name: &str, c: Plain, round: u32) {
+    let table = engine.open_table(database, name);
+    let first = 200 + (round - 1) * 100;
+    batched(engine, first..first + 100, 20, |i| {
+        insert_plain(&table, c, i)
+    });
+    each_row(engine, &table, 25, |i| match (i + round) % 9 {
+        // A longer value: the row is replaced.
+        0 => {
+            table.replace();
+            table.set(
+                c.name,
+                &text(&format!("renamed in round {round}: {}", "y".repeat(60))),
+            );
+            table.save();
+        }
+        // A few bytes of a fixed column: the engine logs only the difference.
+        1 => {
+            table.replace();
+            table.set(c.number, &u64::from(i + round).to_le_bytes());
+            table.save();
+        }
+        2 => table.delete(),
+        3 => table.escrow(c.hits, &1i32.to_le_bytes()),
+        4 => table.escrow(c.total, &(1i64 << 33).to_le_bytes()),
+        _ => {}
+    });
+}
+
+fn rows(dir: &str, page_size: u32, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, page_size);
+    let database = engine.create_database(&path);
+    let columns = create_plain(&engine, database, "rows");
+    let table = engine.open_table(database, "rows");
+    batched(&engine, 0..200, 50, |i| insert_plain(&table, columns, i));
+    engine.close();
+
+    let engine = Engine::start(dir, page_size);
+    let database = engine.open_database(&path);
+    plain_work(&engine, database, "rows", columns, 1);
+    pause();
+    plain_work(&engine, database, "rows", columns, 2);
+    engine
+}
+
+#[derive(Clone, Copy)]
+struct Wide {
+    id: u32,
+    text: u32,
+    blob: u32,
+    many: u32,
+    bytes: u32,
+}
+
+fn create_wide(engine: &Engine, database: u32) -> Wide {
+    let table = engine.create_table(database, "wide");
+    let tagged = j::JET_bitColumnTagged;
+    let wide = Wide {
+        id: table.add_column("id", j::JET_coltypLong, j::JET_bitColumnFixed, None),
+        bytes: table.add_column("bytes", j::JET_coltypBinary, 0, None),
+        text: table.add_column("text", j::JET_coltypLongText, tagged, None),
+        blob: table.add_column("blob", j::JET_coltypLongBinary, tagged, None),
+        many: table.add_column(
+            "many",
+            j::JET_coltypLong,
+            tagged | j::JET_bitColumnMultiValued,
+            None,
+        ),
+    };
+    table.add_index("pk", &["+id"], true, true);
+    wide
+}
+
+fn insert_wide(table: &Table, c: Wide, i: u32) {
+    table.insert();
+    table.set(c.id, &i.to_le_bytes());
+    table.set(c.bytes, &noise(i, i as usize % 200));
+    table.set(c.text, &text(&"compressible ".repeat(1 + i as usize % 30)));
+    let blob = match i % 4 {
+        0 => noise(i, 100),
+        1 => noise(i, 3_000),
+        2 => noise(i, 40_000),
+        _ => b"abc".repeat(5_000),
+    };
+    let grbit = if i % 4 == 1 {
+        j::JET_bitSetSeparateLV
+    } else {
+        0
+    };
+    table.set_at(c.blob, &blob, 1, grbit);
+    for value in 0..i % 5 {
+        table.set_at(c.many, &value.to_le_bytes(), 0, 0);
+    }
+    table.save();
+}
+
+fn wide_work(engine: &Engine, database: u32, c: Wide, round: u32) {
+    let table = engine.open_table(database, "wide");
+    let first = 40 * round;
+    batched(engine, first..first + 40, 8, |i| insert_wide(&table, c, i));
+    each_row(engine, &table, 8, |i| {
+        let kind = (i + round) % 7;
+        if kind == 2 {
+            table.delete();
+            return;
+        }
+        if kind > 4 {
+            return;
+        }
+        table.replace();
+        match kind {
+            0 => table.set_at(c.blob, &noise(i + round, 700), 1, j::JET_bitSetAppendLV),
+            1 => table.overwrite(c.blob, &noise(round, 16), 10),
+            3 => table.set_at(c.blob, &noise(i + 9, 9_000), 1, 0),
+            _ => table.set_at(c.many, &(100 + round).to_le_bytes(), 0, 0),
+        }
+        table.save();
+    });
+}
+
+fn values(dir: &str, page_size: u32, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, page_size);
+    let database = engine.create_database(&path);
+    let columns = create_wide(&engine, database);
+    let table = engine.open_table(database, "wide");
+    batched(&engine, 0..40, 8, |i| insert_wide(&table, columns, i));
+    engine.close();
+
+    let engine = Engine::start(dir, page_size);
+    let database = engine.open_database(&path);
+    wide_work(&engine, database, columns, 1);
+    pause();
+    wide_work(&engine, database, columns, 2);
+    engine
+}
+
+#[derive(Clone, Copy)]
+struct Indexed {
+    id: u32,
+    name: u32,
+    number: u32,
+}
+
+fn insert_indexed(table: &Table, c: Indexed, i: u32) {
+    // Scattered over the key space, so that pages split in the middle as well as at the end.
+    let id = i.wrapping_mul(7_919) % 100_003;
+    table.insert();
+    table.set(c.id, &id.to_le_bytes());
+    table.set(c.number, &i.to_le_bytes());
+    table.set(
+        c.name,
+        &text(&format!(
+            "{:08x} {}",
+            id.wrapping_mul(2_654_435_761),
+            "n".repeat(60)
+        )),
+    );
+    table.save();
+}
+
+/// Splits, merges, secondary indexes, and tables and indexes made while logging.
+fn structure(dir: &str, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, 4096);
+    let database = engine.create_database(&path);
+    let table = engine.create_table(database, "indexed");
+    let fixed = j::JET_bitColumnFixed;
+    let c = Indexed {
+        id: table.add_column("id", j::JET_coltypLong, fixed, None),
+        number: table.add_column("number", j::JET_coltypLong, fixed, None),
+        name: table.add_column("name", j::JET_coltypText, 0, None),
+    };
+    table.add_index("pk", &["+id"], true, true);
+    table.add_index("by_name", &["+name"], false, false);
+    batched(&engine, 0..2_000, 200, |i| insert_indexed(&table, c, i));
+    engine.close();
+
+    let engine = Engine::start(dir, 4096);
+    let database = engine.open_database(&path);
+    let table = engine.open_table(database, "indexed");
+    batched(&engine, 2_000..12_000, 200, |i| {
+        insert_indexed(&table, c, i)
+    });
+    // Whole runs of neighbouring keys go, so that pages empty and merge.
+    each_row(&engine, &table, 200, |i| {
+        if (i / 500) % 3 != 0 {
+            table.delete();
+        }
+    });
+    let late = create_plain(&engine, database, "made_later");
+    let made = engine.open_table(database, "made_later");
+    batched(&engine, 0..500, 100, |i| insert_plain(&made, late, i));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    pause();
+    table.add_index("by_number", &["-number"], true, false);
+    batched(&engine, 12_000..15_000, 200, |i| {
+        insert_indexed(&table, c, i)
+    });
+    each_row(&engine, &made, 100, |i| {
+        if i < 400 {
+            made.delete();
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    engine
+}
+
+/// A committed transaction, a rolled back one, and one still open when the engine is left.
+fn open(dir: &str, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, 4096);
+    let database = engine.create_database(&path);
+    let c = create_plain(&engine, database, "rows");
+    create_plain(&engine, database, "other");
+    let table = engine.open_table(database, "rows");
+    batched(&engine, 0..200, 50, |i| insert_plain(&table, c, i));
+    engine.close();
+
+    let engine = Engine::start(dir, 4096);
+    let database = engine.open_database(&path);
+    let table = engine.open_table(database, "rows");
+    plain_work(&engine, database, "rows", c, 1);
+
+    engine.begin();
+    for i in 1_000..1_400 {
+        insert_plain(&table, c, i);
+    }
+    let mut more = table.first();
+    while more {
+        table.delete();
+        more = table.step(5);
+    }
+    engine.rollback();
+    pause();
+
+    // Left open: the second session's commit writes these records out without ending them.
+    engine.begin();
+    for i in 2_000..2_300 {
+        insert_plain(&table, c, i);
+    }
+    let mut more = table.first();
+    while more {
+        table.replace();
+        table.set(c.name, &text("never committed"));
+        table.save();
+        more = table.step(7);
+    }
+    let second = engine.session();
+    let same = second.open_database(&path);
+    let other = second.open_table(same, "other");
+    batched(&second, 0..50, 10, |i| insert_plain(&other, c, i));
+    // Neither the open transaction nor the cursors are ever closed.
+    std::mem::forget(second);
+    engine
+}
+
+/// Two databases in one log set, the second created after logging started.
+fn two(dir: &str, pause: &mut dyn FnMut()) -> Engine {
+    let first = format!("{dir}db.edb");
+    let engine = Engine::start(dir, 4096);
+    let database = engine.create_database(&first);
+    let c = create_plain(&engine, database, "rows");
+    let table = engine.open_table(database, "rows");
+    batched(&engine, 0..200, 50, |i| insert_plain(&table, c, i));
+    engine.close();
+
+    let engine = Engine::start(dir, 4096);
+    let database = engine.open_database(&first);
+    plain_work(&engine, database, "rows", c, 1);
+    let second = engine.create_database(&format!("{dir}db2.edb"));
+    let other = create_plain(&engine, second, "rows");
+    let table = engine.open_table(second, "rows");
+    batched(&engine, 0..300, 50, |i| insert_plain(&table, other, i));
+    pause();
+    plain_work(&engine, database, "rows", c, 2);
+    plain_work(&engine, second, "rows", other, 2);
+    engine
+}
+
+/// Growth, dropped tables whose space is used again, and a shrink.
+fn space(dir: &str, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, 4096);
+    let database = engine.create_database(&path);
+    create_plain(&engine, database, "rows");
+    engine.close();
+
+    let engine = Engine::start(dir, 4096);
+    let database = engine.open_database(&path);
+    for round in 0..4 {
+        let name = format!("temporary{round}");
+        let c = create_plain(&engine, database, &name);
+        let table = engine.open_table(database, &name);
+        batched(&engine, 0..1_500, 100, |i| insert_plain(&table, c, i));
+        table.close();
+        if round % 2 == 0 {
+            // Every cursor on a table has to be closed before it can be dropped.
+            engine.delete_table(database, &name);
+        }
+        if round == 1 {
+            pause();
+        }
+    }
+    engine.resize(database, 2_000);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    engine
+}
+
+/// Enough work for several log generations.
+fn longlog(dir: &str, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, 4096);
+    let database = engine.create_database(&path);
+    let c = create_wide(&engine, database);
+    engine.close();
+
+    let engine = Engine::start(dir, 4096);
+    let database = engine.open_database(&path);
+    let table = engine.open_table(database, "wide");
+    batched(&engine, 0..400, 10, |i| insert_wide(&table, c, i));
+    pause();
+    batched(&engine, 400..800, 10, |i| insert_wide(&table, c, i));
+    engine
+}
 
 /// Runs `name` in `dir` and hands back the engine still running, or `None` for an unknown name.
-pub fn run(name: &str, dir: &str) -> Option<Engine> {
-    match name {
-        "probe" => {
-            let engine = Engine::start(dir, 4096);
-            engine.create_database(&format!("{dir}db.edb"));
-            Some(engine)
-        }
-        _ => None,
-    }
+pub fn run(name: &str, dir: &str, pause: &mut dyn FnMut()) -> Option<Engine> {
+    Some(match name {
+        "rows" => rows(dir, 4096, pause),
+        "values" => values(dir, 4096, pause),
+        "structure" => structure(dir, pause),
+        "open" => open(dir, pause),
+        "two" => two(dir, pause),
+        "space" => space(dir, pause),
+        "longlog" => longlog(dir, pause),
+        // Large pages keep their tag flags in the data.
+        "large" => values(dir, 32_768, pause),
+        _ => return None,
+    })
 }

@@ -37,12 +37,27 @@ pub struct Engine {
     session: j::JET_SESID,
 }
 
+fn begin_session(instance: j::JET_INSTANCE) -> j::JET_SESID {
+    let mut session: j::JET_SESID = 0 as _;
+    // SAFETY: out pointer; no user or password.
+    check(
+        unsafe { j::JetBeginSessionW(instance, &mut session, null(), null()) },
+        "JetBeginSession",
+    );
+    session
+}
+
 impl Engine {
     /// Starts an instance that keeps logs, checkpoint and temporary files in `dir`, which ends
     /// with a backslash. 1 MiB logs, no circular logging, and a checkpoint deep enough that the
     /// pages a scenario changes stay in the logs only.
     pub fn start(dir: &str, page_size: u32) -> Self {
-        parameter(null_mut(), j::JET_paramDatabasePageSize, page_size as usize, None);
+        parameter(
+            null_mut(),
+            j::JET_paramDatabasePageSize,
+            page_size as usize,
+            None,
+        );
         let mut instance: j::JET_INSTANCE = 0 as _;
         let name = wide("esegen");
         // SAFETY: out pointer and terminated strings.
@@ -50,23 +65,37 @@ impl Engine {
             unsafe { j::JetCreateInstance2W(&mut instance, name.as_ptr(), name.as_ptr(), 0) },
             "JetCreateInstance",
         );
-        for id in [j::JET_paramSystemPath, j::JET_paramLogFilePath, j::JET_paramTempPath] {
+        for id in [
+            j::JET_paramSystemPath,
+            j::JET_paramLogFilePath,
+            j::JET_paramTempPath,
+        ] {
             parameter(&mut instance, id, 0, Some(dir));
         }
         parameter(&mut instance, j::JET_paramBaseName, 0, Some("edb"));
         parameter(&mut instance, j::JET_paramLogFileSize, 1024, None);
         parameter(&mut instance, j::JET_paramCircularLog, 0, None);
-        parameter(&mut instance, j::JET_paramCheckpointDepthMax, 256 << 20, None);
+        parameter(
+            &mut instance,
+            j::JET_paramCheckpointDepthMax,
+            256 << 20,
+            None,
+        );
         parameter(&mut instance, j::JET_paramMaxVerPages, 4096, None);
         // SAFETY: the instance just created.
         check(unsafe { j::JetInit(&mut instance) }, "JetInit");
-        let mut session: j::JET_SESID = 0 as _;
-        // SAFETY: out pointer; no user or password.
-        check(
-            unsafe { j::JetBeginSessionW(instance, &mut session, null(), null()) },
-            "JetBeginSession",
-        );
-        Self { instance, session }
+        Self {
+            instance,
+            session: begin_session(instance),
+        }
+    }
+
+    /// A second session on the same instance, with transactions of its own.
+    pub fn session(&self) -> Engine {
+        Engine {
+            instance: self.instance,
+            session: begin_session(self.instance),
+        }
     }
 
     pub fn create_database(&self, path: &str) -> u32 {
@@ -93,7 +122,10 @@ impl Engine {
         let mut id = 0;
         // SAFETY: terminated path and out pointer.
         unsafe {
-            check(j::JetAttachDatabaseW(self.session, path.as_ptr(), 0), "JetAttachDatabase");
+            check(
+                j::JetAttachDatabaseW(self.session, path.as_ptr(), 0),
+                "JetAttachDatabase",
+            );
             check(
                 j::JetOpenDatabaseW(self.session, path.as_ptr(), null(), &mut id, 0),
                 "JetOpenDatabase",
@@ -113,6 +145,35 @@ impl Engine {
         Table { engine: self, id }
     }
 
+    pub fn open_table(&self, database: u32, name: &str) -> Table<'_> {
+        let name = wide(name);
+        let mut id: JET_TABLEID = 0 as _;
+        // SAFETY: terminated name and out pointer; no parameters.
+        check(
+            unsafe {
+                j::JetOpenTableW(
+                    self.session,
+                    database,
+                    name.as_ptr(),
+                    null(),
+                    0,
+                    j::JET_bitTableUpdatable,
+                    &mut id,
+                )
+            },
+            "JetOpenTable",
+        );
+        Table { engine: self, id }
+    }
+
+    /// Adds `pages` to the end of the database, then gives back what is free there.
+    pub fn resize(&self, database: u32, pages: u32) {
+        let mut actual = 0;
+        // SAFETY: out pointer. Shrinking is refused by some builds, which only warns.
+        let err = unsafe { j::JetResizeDatabase(self.session, database, pages, &mut actual, 0) };
+        eprintln!("resize to {pages} pages: {err}, now {actual}");
+    }
+
     pub fn delete_table(&self, database: u32, name: &str) {
         let name = wide(name);
         // SAFETY: terminated name.
@@ -124,12 +185,18 @@ impl Engine {
 
     pub fn begin(&self) {
         // SAFETY: a live session.
-        check(unsafe { j::JetBeginTransaction(self.session) }, "JetBeginTransaction");
+        check(
+            unsafe { j::JetBeginTransaction(self.session) },
+            "JetBeginTransaction",
+        );
     }
 
     pub fn commit(&self) {
         // SAFETY: a live session in a transaction.
-        check(unsafe { j::JetCommitTransaction(self.session, 0) }, "JetCommitTransaction");
+        check(
+            unsafe { j::JetCommitTransaction(self.session, 0) },
+            "JetCommitTransaction",
+        );
     }
 
     pub fn rollback(&self) {
@@ -142,7 +209,10 @@ impl Engine {
         // SAFETY: the session and instance this value owns.
         unsafe {
             check(j::JetEndSession(self.session, 0), "JetEndSession");
-            check(j::JetTerm2(self.instance, j::JET_bitTermComplete), "JetTerm");
+            check(
+                j::JetTerm2(self.instance, j::JET_bitTermComplete),
+                "JetTerm",
+            );
         }
     }
 }
@@ -153,7 +223,16 @@ pub struct Table<'a> {
 }
 
 impl Table<'_> {
-    pub fn add_column(&self, name: &str, coltyp: u32, grbit: u32, default: Option<i32>) -> u32 {
+    /// Closes the cursor. Ending the session closes those left open.
+    pub fn close(self) {
+        // SAFETY: the cursor this value owns.
+        check(
+            unsafe { j::JetCloseTable(self.engine.session, self.id) },
+            "JetCloseTable",
+        );
+    }
+
+    pub fn add_column(&self, name: &str, coltyp: u32, grbit: u32, default: Option<&[u8]>) -> u32 {
         let name = wide(name);
         let definition = j::JET_COLUMNDEF {
             cbStruct: size_of::<j::JET_COLUMNDEF>() as u32,
@@ -167,10 +246,9 @@ impl Table<'_> {
             cbMax: 0,
             grbit,
         };
-        let value = default.map(i32::to_le_bytes);
-        let (value, len) = value
-            .as_ref()
-            .map_or((null(), 0), |v| (v.as_ptr().cast::<c_void>(), 4));
+        let (value, len) = default.map_or((null(), 0), |v| {
+            (v.as_ptr().cast::<c_void>(), v.len() as u32)
+        });
         let mut id = 0;
         // SAFETY: the definition and default live for the call.
         check(
@@ -195,7 +273,13 @@ impl Table<'_> {
         let name = wide(name);
         let mut key: Vec<u16> = columns.iter().flat_map(|c| wide(c)).collect();
         key.push(0);
-        let grbit = u32::from(primary) | (u32::from(unique) << 1);
+        let mut grbit = 0;
+        if primary {
+            grbit |= j::JET_bitIndexPrimary;
+        }
+        if unique {
+            grbit |= j::JET_bitIndexUnique;
+        }
         // SAFETY: `key` ends with two terminators, as the call requires.
         check(
             unsafe {
@@ -291,19 +375,23 @@ impl Table<'_> {
 
     pub fn delete(&self) {
         // SAFETY: a cursor on a row.
-        check(unsafe { j::JetDelete(self.engine.session, self.id) }, "JetDelete");
+        check(
+            unsafe { j::JetDelete(self.engine.session, self.id) },
+            "JetDelete",
+        );
     }
 
-    pub fn escrow(&self, column: u32, delta: i32) {
-        // SAFETY: four bytes in, none asked back.
+    /// Adds `delta`, of the column's width, to an escrow column.
+    pub fn escrow(&self, column: u32, delta: &[u8]) {
+        // SAFETY: `delta` in, nothing asked back.
         check(
             unsafe {
                 j::JetEscrowUpdate(
                     self.engine.session,
                     self.id,
                     column,
-                    delta.to_le_bytes().as_ptr().cast(),
-                    4,
+                    delta.as_ptr().cast(),
+                    delta.len() as u32,
                     null_mut(),
                     0,
                     null_mut(),

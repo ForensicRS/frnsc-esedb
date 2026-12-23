@@ -15,13 +15,18 @@ fn main() {
         usage();
     }
     let dir = format!("{}\\", dir.trim_end_matches('\\'));
-    let Some(engine) = scenarios::run(scenario, &dir) else {
+    let hold = end == "hold";
+    // The host answers with a line once it has taken its copy.
+    let mut pause = || {
+        if hold {
+            println!("ready");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+    };
+    let Some(engine) = scenarios::run(scenario, &dir, &mut pause) else {
         usage();
     };
-    if end == "hold" {
-        println!("ready");
-        let _ = std::io::stdin().read_line(&mut String::new());
-    }
+    pause();
     // Leaving without closing the engine: what it has not written stays in the logs.
     std::mem::forget(engine);
     std::process::exit(0);
@@ -29,7 +34,10 @@ fn main() {
 
 #[cfg(windows)]
 fn usage() -> ! {
-    eprintln!("usage: esegen <{}> <directory> --end crash|hold", scenarios::NAMES.join("|"));
+    eprintln!(
+        "usage: esegen <{}> <directory> --end crash|hold",
+        scenarios::NAMES.join("|")
+    );
     std::process::exit(2);
 }
 
