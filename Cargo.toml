@@ -10,7 +10,7 @@ repository = "https://github.com/ForensicRS/frnsc-esedb"
 keywords = ["forensic", "ese", "esedb", "srum", "windows"]
 categories = ["parsing"]
 readme = "README.md"
-exclude = ["artifacts/*", "docs/*"]
+exclude = ["artifacts/*", "docs/*", "harness/*"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
