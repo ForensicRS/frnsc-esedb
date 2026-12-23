@@ -18,6 +18,8 @@ pub const NAMES: &[&str] = &[
     "space",
     "longlog",
     "large",
+    "inplace",
+    "inplace-large",
 ];
 
 /// Bytes that do not compress, from a fixed rule.
@@ -434,6 +436,128 @@ fn longlog(dir: &str, pause: &mut dyn FnMut()) -> Engine {
     engine
 }
 
+/// Row changes that need no new page: what a replay of row records alone can do. Each operation
+/// on the plain table is written to `ops.txt`, to hold a list of changes against.
+///
+/// The base leaves room on the pages and then fills more than a log with another database, so
+/// that recovery starts after everything that built the schema.
+fn inplace(dir: &str, page_size: u32, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, page_size);
+    let database = engine.create_database(&path);
+    let c = create_plain(&engine, database, "rows");
+    let table = engine.open_table(database, "rows");
+    batched(&engine, 0..200, 50, |i| insert_plain(&table, c, i));
+    each_row(&engine, &table, 50, |i| {
+        if i % 4 == 3 {
+            table.delete();
+        }
+    });
+    let w = create_wide(&engine, database);
+    let long = engine.open_table(database, "wide");
+    batched(&engine, 0..12, 4, |i| insert_wide(&long, w, i));
+    let fill_path = format!("{dir}fill.edb");
+    let fill = engine.create_database(&fill_path);
+    let f = create_wide(&engine, fill);
+    let filler = engine.open_table(fill, "wide");
+    batched(&engine, 0..200, 10, |i| insert_wide(&filler, f, i));
+    filler.close();
+    engine.detach(fill, &fill_path);
+    engine.close();
+    let _ = std::fs::remove_file(&fill_path);
+
+    let engine = Engine::start(dir, page_size);
+    let database = engine.open_database(&path);
+    let mut ops = String::new();
+    inplace_round(&engine, database, c, w, 1, &mut ops);
+    pause();
+    inplace_round(&engine, database, c, w, 2, &mut ops);
+    if let Err(error) = std::fs::write(format!("{dir}ops.txt"), ops) {
+        eprintln!("ops.txt: {error}");
+        std::process::exit(1);
+    }
+    engine
+}
+
+fn inplace_round(engine: &Engine, database: u32, c: Plain, w: Wide, round: u32, ops: &mut String) {
+    let table = engine.open_table(database, "rows");
+    let first = 200 + (round - 1) * 6;
+    batched(engine, first..first + 6, 3, |i| {
+        insert_plain(&table, c, i);
+        ops.push_str(&format!("insert {i}\n"));
+    });
+    each_row(engine, &table, 10, |index| {
+        let row = table.number(c.id);
+        match (index + round * 7) % 31 {
+            0 => {
+                table.replace();
+                table.set(c.name, &text(&format!("renamed {round}")));
+                table.save();
+                ops.push_str(&format!("replace {row}\n"));
+            }
+            1 => {
+                table.replace();
+                table.set(c.number, &u64::from(index + round).to_le_bytes());
+                table.save();
+                ops.push_str(&format!("replace {row}\n"));
+            }
+            2 => {
+                table.delete();
+                ops.push_str(&format!("delete {row}\n"));
+            }
+            3 => {
+                table.escrow(c.hits, &1i32.to_le_bytes());
+                ops.push_str(&format!("escrow {row}\n"));
+            }
+            4 => {
+                table.escrow(c.total, &(1i64 << 33).to_le_bytes());
+                ops.push_str(&format!("escrow {row}\n"));
+            }
+            _ => {}
+        }
+    });
+
+    // The same row changed several times: only a list of changes keeps the values between.
+    for step in 0..3 {
+        engine.begin();
+        table.first();
+        table.replace();
+        table.set(c.number, &u64::from(round * 100 + step).to_le_bytes());
+        table.save();
+        engine.commit();
+        ops.push_str("replace 0\n");
+    }
+
+    // Undone before it commits: it never happened to the database.
+    engine.begin();
+    let gone = 900 + round;
+    insert_plain(&table, c, gone);
+    table.first();
+    table.replace();
+    table.set(c.name, &text("rolled back"));
+    table.save();
+    table.step(1);
+    table.delete();
+    table.step(1);
+    table.escrow(c.hits, &5i32.to_le_bytes());
+    engine.rollback();
+    ops.push_str(&format!("rollback insert {gone}\n"));
+    table.close();
+
+    let long = engine.open_table(database, "wide");
+    engine.begin();
+    long.first();
+    long.replace();
+    long.overwrite(w.blob, &noise(round, 8), 4);
+    long.save();
+    long.step(1);
+    long.replace();
+    long.set_at(w.blob, &noise(round, 40), 1, j::JET_bitSetAppendLV);
+    long.save();
+    engine.commit();
+    long.close();
+}
+
 /// Runs `name` in `dir` and hands back the engine still running, or `None` for an unknown name.
 pub fn run(name: &str, dir: &str, pause: &mut dyn FnMut()) -> Option<Engine> {
     Some(match name {
@@ -446,6 +570,8 @@ pub fn run(name: &str, dir: &str, pause: &mut dyn FnMut()) -> Option<Engine> {
         "longlog" => longlog(dir, pause),
         // Large pages keep their tag flags in the data.
         "large" => values(dir, 32_768, pause),
+        "inplace" => inplace(dir, 4096, pause),
+        "inplace-large" => inplace(dir, 32_768, pause),
         _ => return None,
     })
 }

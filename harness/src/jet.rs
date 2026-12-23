@@ -174,6 +174,22 @@ impl Engine {
         eprintln!("resize to {pages} pages: {err}, now {actual}");
     }
 
+    /// Takes the database out of the instance, so that recovery no longer asks for it.
+    pub fn detach(&self, database: u32, path: &str) {
+        let path = wide(path);
+        // SAFETY: an open database of this session, and its terminated path.
+        unsafe {
+            check(
+                j::JetCloseDatabase(self.session, database, 0),
+                "JetCloseDatabase",
+            );
+            check(
+                j::JetDetachDatabaseW(self.session, path.as_ptr()),
+                "JetDetachDatabase",
+            );
+        }
+    }
+
     pub fn delete_table(&self, database: u32, name: &str) {
         let name = wide(name);
         // SAFETY: terminated name.
@@ -400,6 +416,27 @@ impl Table<'_> {
             },
             "JetEscrowUpdate",
         );
+    }
+
+    /// A four-byte column of the current row.
+    pub fn number(&self, column: u32) -> u32 {
+        let mut value = [0u8; 4];
+        let mut actual = 0u32;
+        // SAFETY: the buffer is as long as the size given, and `actual` outlives the call.
+        let err = unsafe {
+            j::JetRetrieveColumn(
+                self.engine.session,
+                self.id,
+                column,
+                value.as_mut_ptr().cast(),
+                value.len() as u32,
+                &mut actual,
+                0,
+                null_mut(),
+            )
+        };
+        check(err, "JetRetrieveColumn");
+        u32::from_le_bytes(value)
     }
 
     /// Moves the cursor; `false` past either end.
