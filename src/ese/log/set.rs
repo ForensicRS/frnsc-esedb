@@ -122,6 +122,10 @@ fn strip_log_role(stem: &str) -> Option<NameShape> {
             if gen_part.chars().all(|c| c.is_ascii_hexdigit()) {
                 if let Ok(generation) = u32::from_str_radix(gen_part, 16) {
                     if base_part.is_empty() {
+                        // `edb00001` is eight hex digits, but it is `edb` and five.
+                        if hex_len == 8 {
+                            continue;
+                        }
                         // A bare hex-shaped stem (e.g. "AAAAA.log") is
                         // ambiguous between "archived generation with an
                         // empty base" and "a current log literally named
@@ -564,6 +568,13 @@ mod tst {
         assert!(matches!(temp.role, LogFileRole::Temp));
         assert_eq!(temp.base, "SRU");
 
+        // `edb` is made of hex digits, so the whole name of its archived logs is too.
+        for (stem, generation) in [("edb00001", 1), ("edb0000A", 10), ("edb00100000", 0x100000)] {
+            let shape = strip_log_role(stem).unwrap();
+            assert_eq!(shape.base, "edb", "{stem}");
+            assert_eq!(shape.role, LogFileRole::Archived, "{stem}");
+            assert_eq!(shape.generation_from_name, Some(generation), "{stem}");
+        }
         assert!(strip_log_role("AAAAA").is_none()); // bare 5-hex, empty base
         assert!(strip_log_role("").is_none());
 

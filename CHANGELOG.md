@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The archived logs of a log set called `edb` (`edb00001.log`, …) were not found, since the
+  whole name reads as hex digits: only the current log was seen.
 - Only the first database of a log's attachment list was found.
 - `AttachInfo::lgpos_attach` was read from an earlier field of the log's parameters, not from the
   attach position.
