@@ -1,6 +1,8 @@
 //! Lists where two copies of a database differ, page by page.
 //!
 //!     cargo run --release --example compare_pages -- <a.edb> <b.edb>
+//!
+//! Exits 0 when the pages are equal, 1 when they differ.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +17,8 @@ fn kind(difference: &Difference) -> &'static str {
         Difference::Tag(..) => "tag",
         Difference::Links(_) => "neighbours",
         Difference::Dbtime(..) => "dbtime",
+        Difference::Flags(..) => "page flags",
+        Difference::Owner(..) => "owning tree",
     }
 }
 
@@ -36,6 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for difference in differences.iter().take(50) {
         println!("{difference:?}");
+    }
+    if !differences.is_empty() {
+        std::process::exit(1);
     }
     Ok(())
 }

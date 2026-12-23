@@ -1,10 +1,13 @@
 //! Where two copies of a database differ, page by page: how a replay is held against what
 //! Windows' own recovery makes of the same files. Hidden from docs, not part of the stable API.
 //!
-//! Pages are equal when they hold the same tags in the same order, with the same flags and
-//! bytes, the same neighbours and the same dbtime. Where the values sit within the page, the
-//! free space and the checksum are not compared: two engines applying the same change need not
-//! agree on them.
+//! Pages are equal when they have the same page flags, owning tree, neighbours and dbtime, and
+//! hold the same tags in the same order with the same flags and bytes. Where the values sit
+//! within the page, the free space and the checksum are not compared: two engines applying the
+//! same change need not agree on them.
+//!
+//! Only pages are compared. The database header and its copy are not: whether the file says it
+//! was shut down cleanly, and at which log positions, has to be checked apart.
 
 use std::borrow::Cow;
 
@@ -35,6 +38,10 @@ pub enum Difference {
     Links(u32),
     /// The dbtime in each file.
     Dbtime(u32, u64, u64),
+    /// The page flags in each file: root, leaf, index, long values, space tree and the rest.
+    Flags(u32, u32, u32),
+    /// The id of the tree that owns the page, in each file.
+    Owner(u32, u32, u32),
 }
 
 /// Every difference between two database files, in page order. Pages are numbered from 1.
@@ -103,6 +110,14 @@ fn compare_page(
     );
     if dbtimes.0 != dbtimes.1 {
         found.push(Difference::Dbtime(number, dbtimes.0, dbtimes.1));
+    }
+    let flags = (a.header.page_flags, b.header.page_flags);
+    if flags.0 != flags.1 {
+        found.push(Difference::Flags(number, flags.0, flags.1));
+    }
+    let owners = (a.header.father_data_page_id, b.header.father_data_page_id);
+    if owners.0 != owners.1 {
+        found.push(Difference::Owner(number, owners.0, owners.1));
     }
     let links = |p: &Page| (p.header.previous_page_number, p.header.next_page_number);
     if links(&a) != links(&b) {
@@ -216,6 +231,33 @@ mod tests {
         assert_eq!(
             compare(&a, &b).unwrap(),
             [Difference::Links(FIRST_TABLE_PAGE)]
+        );
+    }
+
+    #[test]
+    fn a_page_of_another_tree_is_reported() {
+        let a = database();
+        let mut b = a.clone();
+        // The id of the tree that owns the page, at offset 24 of its header.
+        let at = start(FIRST_TABLE_PAGE) + 24;
+        let owner = page(&a, FIRST_TABLE_PAGE).header.father_data_page_id;
+        b[at..at + 4].copy_from_slice(&(owner + 1).to_le_bytes());
+        assert_eq!(
+            compare(&a, &b).unwrap(),
+            [Difference::Owner(FIRST_TABLE_PAGE, owner, owner + 1)]
+        );
+    }
+
+    #[test]
+    fn changed_page_flags_are_reported() {
+        let a = database();
+        let mut b = a.clone();
+        // Bit 6 of the page flags says the page belongs to an index.
+        b[start(FIRST_TABLE_PAGE) + 36] ^= 0x40;
+        let flags = page(&a, FIRST_TABLE_PAGE).header.page_flags;
+        assert_eq!(
+            compare(&a, &b).unwrap(),
+            [Difference::Flags(FIRST_TABLE_PAGE, flags, flags ^ 0x40)]
         );
     }
 

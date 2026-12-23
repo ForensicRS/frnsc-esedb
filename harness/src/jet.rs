@@ -166,10 +166,10 @@ impl Engine {
         Table { engine: self, id }
     }
 
-    /// Adds `pages` to the end of the database, then gives back what is free there.
+    /// Sets the size of the database to `pages`.
     pub fn resize(&self, database: u32, pages: u32) {
         let mut actual = 0;
-        // SAFETY: out pointer. Shrinking is refused by some builds, which only warns.
+        // SAFETY: out pointer. The result is only printed: a database left at its old size is still a scenario.
         let err = unsafe { j::JetResizeDatabase(self.session, database, pages, &mut actual, 0) };
         eprintln!("resize to {pages} pages: {err}, now {actual}");
     }

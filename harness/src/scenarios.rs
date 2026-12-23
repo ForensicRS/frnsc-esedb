@@ -387,7 +387,7 @@ fn two(dir: &str, pause: &mut dyn FnMut()) -> Engine {
     engine
 }
 
-/// Growth, dropped tables whose space is used again, and a shrink.
+/// Growth, and dropped tables whose space is used again.
 fn space(dir: &str, pause: &mut dyn FnMut()) -> Engine {
     let path = format!("{dir}db.edb");
     let engine = Engine::start(dir, 4096);
@@ -411,6 +411,7 @@ fn space(dir: &str, pause: &mut dyn FnMut()) -> Engine {
             pause();
         }
     }
+    // Makes the file longer than its tables need.
     engine.resize(database, 2_000);
     std::thread::sleep(std::time::Duration::from_secs(3));
     engine
