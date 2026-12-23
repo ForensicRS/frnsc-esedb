@@ -41,6 +41,7 @@ pub mod sector;
 pub mod segment;
 pub mod set;
 pub mod stream;
+pub mod survey;
 
 use std::path::Path;
 

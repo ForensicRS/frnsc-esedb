@@ -112,6 +112,13 @@ impl EseDb {
         self.reader.as_ref()
     }
 
+    /// The dbtime a page was last written with, or `None` if the file has no such page.
+    pub(crate) fn page_dbtime(&self, pgno: u32) -> Option<u64> {
+        let offset = self.header.page_to_file_offset(u64::from(pgno)).ok()?;
+        let head = self.reader.read_page(offset as usize, 16).ok()?;
+        Some(u64::from_le_bytes(*head.get(8..)?.first_chunk()?))
+    }
+
     /// Names of all user tables found in the catalog.
     pub fn table_names(&self) -> Vec<&str> {
         self.catalog

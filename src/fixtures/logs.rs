@@ -18,6 +18,8 @@ pub struct LogBuilder {
     /// Data segments, every file's in order.
     segments: Vec<Vec<u8>>,
     used: usize,
+    /// The database every header says it has attached.
+    attached: Option<(u8, [u8; 28])>,
 }
 
 impl LogBuilder {
@@ -27,7 +29,14 @@ impl LogBuilder {
             data_sectors,
             segments: Vec::new(),
             used: SECTOR,
+            attached: None,
         }
+    }
+
+    /// Say in every header that the database with `signature` is attached as `dbid`.
+    pub fn attach(&mut self, dbid: u8, signature: [u8; 28]) -> &mut Self {
+        self.attached = Some((dbid, signature));
+        self
     }
 
     fn room(&self) -> usize {
@@ -87,7 +96,7 @@ impl LogBuilder {
             .chunks(usize::from(self.data_sectors).max(1))
             .zip(self.first_generation..)
             .map(|(segments, generation)| {
-                let mut file = header(generation, self.data_sectors);
+                let mut file = header(generation, self.data_sectors, self.attached);
                 for (segment, sector) in segments.iter().zip(1u16..) {
                     let mut segment = segment.clone();
                     seal(&mut segment, generation, sector);
@@ -100,7 +109,24 @@ impl LogBuilder {
     }
 }
 
-fn header(generation: u32, data_sectors: u16) -> Vec<u8> {
+/// Where the first `ATTACHINFO` record goes: past the two path fields of the parameters.
+const ATTACH_AT: usize = 600;
+
+fn attach(header: &mut [u8], dbid: u8, signature: [u8; 28]) {
+    let record = &mut header[ATTACH_AT..];
+    // The position the reader gates on, then the fields counted back from the signature at 67.
+    for at in [0, 67 - 16] {
+        record[at + 2..at + 4].copy_from_slice(&1u16.to_le_bytes());
+        record[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+    }
+    record[67 - 36] = dbid;
+    record[67..95].copy_from_slice(&signature);
+    for (unit, at) in "C:\\db.edb".encode_utf16().zip((95..).step_by(2)) {
+        record[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+}
+
+fn header(generation: u32, data_sectors: u16, attached: Option<(u8, [u8; 28])>) -> Vec<u8> {
     let mut h = vec![0u8; SECTOR];
     h[4..8].copy_from_slice(&generation.to_le_bytes());
     h[8..10].copy_from_slice(&(SECTOR as u16).to_le_bytes());
@@ -109,6 +135,9 @@ fn header(generation: u32, data_sectors: u16) -> Vec<u8> {
     h[14..16].copy_from_slice(&4096u16.to_le_bytes());
     h[32..36].copy_from_slice(&8u32.to_le_bytes());
     h[44..48].copy_from_slice(&0x5eed_u32.to_le_bytes());
+    if let Some((dbid, signature)) = attached {
+        attach(&mut h, dbid, signature);
+    }
     let sum = log_file_header_checksum(&h, SECTOR as u16).unwrap_or_default();
     h[..4].copy_from_slice(&sum.to_le_bytes());
     h

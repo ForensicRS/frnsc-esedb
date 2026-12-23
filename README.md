@@ -14,6 +14,8 @@ Implements [`forensic-rs`](https://github.com/ForensicRS/forensic-rs)'s `Forensi
 
 Beyond the database file itself, `frnsc_esedb::ese::log` parses the surrounding **file set** — transaction logs (`.log`/`.jrs`), the checkpoint (`.chk`), and the flush map (`.jfm`) — and aggregates them into a log-set integrity report (`EseLogSet::report()`): which generations are present, whether the database needs log replay, and any anomalies found, each paired with the benign explanation an examiner should rule out first. `frnsc_esedb::ese::recovery` recovers rows absent from ordinary iteration — rows still addressable via a page's tag array but marked deleted, and candidates carved from a live page's unallocated slack — each citing the exact bytes it came from, and can group a table's live and recovered rows into a per-key history (`EseDb::row_history`) or export recovered rows to an opt-in JSONL sidecar. See `docs/internals.md` §11 and `examples/log_set.rs`/`examples/recover_rows.rs`/`examples/row_history.rs`.
 
+The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed against a database (`ese::log::survey`): what record types they hold and whether a strict replay could apply them. Logs are not replayed yet. See `examples/log_survey.rs`.
+
 ## Installation
 
 The library is not yet published to crates.io. Add it as a git dependency in your `Cargo.toml`:
