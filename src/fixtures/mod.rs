@@ -33,6 +33,7 @@
 //! crate agrees with Microsoft; only a real sample can do that, which is why the fixture-gated
 //! tests over `artifacts/` stay exactly where they are.
 
+pub mod logs;
 pub mod shapes;
 pub mod srum;
 pub mod ual;

@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decompressed values instead of each having their own.
 ### Added
 
+- `ese::log::stream::RecordStream`: the records of a log set in order, fragmented records put
+  back together, stopping with its position at the first damaged segment or missing generation.
 - `ese::log::segment`: the checksum of a log segment, so damage in a log is detected.
 - `AttachInfo::dbid`, the id log records call a database by.
 - `ese::log::record`: the length and name of every transaction log record type, and the page a

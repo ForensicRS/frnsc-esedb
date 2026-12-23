@@ -44,3 +44,10 @@ path = "fuzz_targets/ese_log.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ese_log_records"
+path = "fuzz_targets/ese_log_records.rs"
+test = false
+doc = false
+bench = false
