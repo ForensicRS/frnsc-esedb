@@ -1,6 +1,8 @@
 pub mod catalog;
 pub mod checksum;
 pub mod column;
+#[doc(hidden)]
+pub mod compare;
 #[cfg(test)]
 mod compat_tests;
 pub mod compression;
