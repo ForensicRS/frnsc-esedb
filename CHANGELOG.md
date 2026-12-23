@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Fixed
+
+- `AttachInfo::lgpos_attach` was read from an earlier field of the log's parameters, not from the
+  attach position.
+
 ### Fixed (reader compatibility)
 
 - Entries flagged deleted in a long-value tree are no longer read. What an update or a delete
@@ -61,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decompressed values instead of each having their own.
 ### Added
 
+- `ese::log::segment`: the checksum of a log segment, so damage in a log is detected.
+- `AttachInfo::dbid`, the id log records call a database by.
 - `ese::log::record`: the length and name of every transaction log record type, and the page a
   node record changes.
 - Compressed values are decompressed (`ese::compression::decompress`): XPRESS (Plain LZ77,

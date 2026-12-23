@@ -55,8 +55,7 @@ pub struct LogSector<'a> {
     pub self_position: Lgpos,
     /// The sector's recorded time, decoded from `+0x10`.
     pub timestamp: LogTimestamp,
-    /// The stored checksum at `+0x00`. The algorithm that produces it is
-    /// **not** known -- see [`LogSector::checksum_status`].
+    /// The low half of the stored checksum at `+0x00` (see [`super::segment`]).
     pub stored_checksum: u32,
     pub unknown_04: u16,
     pub unknown_06: u16,
@@ -102,9 +101,8 @@ impl<'a> LogSector<'a> {
         }
     }
 
-    /// Always `NotVerified` -- no verified checksum algorithm exists for a
-    /// log data sector (the stored `u32` at `+0x00` is confirmed not to be a
-    /// XOR-fold of the sector). Never claim `Match`/`Mismatch` here.
+    /// Always `NotVerified`: this verdict carries 32-bit values and a segment's checksum is 64
+    /// bits. [`super::segment::segment_checksum_ok`] verifies it.
     pub fn checksum_status(&self) -> ChecksumVerdict {
         ChecksumVerdict::NotVerified {
             reason: NotVerifiedReason::AlgorithmUnknown,

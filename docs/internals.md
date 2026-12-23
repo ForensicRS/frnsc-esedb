@@ -787,12 +787,20 @@ non-`Invalid`, `LOGTIME` — accepting `Unset` was verified to manufacture a
 spurious second attachment out of ordinary zero-padding), and UTF-16LE path
 shape before accepting it.
 
+An `ATTACHINFO` record (`ATTACHINFO` in Microsoft's `log.hxx`), counted back from its database
+signature: `dbid` at -36, flags, name length, `dbtime`, last object id, maximum size,
+`lgposAttach` at -16 and `lgposConsistent` at -8. The `Lgpos` 67 bytes before the signature, which
+the scan uses as a plausibility gate, is an earlier field and not the attach position.
+
 ### 11.5 Checksums
 
 Both algorithms below are verified byte-exactly against every log/checkpoint
 file in `artifacts/sru/`. Anything without a verified algorithm — a `.jfm`
-header, a log data sector's own stored checksum — reports
-`ChecksumVerdict::NotVerified`, never a guessed `Match`.
+header — reports `ChecksumVerdict::NotVerified`, never a guessed `Match`.
+
+A log data segment carries the database page checksum: an ECC and XOR over its 32-bit words,
+keyed by its sector number (`ese::log::segment`, ported from Microsoft's source and verified on
+real SRUM, UAL and WebCache logs). `LogSector::checksum_status` does not use it yet.
 
 ```
 log_file_header_checksum = 0x89abcdef ^ xor32_le(sector0[4..cbSec])
@@ -908,8 +916,7 @@ a wrong delta produces a page that still validates and still decodes rows,
 silently wrong, with no independent ground truth in this crate's fixtures to
 check against) — and, for the same reason, log-borne row recovery, which
 would need the identical capability; the `.jfm` page-flush-state bitmap
-(layout undetermined); the log data-sector checksum (confirmed not a
-XOR-fold); and log replay itself (an analyst wants to know *that* and
+(layout undetermined); and log replay itself (an analyst wants to know *that* and
 *which* generations are required, via
 `Header::requires_log_replay`/`EseLogSet::missing_generations`, not to have
 this crate mutate the evidence's logical state).

@@ -65,6 +65,8 @@ impl AttachScanContext {
 /// One attached-database record found in the `ATTACHINFO` array.
 #[derive(Debug)]
 pub struct AttachInfo {
+    /// The id the log's records call this database by.
+    pub dbid: u8,
     /// The LGPOS recorded at the point this database was attached.
     pub lgpos_attach: Lgpos,
     /// Verified byte-identical to the attached database's own header
@@ -215,11 +217,16 @@ fn try_attach_at(block: &[u8], i: usize, ctx: &AttachScanContext) -> Option<(Att
     let (path, path_len) = decode_utf16_path(&block[path_start..])?;
 
     let raw: [u8; 0x3B] = block.get(i + 8..i + 8 + 0x3B)?.try_into().ok()?;
+    // `ATTACHINFO` (`dev/ese/src/inc/log.hxx`) counted back from its signature: the dbid at
+    // -36 and `le_lgposAttach` at -16. The position gated on above is an earlier field.
+    let dbid = *block.get(sig_start.checked_sub(36)?)?;
+    let attached_at = Lgpos::from_buff(block.get(sig_start - 16..sig_start - 8)?).ok()?;
 
     let consumed = ATTACH_PATH_OFFSET + path_len;
     Some((
         AttachInfo {
-            lgpos_attach,
+            dbid,
+            lgpos_attach: attached_at,
             database_signature: signature,
             database_path: path,
             raw,
@@ -289,9 +296,15 @@ mod tst {
 
     fn build_attach_record(lgpos: Lgpos, sig_raw: [u8; 28], path: &str) -> Vec<u8> {
         let mut rec = vec![0u8; ATTACH_PATH_OFFSET];
-        rec[0..2].copy_from_slice(&lgpos.byte.to_le_bytes());
-        rec[2..4].copy_from_slice(&lgpos.sector.to_le_bytes());
-        rec[4..8].copy_from_slice(&lgpos.generation.to_le_bytes());
+        // The candidate anchor the scan looks for, then the ATTACHINFO fields, placed back
+        // from the signature: dbid at -36 and `le_lgposAttach` at -16.
+        for at in [0, ATTACH_SIGNATURE_OFFSET - 16] {
+            rec[at..at + 2].copy_from_slice(&lgpos.byte.to_le_bytes());
+            rec[at + 2..at + 4].copy_from_slice(&lgpos.sector.to_le_bytes());
+            rec[at + 4..at + 8].copy_from_slice(&lgpos.generation.to_le_bytes());
+        }
+        rec[0..2].copy_from_slice(&0u16.to_le_bytes());
+        rec[ATTACH_SIGNATURE_OFFSET - 36] = 1;
         rec[ATTACH_SIGNATURE_OFFSET..ATTACH_SIGNATURE_OFFSET + 28].copy_from_slice(&sig_raw);
         rec.extend_from_slice(&utf16le(path));
         rec
@@ -334,6 +347,7 @@ mod tst {
         assert_eq!(params.attachments.len(), 1);
         let a = &params.attachments[0];
         assert_eq!(a.lgpos_attach, lgpos);
+        assert_eq!(a.dbid, 1);
         assert_eq!(a.database_path, "C:\\Windows\\system32\\SRU\\SRUDB.dat");
     }
 

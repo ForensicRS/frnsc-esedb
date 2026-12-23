@@ -26,9 +26,6 @@
 //!   only the header; the bitmap's layout is not determined, and its only
 //!   consumer -- deciding which pages need log replay -- is itself out of
 //!   scope (see above).
-//! - **The log data-sector checksum algorithm.** Confirmed *not* a XOR-fold
-//!   like the header/checkpoint checksums; [`sector::LogSector::checksum_status`]
-//!   always returns `NotVerified`, never a guessed `Match`.
 //! - **Log replay.** An analyst wants to know *that* replay is needed and
 //!   *which* generations are required (`Header::requires_log_replay`,
 //!   `EseLogSet::missing_generations`) -- not to have this crate mutate the
@@ -41,6 +38,7 @@ pub mod params;
 pub mod record;
 pub mod report;
 pub mod sector;
+pub mod segment;
 pub mod set;
 
 use std::path::Path;
