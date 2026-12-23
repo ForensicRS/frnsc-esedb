@@ -18,6 +18,7 @@
 //! }
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -44,7 +45,7 @@ use crate::ese::{
 /// `Catalog` are plain data, and `lv_cache` is an `RwLock`, so `EseDb` gets
 /// this for free.
 pub struct EseDb {
-    reader: Box<dyn PageReader>,
+    reader: Arc<dyn PageReader>,
     pub(crate) header: Header,
     pub(crate) catalog: Catalog,
     /// Long-value B-trees, memoized per LV root page. Without this, every
@@ -81,6 +82,11 @@ impl EseDb {
     /// struct without reading the whole file) and the catalog, then wrap
     /// them with the given page reader.
     pub(crate) fn from_reader(reader: Box<dyn PageReader>) -> ForensicResult<Self> {
+        Self::from_shared(Arc::from(reader))
+    }
+
+    /// [`Self::from_reader`] over a reader that another database may also be reading.
+    pub(crate) fn from_shared(reader: Arc<dyn PageReader>) -> ForensicResult<Self> {
         let header = {
             let buf = reader.read_page(0, 4096.min(reader.total_size()))?;
             Header::from_buff(&buf)?
@@ -112,11 +118,24 @@ impl EseDb {
         self.reader.as_ref()
     }
 
+    /// The reader itself, for a database built over this one's pages.
+    pub(crate) fn shared_reader(&self) -> Arc<dyn PageReader> {
+        Arc::clone(&self.reader)
+    }
+
     /// The dbtime a page was last written with, or `None` if the file has no such page.
     pub(crate) fn page_dbtime(&self, pgno: u32) -> Option<u64> {
         let offset = self.header.page_to_file_offset(u64::from(pgno)).ok()?;
         let head = self.reader.read_page(offset as usize, 16).ok()?;
         Some(u64::from_le_bytes(*head.get(8..)?.first_chunk()?))
+    }
+
+    /// Page `number` as this database reads it. For comparing a replayed database with another.
+    #[doc(hidden)]
+    pub fn page_bytes(&self, number: u32) -> ForensicResult<Cow<'_, [u8]>> {
+        let offset = self.header.page_to_file_offset(u64::from(number))?;
+        self.reader
+            .read_page(offset as usize, self.header.page_size as usize)
     }
 
     /// Names of all user tables found in the catalog.
