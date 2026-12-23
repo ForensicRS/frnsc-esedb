@@ -63,8 +63,11 @@ impl Survey {
             let missing = (min..=max).find(|g| self.generations.binary_search(g).is_err());
             refusals.extend(missing.map(Refusal::MissingRequired));
             let broke = self.end.is_some_and(|end| {
-                !matches!(end.kind, StreamErrorKind::MissingGeneration(_))
-                    && end.at.generation <= max
+                // A record cut off by the end of the logs never reached any page.
+                !matches!(
+                    end.kind,
+                    StreamErrorKind::MissingGeneration(_) | StreamErrorKind::Unfinished
+                ) && end.at.generation <= max
             });
             if broke {
                 refusals.push(Refusal::StreamBrokeInRequired);
@@ -85,7 +88,7 @@ enum PageState {
 }
 
 /// The pages a record that changes several names, besides being of which database.
-fn moved_pages(record: &[u8]) -> Option<(u8, Vec<u32>)> {
+pub(super) fn moved_pages(record: &[u8]) -> Option<(u8, Vec<u32>)> {
     let at: &[usize] = match *record.first()? {
         // CreateMultipleExtentFDP: the parent's number is kept in the new tree, its page is not
         // changed; the same for the two that follow.
@@ -118,7 +121,7 @@ fn moved_pages(record: &[u8]) -> Option<(u8, Vec<u32>)> {
 
 /// Keeps `current`, the id of the database with `signature`, up to date with a record that
 /// attaches or detaches one.
-fn follow_attachment(record: &[u8], signature: &[u8; 28], current: &mut Option<u8>) {
+pub(super) fn follow_attachment(record: &[u8], signature: &[u8; 28], current: &mut Option<u8>) {
     let signature_at = match record.first() {
         // CreateDB, AttachDB
         Some(14) => Some(12),
@@ -320,6 +323,23 @@ mod tst {
     fn run(name: &str, dbtime: u64, records: &[Vec<u8>]) -> Survey {
         let logs = set(name, files(SIGNATURE, records, 4));
         survey(&database(dbtime, (1, 1)), &logs.0).unwrap()
+    }
+
+    #[test]
+    fn a_record_left_unfinished_at_the_end_of_the_logs_is_not_a_refusal() {
+        let records = [record(29, PAGE, 5, 6), vec![5u8, 0, 0, 0], {
+            let mut long = record(29, PAGE, 6, 7);
+            // Insert: a suffix longer than the one log holds.
+            long[44..46].copy_from_slice(&5000u16.to_le_bytes());
+            long.resize(44 + 6 + 5000, 0);
+            long
+        }];
+        let mut files = files(SIGNATURE, &records, 1);
+        files.truncate(1);
+        let logs = set("unfinished", files);
+        let survey = survey(&database(5, (1, 1)), &logs.0).unwrap();
+        assert!(survey.end.is_some());
+        assert_eq!(survey.strict_refusals(), []);
     }
 
     #[test]

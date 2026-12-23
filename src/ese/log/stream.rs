@@ -46,6 +46,8 @@ pub enum StreamErrorKind {
     Length(LenError),
     /// A fragmented record whose pieces don't fit together.
     Fragment,
+    /// The logs end inside a record, as a crash leaves them.
+    Unfinished,
 }
 
 /// Where the reading stopped, and why.
@@ -316,7 +318,7 @@ impl RecordStream {
                 return match self.partial.take() {
                     Some(partial) => Err(StreamError {
                         at: partial.at,
-                        kind: StreamErrorKind::Fragment,
+                        kind: StreamErrorKind::Unfinished,
                     }),
                     None => Ok(None),
                 };
@@ -539,7 +541,7 @@ mod tst {
         files.truncate(1);
         let (records, error) = split(files);
         assert_eq!(records, [r(10)]);
-        assert_eq!(error.unwrap().kind, StreamErrorKind::Fragment);
+        assert_eq!(error.unwrap().kind, StreamErrorKind::Unfinished);
     }
 
     #[test]
