@@ -38,6 +38,7 @@ pub mod checkpoint;
 pub mod flushmap;
 pub mod header;
 pub mod params;
+pub mod record;
 pub mod report;
 pub mod sector;
 pub mod set;

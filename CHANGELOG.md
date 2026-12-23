@@ -61,6 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decompressed values instead of each having their own.
 ### Added
 
+- `ese::log::record`: the length and name of every transaction log record type, and the page a
+  node record changes.
 - Compressed values are decompressed (`ese::compression::decompress`): XPRESS (Plain LZ77,
   `[MS-XCA]`) and the two 7-bit schemes, for inline values and for long-value chunks, each only
   when the result is exactly the size it should be. They used to come back as raw bytes. The 7-bit
