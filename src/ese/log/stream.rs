@@ -470,6 +470,38 @@ mod tst {
         assert_eq!(split(files).1.unwrap().kind, StreamErrorKind::WrongLog);
     }
 
+    /// Every log of the sets named in `ESE_LOG_DIRS` (colon-separated) must frame to its end:
+    /// a wrong record length shows up as a bad length or a fragment out of place. Synthetic logs
+    /// can't show this, being written with the same lengths they are read with.
+    #[test]
+    #[ignore = "needs real logs, which are not committed"]
+    fn real_logs_frame_to_their_end() {
+        let dirs = std::env::var("ESE_LOG_DIRS").expect("ESE_LOG_DIRS");
+        let (mut records, mut bad) = (0u64, Vec::new());
+        for dir in dirs.split(':') {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let path = file.unwrap().path();
+                if path.extension().is_none_or(|e| e != "log") {
+                    continue;
+                }
+                let Ok(log) = LogFile::open(&path) else {
+                    continue;
+                };
+                for item in RecordStream::new(vec![log]) {
+                    match item {
+                        Ok(_) => records += 1,
+                        // A fragment left open by the end of a file goes on in the next one.
+                        Err(e) if e.kind == StreamErrorKind::Fragment => {}
+                        Err(e) => bad.push((path.clone(), e)),
+                    }
+                }
+            }
+        }
+        println!("{records} records, {} files stopped", bad.len());
+        assert!(records > 0);
+        assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(10)]);
+    }
+
     #[test]
     fn a_legacy_log_is_refused() {
         let mut files = build(1, 4, &[r(10)]);
