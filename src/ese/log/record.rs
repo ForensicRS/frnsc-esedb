@@ -14,7 +14,7 @@ pub enum LenError {
     Truncated,
     /// Not a record type.
     UnknownType(u8),
-    /// A backup or obsolete type this reader does not measure.
+    /// An obsolete type, which has no length.
     Unsupported(u8),
     /// Longer than [`MAX_RECORD_LEN`].
     TooLong(usize),
@@ -62,6 +62,9 @@ fn shape(kind: u8) -> Option<(usize, &'static [Field])> {
         15 => (75, &[U16(72)]),
         16 => (7, &[U16(4)]),
         22 | 61 => (5, &[U16(3)]),
+        19 | 20 | 45 | 59 => (3, &[U16(1)]),
+        46 => (5, &[U16(3)]),
+        60 => (35, &[U16(33)]),
         27 => (102, &[U16(96), U16(98), U16(100)]),
         62 => (110, &[U16(96), U16(98), U16(100), U32(106)]),
         28 => (88, &[U16(86)]),
@@ -343,6 +346,12 @@ mod tst {
             (14, &[(40, 20)], &[], 63),
             (15, &[(72, 20)], &[], 95),
             (16, &[(4, 20)], &[], 27),
+            (19, &[(1, 9)], &[], 12),
+            (20, &[(1, 9)], &[], 12),
+            (45, &[(1, 9)], &[], 12),
+            (46, &[(3, 9)], &[], 14),
+            (59, &[(1, 9)], &[], 12),
+            (60, &[(33, 9)], &[], 44),
             (21, &[], &[], 4),
             (22, &[(3, 7)], &[], 12),
             (61, &[(3, 7)], &[], 12),
@@ -400,7 +409,7 @@ mod tst {
                 type_name(kind)
             );
         }
-        for kind in [19, 20, 40, 41, 42, 43, 44, 45, 46, 47, 56, 59, 60] {
+        for kind in [40, 41, 42, 43, 44, 47, 56] {
             assert_eq!(record_len(&[kind]), Err(LenError::Unsupported(kind)));
         }
         // A created database carries its version after the path when flagged.

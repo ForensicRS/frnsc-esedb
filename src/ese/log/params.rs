@@ -31,6 +31,11 @@ const ATTACH_SIGNATURE_OFFSET: usize = 0x43;
 /// Offset, relative to the start of one `ATTACHINFO` record, of the
 /// NUL-terminated UTF-16LE database path.
 const ATTACH_PATH_OFFSET: usize = 0x5F;
+/// Bytes of an `ATTACHINFO` record before its signature, and before its names.
+const ATTACH_BEFORE_SIGNATURE: usize = 36;
+const ATTACH_FIXED_LEN: usize = ATTACH_BEFORE_SIGNATURE + Signature::SIZE;
+/// Records read from one list: a dbid is a byte.
+const MAX_ATTACHMENTS: usize = 256;
 
 /// Bounds used to sanity-check a candidate `ATTACHINFO`'s embedded `Lgpos`
 /// during the scan. Pass generous/maximal values (see
@@ -155,7 +160,29 @@ fn scan_attachments(
                     region_offset: block_region_offset + i,
                     ..attach
                 });
-                i += consumed;
+                // The others of the list follow it, whatever lies before their signature.
+                let mut record = i + ATTACH_SIGNATURE_OFFSET - ATTACH_BEFORE_SIGNATURE;
+                let mut end = i + consumed;
+                while results.len() < MAX_ATTACHMENTS {
+                    let Some(names) = block.get(record + 2..record + 4) else {
+                        break;
+                    };
+                    record +=
+                        ATTACH_FIXED_LEN + usize::from(u16::from_le_bytes([names[0], names[1]]));
+                    if block.get(record).is_none_or(|&dbid| dbid == 0) {
+                        break;
+                    }
+                    let sig_start = record + ATTACH_BEFORE_SIGNATURE;
+                    let Some((attach, path_len)) = attach_at(block, sig_start) else {
+                        break;
+                    };
+                    results.push(AttachInfo {
+                        region_offset: block_region_offset + sig_start - ATTACH_SIGNATURE_OFFSET,
+                        ..attach
+                    });
+                    end = end.max(sig_start + Signature::SIZE + path_len);
+                }
+                i = end;
             }
             None => {
                 i += 1;
@@ -182,9 +209,14 @@ fn try_attach_at(block: &[u8], i: usize, ctx: &AttachScanContext) -> Option<(Att
         return None;
     }
 
-    // Gate 2: room for the signature (ATTACH_SIGNATURE_OFFSET + SIZE ==
-    // ATTACH_PATH_OFFSET by construction, so this also bounds the path start).
-    let sig_start = i + ATTACH_SIGNATURE_OFFSET;
+    let (attach, path_len) = attach_at(block, i + ATTACH_SIGNATURE_OFFSET)?;
+    Some((attach, ATTACH_PATH_OFFSET + path_len))
+}
+
+/// The record whose database signature starts at `sig_start`, and the bytes its path takes.
+fn attach_at(block: &[u8], sig_start: usize) -> Option<(AttachInfo, usize)> {
+    let i = sig_start.checked_sub(ATTACH_SIGNATURE_OFFSET)?;
+    // Gate 2: room for the signature, which also bounds the path start.
     let sig_end = sig_start + Signature::SIZE;
     if sig_end > block.len() {
         return None;
@@ -213,16 +245,15 @@ fn try_attach_at(block: &[u8], i: usize, ctx: &AttachScanContext) -> Option<(Att
 
     // Gate 4: a UTF-16LE path starting with a drive letter or a UNC
     // backslash, NUL-terminated (or bounded at the region end).
-    let path_start = i + ATTACH_PATH_OFFSET;
+    let path_start = sig_end;
     let (path, path_len) = decode_utf16_path(&block[path_start..])?;
 
     let raw: [u8; 0x3B] = block.get(i + 8..i + 8 + 0x3B)?.try_into().ok()?;
     // `ATTACHINFO` (`dev/ese/src/inc/log.hxx`) counted back from its signature: the dbid at
     // -36 and `le_lgposAttach` at -16. The position gated on above is an earlier field.
-    let dbid = *block.get(sig_start.checked_sub(36)?)?;
+    let dbid = *block.get(sig_start.checked_sub(ATTACH_BEFORE_SIGNATURE)?)?;
     let attached_at = Lgpos::from_buff(block.get(sig_start - 16..sig_start - 8)?).ok()?;
 
-    let consumed = ATTACH_PATH_OFFSET + path_len;
     Some((
         AttachInfo {
             dbid,
@@ -232,7 +263,7 @@ fn try_attach_at(block: &[u8], i: usize, ctx: &AttachScanContext) -> Option<(Att
             raw,
             region_offset: 0, // filled in by the caller
         },
-        consumed.max(1),
+        path_len,
     ))
 }
 
@@ -349,6 +380,36 @@ mod tst {
         assert_eq!(a.lgpos_attach, lgpos);
         assert_eq!(a.dbid, 1);
         assert_eq!(a.database_path, "C:\\Windows\\system32\\SRU\\SRUDB.dat");
+    }
+
+    #[test]
+    fn every_database_of_the_attachment_list_is_found() {
+        let lgpos = Lgpos {
+            generation: 182,
+            sector: 6,
+            byte: 616,
+        };
+        // Records lie back to back: 64 bytes and the names, the list ended by dbid 0.
+        let at = ATTACH_SIGNATURE_OFFSET - 36;
+        let mut records = build_attach_record(lgpos, valid_sig_raw(), "C:\\one.edb");
+        let names = (records.len() - ATTACH_PATH_OFFSET) as u16;
+        records[at + 2..at + 4].copy_from_slice(&names.to_le_bytes());
+        let mut other = valid_sig_raw();
+        other[0] ^= 1;
+        let mut second = build_attach_record(lgpos, other, "C:\\two.edb");
+        let names = (second.len() - ATTACH_PATH_OFFSET) as u16;
+        second[at + 2..at + 4].copy_from_slice(&names.to_le_bytes());
+        second[at] = 2;
+        records.extend_from_slice(&second[at..]);
+        records.push(0);
+        let ctx = AttachScanContext::new(4096, 16);
+        let params = LogParams::scan(&full_region_with(&records), &ctx).unwrap();
+        let found: Vec<_> = params
+            .attachments
+            .iter()
+            .map(|a| (a.dbid, a.database_path.as_str()))
+            .collect();
+        assert_eq!(found, [(1, "C:\\one.edb"), (2, "C:\\two.edb")]);
     }
 
     #[test]

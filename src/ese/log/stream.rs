@@ -3,9 +3,11 @@
 //! Framing follows `dev/ese/src/ese/_log/logread.cxx` of Microsoft's Extensible-Storage-Engine,
 //! commit `7030fe7`. Adapted from it: Copyright (c) Microsoft Corporation. MIT licence.
 
+use std::cmp::Ordering;
+
 use crate::ese::lgpos::Lgpos;
 use crate::ese::log::record::{LenError, MAX_RECORD_LEN, le_u16, le_u32, record_len};
-use crate::ese::log::sector::SectorClass;
+use crate::ese::log::sector::LogSector;
 use crate::ese::log::segment::segment_checksum_ok;
 
 use super::LogFile;
@@ -58,6 +60,34 @@ struct Partial {
     at: Lgpos,
     total: usize,
     bytes: Vec<u8>,
+}
+
+/// What a sector holds, read where it lies.
+#[derive(Debug, PartialEq, Eq)]
+enum Content {
+    /// The segment of this position.
+    Current,
+    /// Nothing, or a segment of an earlier position: a shadow, or an earlier life of the file.
+    End,
+    /// Bytes that don't carry their checksum.
+    Damaged,
+    /// A segment of a later position, which no write puts there.
+    Ahead,
+}
+
+fn content(sector: &LogSector<'_>, generation: u32, index: u16) -> Content {
+    if sector.is_zeroed() {
+        return Content::End;
+    }
+    if !segment_checksum_ok(&sector.data) {
+        return Content::Damaged;
+    }
+    let own = sector.self_position;
+    match (own.generation, own.sector).cmp(&(generation, index)) {
+        Ordering::Less => Content::End,
+        Ordering::Equal => Content::Current,
+        Ordering::Greater => Content::Ahead,
+    }
 }
 
 struct Segment {
@@ -125,6 +155,10 @@ impl RecordStream {
     }
 
     /// The next segment of the current log, or `None` at the end of its generation.
+    ///
+    /// Follows `ErrLGCheckReadLastLogRecordFF`'s reading of a file: a generation ends at an
+    /// empty or older segment only if nothing of the generation comes after it, and the shadow
+    /// copy of a segment is read only when the segment itself is torn.
     fn load(&mut self) -> Result<Option<Segment>, StreamError> {
         let log = &self.logs[self.log];
         let header = log.header();
@@ -149,21 +183,28 @@ impl RecordStream {
         let Ok(sector) = log.sector(index) else {
             return Err(torn);
         };
-        let class = sector.classify(header);
-        if class == SectorClass::Live && segment_checksum_ok(&sector.data) {
-            return Ok(Some(segment(&sector.data)));
-        }
-        // A torn write of the last segment leaves its copy one sector further on.
-        if let Some(Ok(shadow)) = index.checked_add(1).map(|next| log.sector(next))
-            && shadow.classify(header) == (SectorClass::Shadow { of: index })
-            && segment_checksum_ok(&shadow.data)
-        {
-            self.sector = header.file_sectors;
-            return Ok(Some(segment(&shadow.data)));
-        }
-        match class {
-            SectorClass::Live | SectorClass::Unrecognized => Err(torn),
-            _ => Ok(None),
+        match content(&sector, header.generation, index) {
+            Content::Current => Ok(Some(segment(&sector.data))),
+            Content::End => {
+                // A file cut short has nothing more to read.
+                let more = (index.saturating_add(1)..header.file_sectors)
+                    .map_while(|at| log.sector(at).ok().map(|s| (at, s)))
+                    .any(|(at, s)| content(&s, header.generation, at) != Content::End);
+                if more { Err(torn) } else { Ok(None) }
+            }
+            // A torn write of the last segment leaves its copy one sector further on.
+            Content::Damaged => match index.checked_add(1).map(|next| log.sector(next)) {
+                Some(Ok(shadow))
+                    if shadow.self_position.generation == header.generation
+                        && shadow.self_position.sector == index
+                        && segment_checksum_ok(&shadow.data) =>
+                {
+                    self.sector = header.file_sectors;
+                    Ok(Some(segment(&shadow.data)))
+                }
+                _ => Err(torn),
+            },
+            Content::Ahead => Err(torn),
         }
     }
 
@@ -422,6 +463,60 @@ mod tst {
         seal(&mut old, 3, 2);
         files[0][2 * 4096..3 * 4096].copy_from_slice(&old);
         assert_eq!(split(files), (sent, None));
+    }
+
+    /// Three records, each filling one segment of one log.
+    fn three_segments() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let sent = vec![r(4006), r(4006), r(4006)];
+        let files = build(5, 4, &sent);
+        (sent, files)
+    }
+
+    #[test]
+    fn a_hole_before_more_of_the_same_generation_is_not_the_end() {
+        for stale in [false, true] {
+            let (sent, mut files) = three_segments();
+            let middle = &mut files[0][2 * 4096..3 * 4096];
+            if stale {
+                seal(middle, 3, 2);
+            } else {
+                middle.fill(0);
+            }
+            let (records, error) = split(files);
+            assert_eq!(records, sent[..1], "stale: {stale}");
+            assert_eq!(
+                error,
+                Some(StreamError {
+                    at: at(5, 2),
+                    kind: StreamErrorKind::BadChecksum
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn garbage_after_the_last_segment_is_not_the_end() {
+        let (sent, mut files) = three_segments();
+        files[0][4 * 4096 + 9] = 1;
+        let (records, error) = split(files);
+        assert_eq!(records, sent);
+        assert_eq!(error.map(|e| e.kind), Some(StreamErrorKind::BadChecksum));
+    }
+
+    #[test]
+    fn a_shadow_of_a_segment_that_is_not_torn_is_not_read() {
+        for older in [false, true] {
+            let mut files = build(5, 4, &[r(10)]);
+            let shadow = files[0][4096..2 * 4096].to_vec();
+            files[0][2 * 4096..3 * 4096].copy_from_slice(&shadow);
+            let primary = &mut files[0][4096..2 * 4096];
+            if older {
+                seal(primary, 3, 1);
+            } else {
+                primary.fill(0);
+            }
+            assert_eq!(split(files), (vec![], None), "older: {older}");
+        }
     }
 
     #[test]

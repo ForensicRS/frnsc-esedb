@@ -21,7 +21,7 @@ pub struct Survey {
     pub generations: Vec<u32>,
     /// The generations the database says it needs.
     pub required: Option<(u32, u32)>,
-    /// The id the log records call this database by, matched by its signature.
+    /// The last id the logs attach this database under, matched by its signature.
     pub attached_as: Option<u8>,
     /// Records by type, of every database, from the first required generation on.
     pub records: BTreeMap<u8, u64>,
@@ -33,7 +33,7 @@ pub struct Survey {
     pub pages_checked: u64,
     /// Pages a record did not follow on from.
     pub pages_mismatched: u64,
-    /// Pages changed by a record that moves or rewrites several, not followed past it.
+    /// Pages not followed: named by a record that moves or rewrites several, or not in the file.
     pub pages_untracked: u64,
     /// More pages were named than are followed.
     pub truncated: bool,
@@ -42,7 +42,7 @@ pub struct Survey {
 /// Why a strict replay would refuse the set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// No log says it has this database attached.
+    /// No log header or record attaches this database.
     NotAttached,
     /// The first required generation that is not in the set.
     MissingRequired(u32),
@@ -87,12 +87,13 @@ enum PageState {
 /// The pages a record that changes several names, besides being of which database.
 fn moved_pages(record: &[u8]) -> Option<(u8, Vec<u32>)> {
     let at: &[usize] = match *record.first()? {
-        // CreateMultipleExtentFDP
-        24 => &[4, 36, 40, 44],
+        // CreateMultipleExtentFDP: the parent's number is kept in the new tree, its page is not
+        // changed; the same for the two that follow.
+        24 => &[4, 36, 40],
         // CreateSingleExtentFDP
-        25 => &[4, 36],
+        25 => &[4],
         // ConvertFDP
-        26 | 58 => &[4, 36, 40, 44, 48],
+        26 | 58 => &[4, 36, 40, 48],
         // Split
         27 | 62 => &[4, 32, 36, 48],
         // Merge
@@ -115,6 +116,28 @@ fn moved_pages(record: &[u8]) -> Option<(u8, Vec<u32>)> {
     Some((dbid, pages))
 }
 
+/// Keeps `current`, the id of the database with `signature`, up to date with a record that
+/// attaches or detaches one.
+fn follow_attachment(record: &[u8], signature: &[u8; 28], current: &mut Option<u8>) {
+    let signature_at = match record.first() {
+        // CreateDB, AttachDB
+        Some(14) => Some(12),
+        Some(15) => Some(16),
+        // DetachDB
+        Some(16) => None,
+        _ => return,
+    };
+    let Some(&dbid) = record.get(3) else {
+        return;
+    };
+    if signature_at.is_some_and(|at| record.get(at..at + 28) == Some(&signature[..])) {
+        *current = Some(dbid);
+    } else if *current == Some(dbid) {
+        // The id is free or names another database now.
+        *current = None;
+    }
+}
+
 /// Reads the records of `set` from the first generation `db` requires and follows the dbtime of
 /// every page of `db` they change.
 pub fn survey(db: &EseDb, set: &EseLogSet) -> ForensicResult<Survey> {
@@ -130,18 +153,20 @@ pub fn survey(db: &EseDb, set: &EseLogSet) -> ForensicResult<Survey> {
         .filter(|&&g| g >= from)
         .map(|&g| set.open_log(g))
         .collect::<ForensicResult<Vec<LogFile>>>()?;
-    let attached_as = logs
-        .iter()
-        .rev()
-        .filter_map(|log| log.params())
+    let signature = header.database_signature.raw;
+    // What was attached when the first log began; its records say what changes.
+    let mut current = logs
+        .first()
+        .and_then(|log| log.params())
+        .into_iter()
         .flat_map(|params| &params.attachments)
-        .find(|a| a.database_signature.raw == header.database_signature.raw)
+        .find(|a| a.database_signature.raw == signature)
         .map(|a| a.dbid);
 
     let mut survey = Survey {
         generations,
         required,
-        attached_as,
+        attached_as: current,
         records: BTreeMap::new(),
         own_records: BTreeMap::new(),
         end: None,
@@ -163,8 +188,10 @@ pub fn survey(db: &EseDb, set: &EseLogSet) -> ForensicResult<Survey> {
             continue;
         };
         *survey.records.entry(kind).or_default() += 1;
+        follow_attachment(&record, &signature, &mut current);
+        survey.attached_as = current.or(survey.attached_as);
         if let Some(page) = page_ref(&record) {
-            if Some(page.dbid) != attached_as {
+            if Some(page.dbid) != current {
                 continue;
             }
             *survey.own_records.entry(kind).or_default() += 1;
@@ -174,10 +201,13 @@ pub fn survey(db: &EseDb, set: &EseLogSet) -> ForensicResult<Survey> {
                     continue;
                 }
                 // A page the file doesn't have yet has nothing to compare with.
-                let state = db.page_dbtime(page.pgno).map_or(PageState::Untracked, |t| {
+                let state = if let Some(dbtime) = db.page_dbtime(page.pgno) {
                     survey.pages_checked += 1;
-                    PageState::At(t)
-                });
+                    PageState::At(dbtime)
+                } else {
+                    survey.pages_untracked += 1;
+                    PageState::Untracked
+                };
                 pages.insert(page.pgno, state);
             }
             if let Some(state) = pages.get_mut(&page.pgno)
@@ -192,7 +222,7 @@ pub fn survey(db: &EseDb, set: &EseLogSet) -> ForensicResult<Survey> {
                 }
             }
         } else if let Some((dbid, named)) = moved_pages(&record) {
-            if Some(dbid) != attached_as {
+            if Some(dbid) != current {
                 continue;
             }
             for pgno in named {
@@ -331,6 +361,67 @@ mod tst {
         assert_eq!(survey.strict_refusals(), [Refusal::NotAttached]);
         assert_eq!(survey.pages_checked, 0);
         assert_eq!(survey.records.get(&29), Some(&2));
+    }
+
+    /// An AttachDB, CreateDB or DetachDB record for `dbid`.
+    fn attachment(kind: u8, dbid: u8, signature: [u8; 28]) -> Vec<u8> {
+        let (len, signature_at) = match kind {
+            14 => (43, 12),
+            15 => (75, 16),
+            _ => (7, 0),
+        };
+        let mut r = vec![0u8; len];
+        r[0] = kind;
+        r[3] = dbid;
+        if signature_at != 0 {
+            r[signature_at..signature_at + 28].copy_from_slice(&signature);
+        }
+        r
+    }
+
+    #[test]
+    fn a_database_attached_by_a_record_is_followed() {
+        let mut other = SIGNATURE;
+        other[0] ^= 1;
+        for kind in [14, 15] {
+            let mut records = vec![attachment(kind, DBID, SIGNATURE)];
+            records.extend(two_inserts());
+            let logs = set("attach", files(other, &records, 4));
+            let survey = survey(&database(5, (1, 1)), &logs.0).unwrap();
+            assert_eq!(survey.attached_as, Some(DBID), "kind {kind}");
+            assert_eq!((survey.pages_checked, survey.pages_mismatched), (1, 0));
+        }
+    }
+
+    #[test]
+    fn records_of_an_id_given_to_another_database_are_not_its_own() {
+        let mut other = SIGNATURE;
+        other[0] ^= 1;
+        for gone in [attachment(16, DBID, other), attachment(15, DBID, other)] {
+            let records = [record(29, PAGE, 5, 6), gone, record(29, PAGE, 40, 41)];
+            let survey = run("detach", 5, &records);
+            assert_eq!(survey.attached_as, Some(DBID));
+            assert_eq!((survey.pages_checked, survey.pages_mismatched), (1, 0));
+            assert_eq!(survey.own_records.get(&29), Some(&1));
+        }
+    }
+
+    #[test]
+    fn a_new_tree_does_not_untrack_its_parent() {
+        for (kind, len) in [(24, 56), (25, 48), (58, 68)] {
+            let mut tree = record(kind, 900, 0, 6);
+            tree.resize(len, 0);
+            let parent_at = if kind == 25 { 36 } else { 44 };
+            tree[parent_at..parent_at + 4].copy_from_slice(&PAGE.to_le_bytes());
+            let survey = run("parent", 3, &[tree, record(29, PAGE, 5, 6)]);
+            assert_eq!(survey.pages_mismatched, 1, "kind {kind}");
+        }
+    }
+
+    #[test]
+    fn a_page_past_the_end_of_the_file_counts_as_not_followed() {
+        let survey = run("beyond", 5, &[record(29, 5000, 1, 2)]);
+        assert_eq!((survey.pages_checked, survey.pages_untracked), (0, 1));
     }
 
     #[test]
