@@ -255,7 +255,7 @@ impl Replay<'_, '_> {
 }
 
 /// Takes every line and the key prefix off `page` and marks it empty.
-fn empty(page: &mut EditPage) -> bool {
+pub(super) fn empty(page: &mut EditPage) -> bool {
     while page.len() > 0 {
         if !page.remove(page.len() - 1) {
             return false;

@@ -34,6 +34,7 @@ const DELETED: u8 = 0x02;
 const COMPRESSED: u8 = 0x04;
 /// Page flags of a leaf, and of a space tree page: rows live on leaves that are not the latter.
 const LEAF: u32 = 0x0002;
+const PARENT_OF_LEAF: u32 = 0x0004;
 const SPACE_TREE: u32 = 0x0020;
 /// The low bits of a key length; large pages keep tag flags above them.
 const KEY_MASK: u16 = 0x1FFF;
@@ -568,7 +569,7 @@ fn change_kind(op: &Op<'_>) -> Option<ChangeKind> {
 fn changes_no_page(kind: u8) -> bool {
     matches!(
         kind,
-        0..=12 | 15 | 17..=23 | 42 | 46 | 49..=57 | 59..=61 | 67 | 69..=73 | 79 | 80 | 92 | 97 | 98
+        0..=12 | 15 | 17..=23 | 42 | 46 | 49..=57 | 59..=61 | 67 | 69..=73 | 74 | 79 | 80 | 92 | 97 | 98 | 100 | 101
     )
 }
 
@@ -689,7 +690,7 @@ impl Replay<'_, '_> {
                     self.close_macro(records, kind == 12);
                 }
             }
-            29..=39 | 93 | 62 | 63 => {
+            29..=39 | 48 | 93 | 62 | 63 => {
                 let key = (session, le_u64(bytes, 8));
                 match self.macros.get_mut(&key) {
                     Some(records) => {
@@ -710,6 +711,7 @@ impl Replay<'_, '_> {
                     // Its macro began before the logs read: recovery skips it, the file
                     // having it already.
                     None if kind == 62 || kind == 63 => self.orphan(bytes, at, current),
+                    None if kind == 48 => self.empty_tree(bytes, at, current),
                     None => self.row(bytes, at, current, true),
                 }
             }
@@ -859,7 +861,52 @@ impl Replay<'_, '_> {
             return self.close_merge(&records, committed);
         }
         for held in records {
-            self.row(&held.bytes, held.at, held.current, committed);
+            if held.bytes.first() != Some(&48) {
+                self.row(&held.bytes, held.at, held.current, committed);
+            } else if committed {
+                self.empty_tree(&held.bytes, held.at, held.current);
+            }
+        }
+    }
+
+    /// A tree with nothing left to keep: its root becomes an empty leaf and the pages below
+    /// it are emptied, as `ErrLGRIRedoFreeEmptyPages` and `NDSetEmptyTree` in Microsoft's
+    /// Extensible-Storage-Engine do. Adapted from them: Copyright (c) Microsoft Corporation.
+    /// MIT licence.
+    fn empty_tree(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
+        if bytes.get(3).copied() != current || !self.applies(at) {
+            return;
+        }
+        let listed = bytes.get(44..46).and_then(|cb| {
+            let list = bytes.get(46..)?.get(..usize::from(le_u16(cb, 0)))?;
+            (list.len() % 16 == 0).then_some(list)
+        });
+        let Some(list) = listed else {
+            return self.fail(ReplayError::BadRecord { kind: 48, at });
+        };
+        let (root, dbtime, before) = (le_u32(bytes, 4), le_u64(bytes, 8), le_u64(bytes, 16));
+        let result = list
+            .chunks_exact(16)
+            .try_for_each(|entry| {
+                let number = le_u32(entry, 8);
+                let Some(mut page) = self.due(number, dbtime, le_u64(entry, 0), at)? else {
+                    return Ok(());
+                };
+                if !merge::empty(&mut page) {
+                    return Err(ReplayError::BadPage { page: number, at });
+                }
+                self.done(number, page, dbtime, at)
+            })
+            .and_then(|()| {
+                let Some(mut page) = self.due(root, dbtime, before, at)? else {
+                    return Ok(());
+                };
+                while page.len() > 0 && page.remove(page.len() - 1) {}
+                page.set_flags(page.flags() & !PARENT_OF_LEAF | LEAF);
+                self.done(root, page, dbtime, at)
+            });
+        if let Err(error) = result {
+            self.fail(error);
         }
     }
 
@@ -2398,6 +2445,75 @@ pub(crate) mod tst {
         assert!(matches!(
             error(&outcome),
             ReplayError::BadRecord { kind: 63, .. }
+        ));
+    }
+
+    #[test]
+    fn records_that_only_free_memory_or_space_bookkeeping_change_nothing() {
+        for kind in [74u8, 101] {
+            let mut record = vec![0u8; 32];
+            record[0] = kind;
+            let records = [begin(), record, insert(2, 5, 3, "three"), commit()];
+            let (result, _) = run("freed", &records);
+            assert_eq!(names(&result.unwrap().0), ["one", "two", "three"], "{kind}");
+        }
+    }
+
+    /// The table's tree emptied at dbtime 11: its root and the leaves listed, each with the
+    /// dbtime it had.
+    fn empty_tree(pages: &[(u32, u64)]) -> Vec<u8> {
+        let mut out = page_head(48, 46, PAGE, 11, 9);
+        put(&mut out, 36, &[PAGE, shape(&database(5), PAGE).1]);
+        out[44..46].copy_from_slice(&((pages.len() * 16) as u16).to_le_bytes());
+        for (page, before) in pages {
+            out.extend(before.to_le_bytes());
+            out.extend(page.to_le_bytes());
+            out.extend([0; 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn an_emptied_tree_leaves_its_root_an_empty_leaf() {
+        for (name, records) in [
+            ("alone", {
+                let mut records = two_leaves();
+                records.extend([begin(), empty_tree(&[(100, 9), (101, 9)]), commit()]);
+                records
+            }),
+            ("in-macro", merged(vec![empty_tree(&[(100, 9), (101, 9)])])),
+        ] {
+            let (result, _) = run(name, &records);
+            let (replayed, report) = result.unwrap();
+            assert_eq!(names(&replayed), Vec::<String>::new(), "{name}");
+            assert_eq!(report.pages_changed, [PAGE, 100, 101], "{name}");
+            let (flags, _, dbtime, _, lines) = shape(&replayed, PAGE);
+            assert_eq!(
+                (flags & 0x0002, dbtime, lines.len()),
+                (0x0002, 11, 0),
+                "{name}"
+            );
+            for page in [100, 101] {
+                let (flags, _, dbtime, _, lines) = shape(&replayed, page);
+                assert_eq!(
+                    (flags & EMPTIED, dbtime, lines.len()),
+                    (EMPTIED, 11, 0),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_emptied_tree_that_lists_part_of_a_page_refuses() {
+        let mut record = empty_tree(&[(100, 9)]);
+        record[44] += 1;
+        record.push(0);
+        let records = [begin(), record, commit()];
+        let outcome = run("empty-cut", &records);
+        assert!(matches!(
+            error(&outcome),
+            ReplayError::BadRecord { kind: 48, .. }
         ));
     }
 
