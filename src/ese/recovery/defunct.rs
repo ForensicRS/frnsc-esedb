@@ -335,4 +335,17 @@ mod tst {
         assert_eq!(seen, [Some(2)]);
         assert_eq!(recover_defunct_rows(&db, "T").unwrap().0.len(), 3);
     }
+    #[test]
+    fn a_small_tables_only_page_is_searched() {
+        use crate::fixtures::{EseDbBuilder, FIRST_TABLE_PAGE, PAGE_SIZE, Record, TableBuilder};
+        let table = TableBuilder::new("T", &[(1, ColumnType::Long, "Id")])
+            .with_row(Record::new().long(1, 1))
+            .deleted_row(Record::new().long(1, 2));
+        let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+        // A table that fits one page has it as root and leaf at once.
+        bytes[(FIRST_TABLE_PAGE as usize + 1) * PAGE_SIZE + 36] |= 0x01;
+        let db = EseDb::from_bytes(bytes).unwrap();
+        assert_eq!(db.rows("T").unwrap().count(), 1);
+        assert_eq!(recover_defunct_rows(&db, "T").unwrap().0.len(), 1);
+    }
 }

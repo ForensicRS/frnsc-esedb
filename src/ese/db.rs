@@ -206,6 +206,34 @@ impl EseDb {
         crate::ese::recovery::history::row_history(self, table, key_columns)
     }
 
+    /// The row of `rows`' table at `(page, tag)`, as that cursor decodes it.
+    pub(crate) fn row_at(&self, rows: &RowIter<'_>, page: u32, tag: u16) -> Option<Row> {
+        let offset = self.header.page_to_file_offset(u64::from(page)).ok()?;
+        let bytes = self
+            .reader
+            .read_page(
+                usize::try_from(offset).ok()?,
+                self.header.page_size as usize,
+            )
+            .ok()?;
+        let parsed = crate::ese::page::Page::new(bytes, page, &self.header).ok()?;
+        let entry = crate::ese::page::leaf::LeafPageEntry::new(usize::from(tag), &parsed).ok()?;
+        let PageEntry::TableValue(value) = &entry.data else {
+            return None;
+        };
+        let mut tally = Tally {
+            lost: 0,
+            left: crate::ese::budget(self.reader.total_size()),
+        };
+        Some(RowIter::decode_tv(
+            &rows.schema,
+            rows.lv_store.as_deref(),
+            value,
+            &mut tally,
+            &rows.columns,
+        ))
+    }
+
     /// Damage to the catalog: entries or pages that could not be read, so whole tables or
     /// columns may be missing.
     pub fn catalog_incomplete(&self) -> Option<IncompleteScan> {

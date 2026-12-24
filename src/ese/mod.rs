@@ -22,6 +22,7 @@ mod memory_tests;
 pub mod page;
 pub mod reader;
 pub mod recovery;
+pub mod remnants;
 #[cfg(test)]
 mod shape_tests;
 pub mod signature;
