@@ -25,6 +25,8 @@
 //! columns, is **silently dropped, not reported with lower confidence**:
 //! there is no partial-credit "maybe" a case report can act on.
 
+use std::ops::ControlFlow;
+
 use forensic_rs::err::ForensicResult;
 
 use crate::ese::db::EseDb;
@@ -53,6 +55,21 @@ pub fn recover_defunct_rows(
     db: &EseDb,
     table: &str,
 ) -> ForensicResult<(Vec<RecoveredRow>, RecoveryStats)> {
+    let mut results = Vec::new();
+    let stats = visit_defunct(db, table, &mut |row| {
+        results.push(row);
+        ControlFlow::Continue(())
+    })?;
+    Ok((results, stats))
+}
+
+/// [`recover_defunct_rows`] one row at a time, until `visit` says to stop. No more than one
+/// page's rows are held.
+pub(crate) fn visit_defunct(
+    db: &EseDb,
+    table: &str,
+    visit: &mut dyn FnMut(RecoveredRow) -> ControlFlow<()>,
+) -> ForensicResult<RecoveryStats> {
     let def = db.catalog().table(table).ok_or_else(|| {
         forensic_rs::err::ForensicError::missing_data(
             "table",
@@ -64,7 +81,6 @@ pub fn recover_defunct_rows(
         .with_long_value_tree(def.lv_fdp_page.is_some());
     let fdp_page = def.fdp_page;
 
-    let mut results = Vec::new();
     let mut stats = RecoveryStats::default();
 
     let reader = db.reader();
@@ -89,8 +105,11 @@ pub fn recover_defunct_rows(
                         stats.candidate_tags_found += 1;
                         match recover_one(&page, i, &mut admission) {
                             Some(row) => {
-                                results.push(row);
                                 stats.rows_recovered += 1;
+                                if visit(row).is_break() {
+                                    stats.record_walk(walker.stats());
+                                    return Ok(stats);
+                                }
                             }
                             None => stats.rows_rejected += 1,
                         }
@@ -109,7 +128,7 @@ pub fn recover_defunct_rows(
     }
 
     stats.record_walk(walker.stats());
-    Ok((results, stats))
+    Ok(stats)
 }
 
 fn recover_one(
@@ -297,5 +316,23 @@ mod tst {
         }
         assert_eq!(total_candidates, 0);
         assert_eq!(total_recovered, 0);
+    }
+    #[test]
+    fn visiting_stops_when_told() {
+        use crate::fixtures::{EseDbBuilder, Record, TableBuilder};
+        let table = TableBuilder::new("T", &[(1, ColumnType::Long, "Id")])
+            .with_row(Record::new().long(1, 1))
+            .deleted_row(Record::new().long(1, 2))
+            .deleted_row(Record::new().long(1, 3))
+            .deleted_row(Record::new().long(1, 4));
+        let db = EseDb::from_bytes(EseDbBuilder::new().with_table(table).build().unwrap()).unwrap();
+        let mut seen = Vec::new();
+        visit_defunct(&db, "T", &mut |row| {
+            seen.push(row.value().get_i64("Id"));
+            std::ops::ControlFlow::Break(())
+        })
+        .unwrap();
+        assert_eq!(seen, [Some(2)]);
+        assert_eq!(recover_defunct_rows(&db, "T").unwrap().0.len(), 3);
     }
 }

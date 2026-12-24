@@ -32,6 +32,8 @@
 //! Measured on `artifacts/sru/SRUDB.dat`: 1.17 MiB of total page slack,
 //! 537 KB of it non-zero, across 224 pages.
 
+use std::ops::ControlFlow;
+
 use forensic_rs::err::ForensicResult;
 use forensic_rs::prelude::Region;
 use forensic_rs::recovery::{looks_like_padding, slack_regions};
@@ -62,6 +64,21 @@ pub fn recover_slack_rows(
     db: &EseDb,
     table: &str,
 ) -> ForensicResult<(Vec<RecoveredRow>, RecoveryStats)> {
+    let mut results = Vec::new();
+    let stats = visit_slack(db, table, &mut |row| {
+        results.push(row);
+        ControlFlow::Continue(())
+    })?;
+    Ok((results, stats))
+}
+
+/// [`recover_slack_rows`] one row at a time, until `visit` says to stop. No more than one
+/// page's rows are held.
+pub(crate) fn visit_slack(
+    db: &EseDb,
+    table: &str,
+    visit: &mut dyn FnMut(RecoveredRow) -> ControlFlow<()>,
+) -> ForensicResult<RecoveryStats> {
     let def = db.catalog().table(table).ok_or_else(|| {
         forensic_rs::err::ForensicError::missing_data(
             "table",
@@ -73,7 +90,6 @@ pub fn recover_slack_rows(
         .with_long_value_tree(def.lv_fdp_page.is_some());
     let fdp_page = def.fdp_page;
 
-    let mut results = Vec::new();
     let mut stats = RecoveryStats::default();
 
     let reader = db.reader();
@@ -87,7 +103,11 @@ pub fn recover_slack_rows(
                 walker.push_children(&tree);
                 walker.record_entries(&page, &tree);
                 if let TreePage::Leaf(_) = &tree {
-                    scan_page_slack(&page, &mut admission, &mut results, &mut stats);
+                    let mut found = Vec::new();
+                    scan_page_slack(&page, &mut admission, &mut found, &mut stats);
+                    if found.into_iter().try_for_each(&mut *visit).is_break() {
+                        break;
+                    }
                 }
             }
             Err(e) => {
@@ -102,7 +122,7 @@ pub fn recover_slack_rows(
     }
 
     stats.record_walk(walker.stats());
-    Ok((results, stats))
+    Ok(stats)
 }
 
 /// Every unallocated region of `page`'s body, ascending and disjoint.

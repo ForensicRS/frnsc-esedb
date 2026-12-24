@@ -29,17 +29,10 @@
 //! [`slack`]'s module documentation for the additional constraints that
 //! difference demands.
 //!
-//! # A note on the existing row iterator
+//! # The ordinary row iterator
 //!
-//! [`crate::ese::db::RowIter`] (via [`crate::ese::page::leaf::LeafPageEntry::leaf_entries`])
-//! does **not** filter on `TAG_DEFUNCT` today: it decodes every tag on a
-//! leaf page, live or defunct, into the same undifferentiated row stream.
-//! That means a table's ordinary iteration can already silently include
-//! logically-deleted rows with no way to tell them apart from live ones --
-//! discovered while building this module, and out of scope to change here
-//! (it is a behavior change to a heavily-used, already-tested code path,
-//! not a new capability), but worth flagging: an examiner relying on
-//! `Table::iter_rows()` row counts alone should be aware of it.
+//! [`crate::ese::db::RowIter`] skips entries flagged `TAG_DEFUNCT`: a table's
+//! ordinary iteration has current rows only.
 
 pub mod defunct;
 pub mod history;
