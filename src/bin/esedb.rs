@@ -8,16 +8,18 @@ use std::process::ExitCode;
 
 use forensic_rs::traits::db::IncompleteScan;
 use frnsc_esedb::EseDb;
-use frnsc_esedb::ese::coverage::parser_of;
-use frnsc_esedb::ese::remnants::{Options, State, TableScan, json::line, scan_table};
+use frnsc_esedb::ese::coverage::{default_key, parser_of};
+use frnsc_esedb::ese::remnants::{
+    CARVED_CAVEAT, NOT_SEARCHED, Options, State, TableScan,
+    json::{line, matches},
+    scan_table,
+};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage:
   esedb tables <db>
   esedb export <db> <table> [--remnants] [--key <col>]...
   esedb row <db> <table> <col>=<value>...";
-
-const NOT_SEARCHED: &str = "freed pages and secondary indexes";
 
 enum Command {
     Tables,
@@ -94,19 +96,6 @@ impl Totals {
     }
 }
 
-/// A column the table holds as `SRUM` numbers its rows, when the analyst named none.
-fn default_key(db: &EseDb, table: &str) -> Vec<String> {
-    let srum = parser_of(db, table) == Some(frnsc_esedb::srum::parser::PARSER_ID);
-    let numbered = db
-        .table(table)
-        .is_ok_and(|t| t.columns().iter().any(|c| c.name == "AutoIncId"));
-    if srum && numbered {
-        vec!["AutoIncId".to_string()]
-    } else {
-        Vec::new()
-    }
-}
-
 fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
     let db = EseDb::open(&args.database).map_err(|e| e.to_string())?;
     let mut totals = Totals::default();
@@ -142,11 +131,10 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
             }
         }
         Command::Export { remnants, key } => {
-            let key = match key.is_empty() {
-                true => default_key(&db, &args.table),
-                false => key.clone(),
+            let key: Vec<&str> = match key.is_empty() {
+                true => default_key(&db, &args.table).to_vec(),
+                false => key.iter().map(String::as_str).collect(),
             };
-            let key: Vec<&str> = key.iter().map(String::as_str).collect();
             let options = Options {
                 remnants: *remnants,
                 key: &key,
@@ -177,7 +165,7 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                 let hit = values
                     .iter()
                     .zip(wanted)
-                    .all(|(v, (_, w))| v.is_some_and(|v| v.to_string() == *w));
+                    .all(|(v, (_, w))| v.is_some_and(|v| matches(v, w)));
                 if !hit {
                     return ControlFlow::Continue(());
                 }
@@ -197,12 +185,23 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
             _ => Err(e.to_string()),
         };
     }
+    // Counts of what was not looked for are unknown, not zero.
+    let searched = !matches!(
+        args.command,
+        Command::Export {
+            remnants: false,
+            ..
+        }
+    );
+    let counted = |n: u64| searched.then_some(n);
     let mut summary = json!({
         "database": args.database,
         "current": totals.scan.current,
-        "flagged_deleted": totals.scan.flagged_deleted,
-        "carved": totals.scan.carved,
-        "rejected": totals.scan.rejected,
+        "remnants_searched": searched,
+        "flagged_deleted": counted(totals.scan.flagged_deleted),
+        "carved": counted(totals.scan.carved),
+        "rejected": counted(totals.scan.rejected),
+        "carved_note": CARVED_CAVEAT,
         "incomplete": totals.incomplete,
         "catalog_incomplete": db.catalog_incomplete().is_some(),
         "dirty": db.header().requires_log_replay(),

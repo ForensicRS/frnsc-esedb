@@ -111,6 +111,108 @@ fn an_unknown_table_fails() {
 }
 
 #[test]
+fn an_export_without_remnants_says_they_were_not_looked_for() {
+    let db = database("nolook");
+    let out = lines(&["export", db.to_str().unwrap(), "T"]);
+    let summary = &out.last().unwrap()["summary"];
+    assert_eq!(summary["remnants_searched"], false);
+    assert!(summary["flagged_deleted"].is_null() && summary["carved"].is_null());
+    assert!(summary["rejected"].is_null());
+}
+
+#[test]
+fn a_carved_record_comes_out_with_its_offset_and_a_caveat() {
+    let row = |id: i32, value: i32| Record::new().long(1, id).long(2, value);
+    let table = TableBuilder::new(
+        "T",
+        &[(1, ColumnType::Long, "Id"), (2, ColumnType::Long, "Value")],
+    )
+    .with_row(row(1, 10))
+    .carved_row(row(2, 20));
+    let bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+    let path = std::env::temp_dir().join(format!("esedb-cli-{}-carved", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let out = lines(&["export", path.to_str().unwrap(), "T", "--remnants"]);
+    assert_eq!(out[1]["state"], "carved");
+    assert!(out[1]["offset"].is_u64() && out[1]["tag"].is_null());
+    assert!(
+        out[2]["summary"]["carved_note"]
+            .as_str()
+            .unwrap()
+            .contains("false match")
+    );
+}
+
+#[test]
+fn a_remnant_that_cannot_be_matched_is_counted_in_the_row_view() {
+    let db = database("nokey");
+    let out = lines(&["row", db.to_str().unwrap(), "T", "Id=1"]);
+    assert_eq!(out.last().unwrap()["summary"]["remnants_without_key"], 0);
+    let table = TableBuilder::new(
+        "T",
+        &[(1, ColumnType::Long, "Id"), (2, ColumnType::Long, "Value")],
+    )
+    .with_row(Record::new().long(1, 1).long(2, 10))
+    .deleted_row(Record::new().long(1, 1));
+    let bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+    std::fs::write(&db, bytes).unwrap();
+    let out = lines(&["row", db.to_str().unwrap(), "T", "Value=10"]);
+    assert_eq!(out.last().unwrap()["summary"]["remnants_without_key"], 1);
+}
+
+#[test]
+fn a_srum_database_is_keyed_by_auto_inc_id_in_every_table() {
+    let row = |id: i32, value: i32| Record::new().long(1, id).long(2, value);
+    let table = TableBuilder::new(
+        "{NEW-TABLE}",
+        &[
+            (1, ColumnType::Long, "AutoIncId"),
+            (2, ColumnType::Long, "Value"),
+        ],
+    )
+    .with_row(row(1, 10))
+    .deleted_row(row(1, 99));
+    let bytes = frnsc_esedb::fixtures::srum::srum_builder()
+        .with_table(table)
+        .build()
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("esedb-cli-{}-srum", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let out = lines(&[
+        "export",
+        path.to_str().unwrap(),
+        "{NEW-TABLE}",
+        "--remnants",
+    ]);
+    assert_eq!(out[1]["relation"], "differs");
+}
+
+#[test]
+fn a_row_is_found_by_the_time_the_tool_prints() {
+    // FILETIMEs, which print alike when read as OLE dates.
+    let when = |ticks: u64| Record::new().fixed(1, ticks.to_le_bytes()).long(2, 1);
+    let table = TableBuilder::new(
+        "T",
+        &[
+            (1, ColumnType::DateTime, "When"),
+            (2, ColumnType::Long, "Value"),
+        ],
+    )
+    .with_row(when(133_000_000_000_000_000))
+    .with_row(when(133_000_000_900_000_000));
+    let bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+    let path = std::env::temp_dir().join(format!("esedb-cli-{}-when", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let out = lines(&[
+        "row",
+        path.to_str().unwrap(),
+        "T",
+        "When=2022-06-18T04:26:40.0000000Z",
+    ]);
+    assert_eq!(out.last().unwrap()["summary"]["matched"], 1);
+}
+
+#[test]
 fn output_is_the_same_twice() {
     let db = database("twice");
     let args = [
@@ -121,5 +223,8 @@ fn output_is_the_same_twice() {
         "--key",
         "Id",
     ];
-    assert_eq!(run(&args), run(&args));
+    let first = run(&args);
+    assert_eq!(first.0, Some(0));
+    assert!(first.1.lines().count() > 1);
+    assert_eq!(first, run(&args));
 }

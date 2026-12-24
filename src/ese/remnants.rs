@@ -45,6 +45,16 @@ pub enum Relation {
     NotCompared,
 }
 
+/// What no scan reads.
+pub const NOT_SEARCHED: &str = "freed pages and secondary indexes";
+
+/// To say beside any carved record.
+pub const CARVED_CAVEAT: &str =
+    "carved records are found by their shape alone and can be false matches";
+
+/// Most current rows of one key a remnant is compared with.
+const MAX_PLACES: usize = 64;
+
 /// One row, current or remnant.
 pub struct Labelled<'a> {
     pub table: &'a str,
@@ -53,7 +63,7 @@ pub struct Labelled<'a> {
     pub relation: Option<Relation>,
     pub locus: Option<Locus>,
     pub row: &'a Row,
-    /// Columns of a remnant that were not read, so an empty one is not a stored null.
+    /// Columns that were not read, or may not have been, so an empty one is not a stored null.
     pub not_read: &'a [String],
 }
 
@@ -90,13 +100,23 @@ pub struct TableScan {
     pub incomplete: Option<IncompleteScan>,
 }
 
-/// Where a current row of some key is.
+/// Where the current rows of one key are.
+#[derive(Default)]
+struct Places {
+    at: Vec<(u32, u16)>,
+    /// There are more than [`MAX_PLACES`].
+    more: bool,
+}
+
+/// The current rows by key.
 #[derive(Default)]
 struct Index {
-    rows: HashMap<Vec<String>, Vec<(u32, u16)>>,
+    rows: HashMap<Vec<String>, Places>,
     held: usize,
-    /// Every current row with a key is in it.
-    partial: bool,
+    /// A current row was left out for want of room.
+    dropped: bool,
+    /// The current rows could not all be read.
+    damaged: bool,
 }
 
 impl Index {
@@ -104,22 +124,36 @@ impl Index {
         // The strings and their headers, and the entry that holds them.
         let weight = 64 + key.iter().map(|k| k.len() + 24).sum::<usize>();
         if self.held.saturating_add(weight) > max {
-            self.partial = true;
+            self.dropped = true;
+            return;
+        }
+        let places = self.rows.entry(key).or_default();
+        if places.at.len() == MAX_PLACES {
+            places.more = true;
             return;
         }
         self.held += weight;
-        self.rows.entry(key).or_default().push(at);
+        places.at.push(at);
+    }
+}
+
+/// The value as it is stored: how it prints can be the same for two different ones.
+fn stored(value: &OwnedColumnValue) -> String {
+    use OwnedColumnValue as V;
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    match value {
+        V::Text(t) | V::LongText(t) => hex(t),
+        V::Binary(b) | V::LongBinary(b) => hex(b),
+        V::DateTime(d) => d.raw().to_string(),
+        V::MultiValue(m) => hex(&m.raw),
+        other => other.to_string(),
     }
 }
 
 /// `None` if a key column is null or was not read.
 fn key_of(row: &Row, key: &[&str]) -> Option<Vec<String>> {
     key.iter()
-        .map(|name| {
-            row.get(name)
-                .filter(|v| !v.is_null())
-                .map(|v| v.to_string())
-        })
+        .map(|name| row.get(name).filter(|v| !v.is_null()).map(stored))
         .collect()
 }
 
@@ -153,7 +187,24 @@ fn compare(remnant: &Row, current: &Row, not_read: &[String]) -> Relation {
     }
 }
 
-/// Columns a remnant of this kind may hold and that were not read.
+fn is_long(column: &ColumnDef) -> bool {
+    matches!(
+        column.col_type,
+        ColumnType::LongText | ColumnType::LongBinary
+    )
+}
+
+/// A null, or several values with a null among them.
+fn has_null(value: Option<&OwnedColumnValue>) -> bool {
+    value.is_none_or(|v| {
+        v.is_null()
+            || v.as_multi_value()
+                .is_some_and(|values| values.iter().any(OwnedColumnValue::is_null))
+    })
+}
+
+/// Columns a remnant of this kind may hold and that were not read; for a current row, the long
+/// columns that may be among what it lost.
 fn not_read(columns: &[ColumnDef], row: &Row, state: State) -> Vec<String> {
     columns
         .iter()
@@ -161,11 +212,8 @@ fn not_read(columns: &[ColumnDef], row: &Row, state: State) -> Vec<String> {
             // Tagged columns of a carved record are never decoded.
             State::Carved => c.is_tagged(),
             // A long value is not followed: its id may have been reused.
-            State::FlaggedDeleted => {
-                matches!(c.col_type, ColumnType::LongText | ColumnType::LongBinary)
-                    && row.get(&c.name).is_none_or(OwnedColumnValue::is_null)
-            }
-            State::Current => false,
+            State::FlaggedDeleted => is_long(c) && has_null(row.get(&c.name)),
+            State::Current => is_long(c) && has_null(row.get(&c.name)),
         })
         .map(|c| c.name.clone())
         .collect()
@@ -197,7 +245,14 @@ pub fn scan_table(
     let mut index = Index::default();
     if options.current || index_wanted {
         let mut rows = handle.iter_rows();
+        let mut lost = rows.lost();
         while let Some(row) = rows.next() {
+            // A null of a row that lost something is not known to be a stored one.
+            let unread = match rows.lost() > lost {
+                true => not_read(columns, &row, State::Current),
+                false => Vec::new(),
+            };
+            lost = rows.lost();
             let at = rows.current_locus();
             counts.current += 1;
             if index_wanted && let (Some(key), Some(at)) = (key_of(&row, options.key), at) {
@@ -210,7 +265,7 @@ pub fn scan_table(
                     relation: None,
                     locus: at.map(|(page, tag)| tagged_locus(page, tag)),
                     row: &row,
-                    not_read: &[],
+                    not_read: &unread,
                 };
                 if visit(record).is_break() {
                     return Ok(counts);
@@ -218,7 +273,7 @@ pub fn scan_table(
             }
         }
         counts.incomplete = rows.incomplete_scan();
-        index.partial |= counts.incomplete.is_some();
+        index.damaged = counts.incomplete.is_some();
     }
     if !options.remnants {
         return Ok(counts);
@@ -238,7 +293,7 @@ pub fn scan_table(
                 Some(key) => match index.rows.get(&key) {
                     Some(places) => {
                         let mut relation = Relation::NotCompared;
-                        for &(page, tag) in places {
+                        for &(page, tag) in &places.at {
                             let Some(current) =
                                 lookup.as_ref().and_then(|rows| db.row_at(rows, page, tag))
                             else {
@@ -249,9 +304,13 @@ pub fn scan_table(
                                 break;
                             }
                         }
+                        // An equal row may be among those not compared.
+                        if relation == Relation::Differs && (places.more || index.dropped) {
+                            relation = Relation::NotCompared;
+                        }
                         relation
                     }
-                    None if index.partial => Relation::NotCompared,
+                    None if index.dropped || index.damaged => Relation::NotCompared,
                     None => Relation::NoneCurrent,
                 },
             };
@@ -426,6 +485,108 @@ mod tst {
     fn no_key_means_not_compared() {
         let db = open(table().with_row(row(1, 10)).deleted_row(row(1, 10)));
         assert_eq!(scan(&db, &[], 1 << 20).0[1].1, Some(Relation::NotCompared));
+    }
+
+    #[test]
+    fn a_key_is_the_stored_value_not_its_text() {
+        // Two FILETIMEs: read as OLE dates they print the same.
+        let when = |ticks: u64| Record::new().fixed(1, ticks.to_le_bytes()).long(2, 1);
+        let table = TableBuilder::new(
+            "T",
+            &[
+                (1, ColumnType::DateTime, "When"),
+                (2, ColumnType::Long, "Value"),
+            ],
+        )
+        .with_row(when(133_000_000_000_000_000))
+        .deleted_row(when(133_000_000_900_000_000));
+        let (seen, _) = scan(&open(table), &["When"], 1 << 20);
+        assert_eq!(seen[1].1, Some(Relation::NoneCurrent));
+    }
+
+    #[test]
+    fn a_current_row_left_out_of_the_index_gives_no_differs() {
+        let db = open(
+            table()
+                .with_row(row(1, 10))
+                .with_row(row(1, 11))
+                .deleted_row(row(1, 11)),
+        );
+        // Room for one entry only.
+        let (seen, _) = scan(&db, &["Id"], 100);
+        assert_eq!(seen[2].1, Some(Relation::NotCompared));
+    }
+
+    #[test]
+    fn a_key_with_too_many_current_rows_is_not_compared_past_the_cap() {
+        let mut t = table();
+        for value in 0..=MAX_PLACES as i32 {
+            t = t.with_row(row(1, value));
+        }
+        let db = open(t.deleted_row(row(1, MAX_PLACES as i32)));
+        assert_eq!(relations(&db), [Some(Relation::NotCompared)]);
+    }
+
+    #[test]
+    fn a_current_row_with_a_lost_long_value_says_so() {
+        let table = TableBuilder::new(
+            "T",
+            &[
+                (1, ColumnType::Long, "Id"),
+                (256, ColumnType::LongText, "Text"),
+            ],
+        )
+        .long_value(1, &[b"text"])
+        .with_row(
+            Record::new()
+                .long(1, 1)
+                .tagged_with_flags(256, TAGGED_LONG_VALUE, [9u8]),
+        );
+        let (seen, _) = scan(&open(table), &[], 0);
+        assert_eq!(seen[0].2, ["Text"]);
+    }
+
+    #[test]
+    fn a_carved_record_is_labelled_and_lists_what_was_not_decoded() {
+        let table = TableBuilder::new(
+            "T",
+            &[
+                (1, ColumnType::Long, "Id"),
+                (2, ColumnType::Long, "Value"),
+                (256, ColumnType::LongText, "Text"),
+            ],
+        )
+        .with_row(row(1, 10))
+        .carved_row(row(2, 20));
+        let (seen, counts) = scan(&open(table), &["Id"], 1 << 20);
+        assert_eq!(
+            seen[1],
+            (
+                State::Carved,
+                Some(Relation::NoneCurrent),
+                vec!["Text".to_string()]
+            )
+        );
+        assert_eq!(counts.carved, 1);
+    }
+
+    #[test]
+    fn a_null_inside_a_flagged_multi_value_long_column_is_not_read() {
+        use crate::ese::column::MultiValue;
+        let columns = [ColumnDef {
+            col_type: ColumnType::LongText,
+            ..open(table().with_row(row(1, 1)))
+                .table("T")
+                .unwrap()
+                .columns()[0]
+                .clone()
+        }];
+        let value = OwnedColumnValue::MultiValue(MultiValue {
+            raw: vec![],
+            values: vec![OwnedColumnValue::Nil],
+        });
+        let row = Row::from_pairs(vec![(columns[0].name.clone(), value)]);
+        assert_eq!(not_read(&columns, &row, State::FlaggedDeleted), ["Id"]);
     }
 
     #[test]

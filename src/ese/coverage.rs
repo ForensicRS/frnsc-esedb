@@ -53,6 +53,18 @@ pub fn parser_of(db: &EseDb, table: &str) -> Option<&'static str> {
     parser_for(db).filter(|parser| reads(parser, table))
 }
 
+/// The column that names a row of `table` when nobody chose one: SRUM numbers its rows.
+pub fn default_key(db: &EseDb, table: &str) -> &'static [&'static str] {
+    let numbered = db
+        .table(table)
+        .is_ok_and(|t| t.columns().iter().any(|c| c.name == "AutoIncId"));
+    if numbered && parser_for(db) == Some(crate::srum::parser::PARSER_ID) {
+        &["AutoIncId"]
+    } else {
+        &[]
+    }
+}
+
 /// `None` for a database no parser covers.
 pub fn coverage(db: &EseDb) -> Option<Coverage> {
     let parser = parser_for(db)?;

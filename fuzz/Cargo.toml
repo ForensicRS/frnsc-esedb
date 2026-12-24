@@ -16,6 +16,7 @@ forensic-rs = "0.14"
 
 [dependencies.frnsc-esedb]
 path = ".."
+features = ["json"]
 
 [[bin]]
 name = "ese_db"

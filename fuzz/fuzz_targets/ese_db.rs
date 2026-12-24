@@ -13,7 +13,7 @@ use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
 use forensic_rs::prelude::*;
 use forensic_rs::traits::db::ForensicDb;
 use frnsc_esedb::EseDb;
-use frnsc_esedb::ese::remnants::{Options, scan_table};
+use frnsc_esedb::ese::remnants::{Options, json::line, scan_table};
 use libfuzzer_sys::fuzz_target;
 
 /// More `next()` calls than any fuzz-sized database holds rows: a stream still going past this
@@ -87,7 +87,7 @@ fuzz_target!(|data: &[u8]| {
                 ..Options::default()
             };
             let _ = scan_table(&db, name, &options, &mut |record| {
-                std::hint::black_box(record.row);
+                std::hint::black_box(line("db", &record));
                 ControlFlow::Continue(())
             });
         }

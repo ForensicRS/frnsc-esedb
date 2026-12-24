@@ -45,6 +45,7 @@ name = "frnsc-esedb"
 version = "0.3.0"
 dependencies = [
  "forensic-rs",
+ "serde_json",
 ]
 
 [[package]]

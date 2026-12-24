@@ -427,6 +427,11 @@ impl<'db> RowIter<'db> {
             .incomplete(self.tally.lost + lv_lost + self.rejected)
     }
 
+    /// Entries and values of the rows so far that could not be decoded.
+    pub(crate) fn lost(&self) -> u64 {
+        self.tally.lost
+    }
+
     /// Count a row this cursor returned that the caller had to drop, so the note includes it.
     pub(crate) fn reject(&mut self) {
         self.rejected += 1;

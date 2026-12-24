@@ -361,6 +361,7 @@ pub struct TableBuilder {
     pub damaged_rows: usize,
     /// Rows tagged as deleted, written after the live ones. See [`Self::deleted_row`].
     pub deleted_rows: Vec<Record>,
+    pub carved_rows: Vec<Record>,
     /// See [`Self::deep`].
     pub deep: bool,
     /// See [`Self::stale_branch`].
@@ -402,6 +403,7 @@ impl TableBuilder {
             long_values: Vec::new(),
             damaged_rows: 0,
             deleted_rows: Vec::new(),
+            carved_rows: Vec::new(),
             deep: false,
             stale_branch: false,
             undeclared: Vec::new(),
@@ -468,6 +470,13 @@ impl TableBuilder {
     /// Add `row` as a deleted one: its bytes are on the page and its tag says it is gone.
     pub fn deleted_row(mut self, row: Record) -> Self {
         self.deleted_rows.push(row);
+        self
+    }
+
+    /// Leave `row`'s bytes in the free space of the leaf page, with no tag: only carving finds it.
+    /// Not for a [`deep`](Self::deep) table.
+    pub fn carved_row(mut self, row: Record) -> Self {
+        self.carved_rows.push(row);
         self
     }
 
@@ -724,7 +733,14 @@ impl EseDbBuilder {
                 children.extend(below);
                 root
             } else {
-                leaf_page(data_page, &records, &deleted)?
+                let mut bytes = leaf_page(data_page, &records, &deleted)?;
+                let carved = table
+                    .carved_rows
+                    .iter()
+                    .map(|r| r.encode(&table.columns))
+                    .collect::<ForensicResult<Vec<_>>>()?;
+                leave_in_free_space(&mut bytes, records.len() + deleted.len() + 1, &carved)?;
+                bytes
             });
         }
 
@@ -1029,6 +1045,33 @@ fn leaf_page(
         tags.push((flags, entry));
     }
     page(page_number, ROOT_PAGE_FLAG | LEAF_PAGE_FLAG, &tags)
+}
+
+/// Copy each record into the free space of a page holding `tags` tags, 8 zero bytes before each.
+fn leave_in_free_space(page: &mut [u8], tags: usize, records: &[Vec<u8>]) -> ForensicResult<()> {
+    let tag_array = PAGE_SIZE - tags * 4;
+    let mut at = 40
+        + (0..tags)
+            .map(|i| {
+                let slot = PAGE_SIZE - (i + 1) * 4;
+                let field = |at: usize| usize::from(u16::from_le_bytes([page[at], page[at + 1]]));
+                field(slot) + (field(slot + 2) & 0x1FFF)
+            })
+            .max()
+            .unwrap_or(0);
+    for record in records {
+        at += 8;
+        let end = at + record.len();
+        if end > tag_array {
+            return Err(ForensicError::invalid_format(
+                "ESE fixture",
+                "no room left in the page's free space",
+            ));
+        }
+        page[at..end].copy_from_slice(record);
+        at = end;
+    }
+    Ok(())
 }
 
 /// Assemble one page: a 40-byte header, each tag's bytes in order right after it, and the tag array

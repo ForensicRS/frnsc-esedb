@@ -83,6 +83,21 @@ fn value(v: &OwnedColumnValue) -> Value {
     }
 }
 
+/// Whether `wanted` is this value as [`line`] prints it; a date also by its time or its stored
+/// number. A null matches nothing.
+pub fn matches(v: &OwnedColumnValue, wanted: &str) -> bool {
+    let is = |v: &Value| match v {
+        Value::Null => false,
+        Value::String(s) => s == wanted,
+        other => other.to_string().as_str() == wanted,
+    };
+    match value(v) {
+        Value::Object(date) => date.get("time").is_some_and(is) || date.get("raw").is_some_and(is),
+        Value::Array(values) => values.iter().any(is),
+        other => is(&other),
+    }
+}
+
 /// The record as one object: where it is from, how it is labelled, and every column.
 pub fn line(database: &str, record: &Labelled<'_>) -> Value {
     let columns: Map<String, Value> = record
@@ -115,6 +130,16 @@ pub fn line(database: &str, record: &Labelled<'_>) -> Value {
 #[cfg(test)]
 mod tst {
     use super::*;
+
+    #[test]
+    fn a_value_is_matched_as_it_is_printed() {
+        let date = OwnedColumnValue::DateTime(EseDateTime::from_raw(133_000_000_000_000_000));
+        assert!(matches(&date, "2022-06-18T04:26:40.0000000Z"));
+        assert!(matches(&date, "133000000000000000"));
+        assert!(!matches(&date, &date.to_string()));
+        assert!(matches(&OwnedColumnValue::Long(7), "7"));
+        assert!(!matches(&OwnedColumnValue::Nil, "null"));
+    }
 
     #[test]
     fn a_date_keeps_its_bytes_and_says_how_it_was_read() {

@@ -117,7 +117,11 @@ for remnants, a `relation` to the current row of its key (`none_current`, `same`
 record was found by its shape alone and can be a false match. The last line is a summary.
 
 Only pages still linked into a table are searched: freed pages and secondary indexes are not. A
-database that was not cleanly shut down is read as it is on disk, without its transaction logs.
+database that was not cleanly shut down is read as it is on disk, without its transaction logs. A
+table's long values are held in memory while it is scanned, so memory grows with them on databases
+such as Windows Search. A remnant is compared with at most 64 current rows of its key, and the
+current keys are indexed up to 64 MiB: past either, `not_compared` replaces `differs` and
+`none_current`.
 
 ## Framework integration
 
