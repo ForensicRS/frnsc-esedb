@@ -252,7 +252,11 @@ impl Replay<'_, '_> {
         at: Lgpos,
     ) -> Result<Option<EditPage>, ReplayError> {
         let Some((page, held)) = self.page(number) else {
-            return Err(ReplayError::BadPage { page: number, at });
+            // A page a later change emptied has no tags to read, and nothing to redo.
+            return match self.dbtime_of(number) {
+                Some(newer) if newer >= dbtime => Ok(None),
+                _ => Err(ReplayError::BadPage { page: number, at }),
+            };
         };
         if page.dbtime() >= dbtime {
             if held {

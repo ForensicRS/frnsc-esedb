@@ -2098,6 +2098,17 @@ pub(crate) mod tst {
         assert!(changes(&events)[0].in_file);
     }
 
+    #[test]
+    fn a_split_skips_a_page_it_cannot_read_and_that_is_past_it() {
+        let records = late_split(0, [2, 0, 3], &image_of_the_root());
+        let db = database_with(9, |bytes| {
+            let at = (PAGE as usize + 1) * PAGE_SIZE + 34;
+            bytes[at..at + 2].copy_from_slice(&0x0FFFu16.to_le_bytes());
+        });
+        let (result, _) = run_files("emptied", files(&records, 8), &db, 1 << 20);
+        assert_eq!(result.unwrap().1.pages_changed, [100]);
+    }
+
     /// The key of the node on `line` of the table's page.
     fn key_of(line: usize) -> Vec<u8> {
         let db = database(5);
