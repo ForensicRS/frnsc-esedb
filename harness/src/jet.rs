@@ -451,6 +451,10 @@ impl Table<'_> {
         true
     }
 
+    pub fn last(&self) -> bool {
+        self.step(j::JET_MoveLast as i32)
+    }
+
     pub fn first(&self) -> bool {
         self.step(j::JET_MoveFirst as i32)
     }

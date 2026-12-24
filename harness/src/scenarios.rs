@@ -16,6 +16,7 @@ pub const NAMES: &[&str] = &[
     "open",
     "two",
     "space",
+    "emptied",
     "longlog",
     "large",
     "inplace",
@@ -419,6 +420,54 @@ fn space(dir: &str, pause: &mut dyn FnMut()) -> Engine {
     engine
 }
 
+/// A table of many pages, and its index, lose every row: the last page to empty takes the
+/// whole tree with it.
+fn emptied(dir: &str, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start(dir, 4096);
+    let database = engine.create_database(&path);
+    // Trees of two leaves and of many, emptied from either end.
+    let sizes = [("two", 90), ("few", 200), ("many", 600), ("back", 200)];
+    let columns: Vec<Plain> = sizes
+        .iter()
+        .map(|&(name, rows)| {
+            let c = create_plain(&engine, database, name);
+            let table = engine.open_table(database, name);
+            batched(&engine, 0..rows, 100, |i| insert_plain(&table, c, i));
+            table.close();
+            c
+        })
+        .collect();
+    engine.close();
+
+    let engine = Engine::start(dir, 4096);
+    let database = engine.open_database(&path);
+    for &(name, _) in &sizes {
+        let table = engine.open_table(database, name);
+        if name == "back" {
+            engine.begin();
+            let mut more = table.last();
+            while more {
+                table.delete();
+                more = table.step(-1);
+            }
+            engine.commit();
+        } else {
+            each_row(&engine, &table, 50, |_| table.delete());
+        }
+        table.close();
+        // The pages are cleaned up behind the deletes.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    pause();
+    for (&(name, _), c) in sizes.iter().zip(columns) {
+        let table = engine.open_table(database, name);
+        batched(&engine, 1_000..1_020, 10, |i| insert_plain(&table, c, i));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    engine
+}
+
 /// Enough work for several log generations.
 fn longlog(dir: &str, pause: &mut dyn FnMut()) -> Engine {
     let path = format!("{dir}db.edb");
@@ -567,6 +616,7 @@ pub fn run(name: &str, dir: &str, pause: &mut dyn FnMut()) -> Option<Engine> {
         "open" => open(dir, pause),
         "two" => two(dir, pause),
         "space" => space(dir, pause),
+        "emptied" => emptied(dir, pause),
         "longlog" => longlog(dir, pause),
         // Large pages keep their tag flags in the data.
         "large" => values(dir, 32_768, pause),
