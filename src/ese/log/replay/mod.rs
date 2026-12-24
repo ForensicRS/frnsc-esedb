@@ -13,7 +13,7 @@ use forensic_rs::err::ForensicResult;
 
 use crate::EseDb;
 use crate::ese::lgpos::Lgpos;
-use crate::ese::log::record::{le_u16, type_name};
+use crate::ese::log::record::{le_u16, le_u64, type_name};
 use crate::ese::log::stream::{RecordStream, StreamError, StreamErrorKind};
 use crate::ese::log::survey::{follow_attachment, moved_pages};
 use crate::ese::reader::PageReader;
@@ -79,7 +79,8 @@ pub enum ChangeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub at: Lgpos,
-    /// `None` for a change made outside a transaction.
+    /// `None` for a change made outside a transaction, and for one of a macro that never
+    /// committed, which is listed unverified.
     pub transaction: Option<Transaction>,
     pub kind: ChangeKind,
     /// The table whose rows or long values the tree holds; `None` for an index or a tree the
@@ -195,12 +196,24 @@ pub fn replay(
         pages: BTreeMap::new(),
         held: 0,
         sessions: HashMap::new(),
+        macros: HashMap::new(),
         report: Report::default(),
         failed: None,
         listing: last == 0,
     };
     replay.run(set, first, last);
     replay.finish()
+}
+
+/// A record kept until its macro ends.
+struct Held {
+    bytes: Vec<u8>,
+    at: Lgpos,
+    current: Option<u8>,
+}
+
+fn held_weight(bytes: &[u8]) -> usize {
+    32 + bytes.len()
 }
 
 /// What a session is doing.
@@ -231,6 +244,8 @@ struct Replay<'a, 'e> {
     /// Bytes of pages and undo data held.
     held: usize,
     sessions: HashMap<u16, Session>,
+    /// The records of the structural changes under way, by session and dbtime.
+    macros: HashMap<(u16, u64), Vec<Held>>,
     report: Report,
     /// The first reason not to hand the database back. Changes are still listed after it.
     failed: Option<ReplayError>,
@@ -590,6 +605,12 @@ impl Replay<'_, '_> {
             attached |= current.is_some();
             self.record(&record.bytes, record.at, current);
         }
+        // Macros the logs end inside of never happened.
+        let mut open: Vec<Vec<Held>> = std::mem::take(&mut self.macros).into_values().collect();
+        open.sort_unstable_by_key(|records| records.first().map(|held| held.at));
+        for records in open {
+            self.close_macro(records, false);
+        }
         if !attached {
             self.fail(ReplayError::NotAttached);
         }
@@ -626,7 +647,36 @@ impl Replay<'_, '_> {
                     self.end(session, outcome);
                 }
             }
-            29..=39 | 93 => self.row(bytes, at, current),
+            // MacroBegin: the records of one structural change follow, named by its dbtime.
+            11 => {
+                self.macros.entry((session, le_u64(bytes, 3))).or_default();
+            }
+            // MacroCommit and MacroAbort.
+            12 | 13 => {
+                if let Some(records) = self.macros.remove(&(session, le_u64(bytes, 3))) {
+                    self.close_macro(records, kind == 12);
+                }
+            }
+            29..=39 | 93 => {
+                let key = (session, le_u64(bytes, 8));
+                match self.macros.get_mut(&key) {
+                    Some(records) => {
+                        self.held += held_weight(bytes);
+                        records.push(Held {
+                            bytes: bytes.to_vec(),
+                            at,
+                            current,
+                        });
+                        if self.held > self.options.max_bytes {
+                            // Give the macro up, and keep listing what it held.
+                            let records = self.macros.remove(&key).unwrap_or_default();
+                            self.fail(ReplayError::Budget);
+                            self.close_macro(records, false);
+                        }
+                    }
+                    None => self.row(bytes, at, current, true),
+                }
+            }
             // CreateDB of this database: every page of it is built by the logs.
             14 => {
                 if Some(third) == current {
@@ -643,6 +693,14 @@ impl Replay<'_, '_> {
                     self.fail(ReplayError::Unsupported { kind, at });
                 }
             }
+        }
+    }
+
+    /// Applies what a macro held if it committed; otherwise only lists it.
+    fn close_macro(&mut self, records: Vec<Held>, committed: bool) {
+        for held in records {
+            self.held = self.held.saturating_sub(held_weight(&held.bytes));
+            self.row(&held.bytes, held.at, held.current, committed);
         }
     }
 
@@ -685,7 +743,8 @@ impl Replay<'_, '_> {
         }
     }
 
-    fn row(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
+    /// `happened` is false for a record of a macro that never committed.
+    fn row(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>, happened: bool) {
         let kind = bytes.first().copied().unwrap_or(0);
         if bytes.get(3).copied() != current {
             return;
@@ -696,11 +755,15 @@ impl Replay<'_, '_> {
         let session = record.session;
         // Not a change: the data to go back to if the transaction is rolled back.
         if let Op::UndoInfo { before } = record.op {
+            if !happened {
+                return;
+            }
             return self.save(session, record.version, Saved::Data(before.to_vec()));
         }
         // Recovery skips what was logged before the database was attached.
         let before_attach = at <= self.db.header().attach_position;
-        let transaction = (record.level > 0).then(|| {
+        // A change that never happened is part of no transaction.
+        let transaction = (happened && record.level > 0).then(|| {
             let state = self.sessions.entry(session).or_default();
             state.level = state.level.max(record.level);
             state.changed = true;
@@ -711,7 +774,7 @@ impl Replay<'_, '_> {
         });
         let (mut change, mut verified, mut in_file) = (None, false, false);
         let mut rows = true;
-        let apply_it = self.failed.is_none() && !self.listing && !before_attach;
+        let apply_it = happened && self.failed.is_none() && !self.listing && !before_attach;
         if apply_it {
             match self.page(record.page) {
                 None => self.fail(ReplayError::BadPage {
@@ -1290,6 +1353,48 @@ pub(crate) mod tst {
         let (result, _) = run_files("budget", files(&records, 4), &database(5), 100);
         assert_eq!(result.err(), Some(ReplayError::Budget));
     }
+    /// MacroBegin (11), MacroCommit (12) or MacroAbort (13) of the change made at `dbtime`.
+    fn macro_mark(kind: u8, dbtime: u64) -> Vec<u8> {
+        [&[kind][..], &SESSION.to_le_bytes(), &dbtime.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn a_macro_is_applied_when_it_commits() {
+        let records = [
+            begin(),
+            macro_mark(11, 6),
+            insert(2, 5, 3, "three"),
+            macro_mark(12, 6),
+            commit(),
+        ];
+        let (result, events) = run("macro", &records);
+        assert_eq!(names(&result.unwrap().0), ["one", "two", "three"]);
+        assert!(changes(&events)[0].verified);
+    }
+
+    #[test]
+    fn a_macro_given_up_or_never_ended_changes_nothing() {
+        for (name, end) in [("aborted", Some(macro_mark(13, 6))), ("cut", None)] {
+            let mut records = vec![begin(), macro_mark(11, 6), insert(2, 5, 3, "three")];
+            records.extend(end);
+            records.push(commit());
+            let (result, events) = run(name, &records);
+            assert_eq!(names(&result.unwrap().0), ["one", "two"], "{name}");
+            // What it would have done is still listed.
+            let changes = changes(&events);
+            assert_eq!(changes.len(), 1, "{name}");
+            assert!(!changes[0].verified && !changes[0].in_file, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_macro_holds_no_more_than_the_budget() {
+        let mut records = vec![begin(), macro_mark(11, 6)];
+        records.extend((0..50).map(|_| insert(2, 5, 3, &"x".repeat(1000))));
+        let (result, _) = run_files("macro-budget", files(&records, 40), &database(5), 20_000);
+        assert_eq!(result.err(), Some(ReplayError::Budget));
+    }
+
     /// The key of the node on `line` of the table's page.
     fn key_of(line: usize) -> Vec<u8> {
         let db = database(5);
