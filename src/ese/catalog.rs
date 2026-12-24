@@ -17,13 +17,13 @@ use forensic_rs::traits::db::IncompleteScan;
 use crate::ese::{
     column::{ColumnDef, ColumnType, ColumnValue, TableSchema},
     header::Header,
+    page::entries::table_value::TableValueEntry,
     reader::PageReader,
     tree,
 };
 
-/// The catalog B-tree root page — always page 4 (the first page after the
-/// two header shadow pages and the DbTime page).
-const CATALOG_ROOT_PAGE: u32 = 4;
+/// The catalog B-tree root page.
+pub(crate) const CATALOG_ROOT_PAGE: u32 = 4;
 
 // ─── MSysObjects column IDs and schema ──────────────────────────────────────
 
@@ -370,6 +370,34 @@ impl Catalog {
         self.tables
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// A B-tree a catalog row defines.
+pub(crate) enum Defined {
+    /// A table: its object id, root page and name.
+    Table { id: u32, root: u32, name: String },
+    /// The long values of the table with this object id, and their root page.
+    LongValues { table: u32, root: u32 },
+}
+
+/// The tree `record`, a row of the catalog, defines, if it defines one that holds rows or
+/// long values.
+pub(crate) fn defined(record: &[u8]) -> Option<Defined> {
+    let entry = TableValueEntry::from_bytes(record, false).ok()?;
+    let row = OwnedRow::from_decoded(&msys_objects_schema().decode_record(&entry, None))?;
+    let root = u32::try_from(row.coltyp_or_pgno).ok()?;
+    match row.obj_type {
+        CatalogObjectType::Table if !row.name.is_empty() => Some(Defined::Table {
+            id: u32::try_from(row.col_id).ok()?,
+            root,
+            name: row.name,
+        }),
+        CatalogObjectType::LongValue => Some(Defined::LongValues {
+            table: u32::try_from(row.objid_table).ok()?,
+            root,
+        }),
+        _ => None,
     }
 }
 

@@ -77,7 +77,13 @@ pub struct TaggedColumn<'a> {
 impl<'a> TableValueEntry<'a> {
     /// Parse a tagged-page data record.
     pub fn new(page: &'a Page<'_>, tag: TagData<'a>) -> ForensicResult<TableValueEntry<'a>> {
-        let data = tag.data;
+        let large = large_page_tags(page.header.revision, page.data.len() as u32);
+        Self::from_bytes(tag.data, large)
+    }
+
+    /// Parse a data record held apart from its page. `large` says the page it is of has the
+    /// tagged-column format of 16 and 32 KiB pages.
+    pub(crate) fn from_bytes(data: &'a [u8], large: bool) -> ForensicResult<TableValueEntry<'a>> {
         if data.len() < 4 {
             return Err(ForensicError::invalid_format(
                 "ESE",
@@ -120,10 +126,7 @@ impl<'a> TableValueEntry<'a> {
         let var_data = &data[offsets_end..var_end];
 
         let tagged_columns = if var_end < data.len() {
-            Self::parse_tagged_columns(
-                &data[var_end..],
-                large_page_tags(page.header.revision, page.data.len() as u32),
-            )
+            Self::parse_tagged_columns(&data[var_end..], large)
         } else {
             Vec::new()
         };

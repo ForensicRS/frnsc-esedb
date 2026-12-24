@@ -12,6 +12,7 @@ use std::sync::Arc;
 use forensic_rs::err::ForensicResult;
 
 use crate::EseDb;
+use crate::ese::catalog::{self, CATALOG_ROOT_PAGE, Defined};
 use crate::ese::lgpos::Lgpos;
 use crate::ese::log::record::{le_u16, le_u32, le_u64, type_name};
 use crate::ese::log::stream::{RecordStream, StreamError, StreamErrorKind};
@@ -209,6 +210,8 @@ pub fn replay(
         },
         failed: None,
         listing: last == 0,
+        trees: HashMap::new(),
+        named: HashMap::new(),
     };
     replay.run(set, first, last);
     replay.finish()
@@ -284,6 +287,11 @@ struct Replay<'a, 'e> {
     failed: Option<ReplayError>,
     /// The database was shut down cleanly: its logs are read to list their changes only.
     listing: bool,
+    /// The trees catalog rows of the logs define, by root page, each with its table's object
+    /// id and whether it holds the long values.
+    trees: HashMap<u32, (u32, bool)>,
+    /// The names those rows give tables, by object id.
+    named: HashMap<u32, String>,
 }
 
 /// The page `number` of `db`'s file.
@@ -1183,15 +1191,10 @@ impl Replay<'_, '_> {
             return;
         }
         let change = change.unwrap_or_else(|| unverified(record));
-        let tree = Some(record.tree);
-        let table = self
-            .db
-            .catalog()
-            .tables
-            .iter()
-            .find(|t| Some(t.fdp_page) == tree || t.lv_fdp_page == tree);
-        let long_value = table.is_some_and(|t| t.lv_fdp_page == tree);
-        let table = table.map(|t| t.name.clone());
+        if record.tree == CATALOG_ROOT_PAGE {
+            self.learn(change.after.as_deref());
+        }
+        let (table, long_value) = self.table_of(record.tree);
         (self.events)(Event::Change(Box::new(Change {
             at,
             transaction,
@@ -1207,6 +1210,44 @@ impl Replay<'_, '_> {
             in_file,
             record: bytes.to_vec(),
         })));
+    }
+
+    /// Takes note of the tree a new catalog row defines.
+    fn learn(&mut self, row: Option<&[u8]>) {
+        let held = match row.and_then(catalog::defined) {
+            Some(Defined::Table { id, root, name }) => {
+                self.trees.insert(root, (id, false));
+                let held = name.len() + 64;
+                self.named.insert(id, name);
+                held
+            }
+            Some(Defined::LongValues { table, root }) => {
+                self.trees.insert(root, (table, true));
+                64
+            }
+            None => return,
+        };
+        self.held += held;
+        self.check_budget();
+    }
+
+    /// The table whose rows or long values the tree rooted at `root` holds. What the logs
+    /// define comes before the catalog on disk, which may be older.
+    fn table_of(&self, root: u32) -> (Option<String>, bool) {
+        let tables = &self.db.catalog().tables;
+        if let Some(&(id, long_value)) = self.trees.get(&root) {
+            let name = self.named.get(&id).cloned().or_else(|| {
+                let table = tables.iter().find(|t| t.table_id == id);
+                table.map(|t| t.name.clone())
+            });
+            return (name, long_value);
+        }
+        let tree = Some(root);
+        let table = tables
+            .iter()
+            .find(|t| Some(t.fdp_page) == tree || t.lv_fdp_page == tree);
+        let long_value = table.is_some_and(|t| t.lv_fdp_page == tree);
+        (table.map(|t| t.name.clone()), long_value)
     }
 
     /// Saves what undoing an applied change will need.
@@ -1345,7 +1386,10 @@ pub(crate) mod tst {
     use super::*;
     use crate::ese::column::ColumnType;
     use crate::fixtures::logs::LogBuilder;
-    use crate::fixtures::{EseDbBuilder, FIRST_TABLE_PAGE, PAGE_SIZE, Record, TableBuilder};
+    use crate::fixtures::{
+        CATALOG_PAGE, EseDbBuilder, FIRST_TABLE_PAGE, PAGE_SIZE, Record, TableBuilder,
+        msys_objects_columns,
+    };
 
     const DBID: u8 = 1;
     const PAGE: u32 = FIRST_TABLE_PAGE;
@@ -2515,6 +2559,57 @@ pub(crate) mod tst {
             error(&outcome),
             ReplayError::BadRecord { kind: 48, .. }
         ));
+    }
+
+    /// A catalog row for table 7: its own, or with `kind` 4 that of its long values.
+    fn catalog_row(kind: i16, tree: u32, name: &str) -> Vec<u8> {
+        let data = Record::new()
+            .long(1, 7)
+            .short(2, kind)
+            .long(3, if kind == 1 { 7 } else { 8 })
+            .long(4, tree as i32)
+            .variable(128, name.as_bytes().to_vec())
+            .encode(&msys_objects_columns())
+            .unwrap();
+        let key = [0x7F, kind as u8];
+        let mut body = words(&[key.len(), 0, data.len()]);
+        body.extend(key);
+        body.extend(data);
+        let mut record = row(Rec {
+            page: CATALOG_PAGE,
+            body,
+            ..Rec::default()
+        });
+        record[36..40].copy_from_slice(&CATALOG_PAGE.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn rows_of_a_table_the_logs_create_carry_its_name() {
+        let in_tree = |tree: u32| {
+            let mut record = split_free(tree);
+            record[36..40].copy_from_slice(&tree.to_le_bytes());
+            record
+        };
+        let records = [
+            begin(),
+            catalog_row(1, 100, "Made"),
+            catalog_row(4, 101, "LV"),
+            in_tree(100),
+            in_tree(101),
+            commit(),
+        ];
+        // Listing needs no page to apply to, only dbtimes the file is past.
+        let db = database(9);
+        let (_, events) = run_files("made", files(&records, 8), &db, 1 << 20);
+        let changes = changes(&events);
+        assert_eq!(
+            changes[2..]
+                .iter()
+                .map(|c| (c.table.as_deref(), c.long_value))
+                .collect::<Vec<_>>(),
+            [(Some("Made"), false), (Some("Made"), true)]
+        );
     }
 
     /// The key of the node on `line` of the table's page.

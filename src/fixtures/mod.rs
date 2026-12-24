@@ -780,7 +780,7 @@ impl EseDbBuilder {
 /// `MSysObjects`' schema, as far as a fixture writes it. Must stay byte-compatible with the
 /// hardcoded copy in [`crate::ese::catalog`]: ids 1..=7 are the fixed prefix a fixture fills, and
 /// 128 is `Name`.
-fn msys_objects_columns() -> Vec<ColumnDef> {
+pub(crate) fn msys_objects_columns() -> Vec<ColumnDef> {
     TableBuilder::new(
         "MSysObjects",
         &[
