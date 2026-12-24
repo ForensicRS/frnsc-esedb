@@ -4,11 +4,12 @@
 //! scheme. XPRESS (3) is followed by the uncompressed size and a Plain LZ77 stream as Microsoft
 //! specifies it in `[MS-XCA]` section 2.4. The 7-bit schemes (1 for bytes, 2 for UTF-16) have
 //! no published specification: they pack 7-bit characters, low bits first, and the low three bits
-//! of the first byte say how many bits of the last byte count.
+//! of the first byte say how many bits of the last byte count. LZ4 (7) is followed by the
+//! uncompressed size and an LZ4 block.
 
 /// Decompress `data`, header byte included. `None` when it is cut, malformed, of an unknown
-/// scheme, or does not come to exactly the size it says. The result is at most 64 KiB (XPRESS
-/// declares 16 bits of size) or twice the input (7-bit).
+/// scheme, or does not come to exactly the size it says. The result is at most 64 KiB (XPRESS and
+/// LZ4 declare 16 bits of size) or twice the input (7-bit).
 pub fn decompress(data: &[u8]) -> Option<Vec<u8>> {
     let (&first, rest) = data.split_first()?;
     match first >> 3 {
@@ -18,8 +19,60 @@ pub fn decompress(data: &[u8]) -> Option<Vec<u8>> {
             let (size, stream) = rest.split_first_chunk::<2>()?;
             plain_lz77(stream, usize::from(u16::from_le_bytes(*size)))
         }
+        7 => {
+            let (size, block) = rest.split_first_chunk::<2>()?;
+            lz4_block(block, usize::from(u16::from_le_bytes(*size)))
+        }
         _ => None,
     }
+}
+
+/// An LZ4 block, as its format specification describes it, coming to exactly `size` bytes.
+fn lz4_block(input: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(size);
+    let mut at = 0;
+    loop {
+        let token = *input.get(at)?;
+        at += 1;
+        let literals = lz4_length(input, &mut at, token >> 4)?;
+        let end = at.checked_add(literals)?;
+        if literals > size - out.len() {
+            return None;
+        }
+        out.extend_from_slice(input.get(at..end)?);
+        at = end;
+        // The last sequence is literals alone.
+        if at == input.len() {
+            return (out.len() == size).then_some(out);
+        }
+        let back = usize::from(u16::from_le_bytes(*input.get(at..)?.first_chunk()?));
+        at += 2;
+        let length = lz4_length(input, &mut at, token & 0x0F)? + 4;
+        if back == 0 || back > out.len() || length > size - out.len() {
+            return None;
+        }
+        // Byte by byte: a match may run into what it is writing.
+        for from in out.len() - back..out.len() - back + length {
+            let byte = out[from];
+            out.push(byte);
+        }
+    }
+}
+
+/// A length of fifteen goes on in bytes, the last of them below 255.
+fn lz4_length(input: &[u8], at: &mut usize, nibble: u8) -> Option<usize> {
+    let mut length = usize::from(nibble);
+    if nibble == 15 {
+        loop {
+            let more = *input.get(*at)?;
+            *at += 1;
+            length = length.checked_add(usize::from(more))?;
+            if more != 255 {
+                break;
+            }
+        }
+    }
+    Some(length)
 }
 
 fn seven_bit(first: u8, packed: &[u8], wide: bool) -> Option<Vec<u8>> {
@@ -176,5 +229,46 @@ mod tests {
         assert_eq!(decompress(&[0x0c]), None, "no characters");
         // Seven bits' worth of last byte that no character boundary explains.
         assert_eq!(decompress(&[0x08, 0xe1]), None);
+    }
+
+    /// `0x38`, the size, then an LZ4 block.
+    fn lz4(size: u16, block: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x38];
+        data.extend(size.to_le_bytes());
+        data.extend(block);
+        data
+    }
+
+    #[test]
+    fn lz4_literals_and_matches() {
+        // Three literals, nine bytes copied from three back, then two literals.
+        let block = [0x35, b'a', b'b', b'c', 3, 0, 0x20, b'x', b'y'];
+        assert_eq!(
+            decompress(&lz4(14, &block)).as_deref(),
+            Some(&b"abcabcabcabcxy"[..])
+        );
+        // Lengths past fourteen go on in further bytes.
+        let mut long = vec![0xF0, 5];
+        long.extend([b'q'; 20]);
+        assert_eq!(decompress(&lz4(20, &long)), Some(vec![b'q'; 20]));
+        let run = [0x1F, b'z', 1, 0, 255, 0, 0x00];
+        assert_eq!(decompress(&lz4(275, &run)), Some(vec![b'z'; 275]));
+    }
+
+    #[test]
+    fn lz4_that_does_not_come_to_its_size_is_refused() {
+        let block = [0x35, b'a', b'b', b'c', 3, 0, 0x20, b'x', b'y'];
+        for size in [13, 15] {
+            assert_eq!(decompress(&lz4(size, &block)), None);
+        }
+        for cut in 0..block.len() {
+            assert_eq!(decompress(&lz4(14, &block[..cut])), None);
+        }
+        // A match reaching back past the start, and one of no distance.
+        for offset in [4, 0] {
+            let mut bad = block;
+            bad[4] = offset;
+            assert_eq!(decompress(&lz4(14, &bad)), None);
+        }
     }
 }

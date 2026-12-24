@@ -13,7 +13,7 @@ use forensic_rs::err::ForensicResult;
 
 use crate::EseDb;
 use crate::ese::lgpos::Lgpos;
-use crate::ese::log::record::{le_u16, le_u64, type_name};
+use crate::ese::log::record::{le_u16, le_u32, le_u64, type_name};
 use crate::ese::log::stream::{RecordStream, StreamError, StreamErrorKind};
 use crate::ese::log::survey::{follow_attachment, moved_pages};
 use crate::ese::reader::PageReader;
@@ -24,6 +24,7 @@ use super::{EseLogSet, LogFile};
 
 mod page;
 mod record;
+mod split;
 mod structure;
 
 /// Node flags: a version exists, the node is deleted, its key starts with the page's prefix.
@@ -219,14 +220,20 @@ fn file_pages(db: &EseDb) -> u32 {
 
 /// The dbtime the file's page `number` carries; `None` past the end of the file.
 fn file_dbtime(db: &EseDb, number: u32) -> Option<u64> {
+    file_head(db, number).map(|(dbtime, _)| dbtime)
+}
+
+/// The dbtime and flags of the file's page `number`, read without its tags: a page a later
+/// change emptied has none to read.
+fn file_head(db: &EseDb, number: u32) -> Option<(u64, u32)> {
     let header = db.header();
     let offset = header.page_to_file_offset(u64::from(number)).ok()?;
     let bytes = db
         .reader()
         .read_page(usize::try_from(offset).ok()?, header.page_size as usize)
         .ok()?;
-    bytes.get(8..16)?;
-    Some(le_u64(&bytes, 8))
+    bytes.get(..40)?;
+    Some((le_u64(&bytes, 8), le_u32(&bytes, 36)))
 }
 
 /// A record kept until its macro ends.
@@ -681,7 +688,7 @@ impl Replay<'_, '_> {
                     self.close_macro(records, kind == 12);
                 }
             }
-            29..=39 | 93 => {
+            29..=39 | 93 | 62 => {
                 let key = (session, le_u64(bytes, 8));
                 match self.macros.get_mut(&key) {
                     Some(records) => {
@@ -698,6 +705,10 @@ impl Replay<'_, '_> {
                             self.close_macro(records, false);
                         }
                     }
+                    // A split outside a macro is not something the engine writes.
+                    // Its macro began before the logs read: recovery skips it, the file
+                    // having it already.
+                    None if kind == 62 => self.orphan_split(bytes, at, current),
                     None => self.row(bytes, at, current, true),
                 }
             }
@@ -729,6 +740,31 @@ impl Replay<'_, '_> {
         file_pages(self.db).saturating_add(u32::try_from(gained).unwrap_or(u32::MAX))
     }
 
+    /// The dbtime of the page as replayed so far; `None` past the end of the file.
+    fn dbtime_of(&self, number: u32) -> Option<u64> {
+        self.pages
+            .get(&number)
+            .map(EditPage::dbtime)
+            .or_else(|| file_dbtime(self.db, number))
+    }
+
+    /// A split record of no macro: nothing to do if every page it touches is past it.
+    fn orphan_split(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
+        if bytes.get(3).copied() != current || !self.applies(at) {
+            return;
+        }
+        let Some(split) = split::Split::parse(bytes) else {
+            return self.fail(ReplayError::BadRecord { kind: 62, at });
+        };
+        let behind = split.pages().into_iter().find(|&page| {
+            self.dbtime_of(page)
+                .is_none_or(|dbtime| dbtime < split.dbtime)
+        });
+        if let Some(page) = behind {
+            self.fail(ReplayError::Mismatch { page, at });
+        }
+    }
+
     /// Makes the pages a record creates, where the file does not already hold them newer.
     fn structure(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
         let kind = bytes.first().copied().unwrap_or(0);
@@ -748,9 +784,8 @@ impl Replay<'_, '_> {
             if number == 0 || number > limit {
                 return self.fail(ReplayError::BadPage { page: number, at });
             }
-            let held = self.pages.get(&number).map(EditPage::dbtime);
-            if held
-                .or_else(|| file_dbtime(self.db, number))
+            if self
+                .dbtime_of(number)
                 .is_some_and(|dbtime| dbtime >= structure.dbtime)
             {
                 continue;
@@ -809,10 +844,91 @@ impl Replay<'_, '_> {
 
     /// Applies what a macro held if it committed; otherwise only lists it.
     fn close_macro(&mut self, records: Vec<Held>, committed: bool) {
+        let weight: usize = records.iter().map(|h| held_weight(&h.bytes)).sum();
+        self.held = self.held.saturating_sub(weight);
+        if records.iter().any(|h| h.bytes.first() == Some(&62)) {
+            return self.close_split(&records, committed);
+        }
         for held in records {
-            self.held = self.held.saturating_sub(held_weight(&held.bytes));
             self.row(&held.bytes, held.at, held.current, committed);
         }
+    }
+
+    /// A macro that splits a page: its levels and the row record it makes room for are redone
+    /// together.
+    fn close_split(&mut self, records: &[Held], committed: bool) {
+        let mut levels = Vec::new();
+        let (mut operation, mut others) = (None, Vec::new());
+        for held in records {
+            if Some(held.bytes.get(3).copied()) != Some(held.current) {
+                continue;
+            }
+            match held.bytes.first() {
+                Some(62) => match split::Split::parse(&held.bytes) {
+                    Some(level) => levels.push(level),
+                    None => {
+                        return self.fail(ReplayError::BadRecord {
+                            kind: 62,
+                            at: held.at,
+                        });
+                    }
+                },
+                Some(29 | 31 | 33) if operation.is_none() => match RowRecord::parse(&held.bytes) {
+                    Some(record) => operation = Some((split::Operation { record }, held)),
+                    None => others.push(held),
+                },
+                _ => others.push(held),
+            }
+        }
+        // Undo data and the like take the usual way.
+        for held in others {
+            self.row(&held.bytes, held.at, held.current, committed);
+        }
+        let (Some(first), false) = (records.first(), levels.is_empty()) else {
+            return;
+        };
+        let before_attach = first.at <= self.db.header().attach_position;
+        let mut applied = None;
+        if committed && self.applies(first.at) {
+            match self.split(&levels, operation.as_ref().map(|(o, _)| o), first.at) {
+                Ok(done) => applied = done,
+                Err(error) => self.fail(error),
+            }
+        }
+        if committed && records.first().is_some_and(|h| h.bytes.get(28) != Some(&0)) {
+            // Undoing the split is what an open transaction would need.
+            let session = le_u16(&first.bytes, 1);
+            self.sessions.entry(session).or_default().changed = true;
+        }
+        let Some((operation, held)) = operation else {
+            return;
+        };
+        let record = operation.record;
+        let transaction = (committed && record.level > 0).then(|| {
+            let state = self.sessions.entry(record.session).or_default();
+            state.level = state.level.max(record.level);
+            state.changed = true;
+            Transaction {
+                session: record.session,
+                number: state.number,
+            }
+        });
+        if let Some(applied) = &applied {
+            self.remember(&record, applied);
+            self.report.applied += 1;
+        }
+        let verified = applied.is_some();
+        // A split that found its pages newer than itself is in the file.
+        let in_file =
+            committed && !verified && !before_attach && self.failed.is_none() && !self.listing;
+        self.list(
+            &record,
+            &held.bytes,
+            held.at,
+            transaction,
+            applied,
+            (verified, in_file, true),
+        );
     }
 
     fn end(&mut self, session: u16, outcome: Outcome) {
@@ -888,10 +1004,21 @@ impl Replay<'_, '_> {
         let apply_it = happened && self.failed.is_none() && !self.listing && !before_attach;
         if apply_it {
             match self.page(record.page) {
-                None => self.fail(ReplayError::BadPage {
-                    page: record.page,
-                    at,
-                }),
+                // Unreadable and yet past the record: there is nothing to redo.
+                None => match file_head(self.db, record.page) {
+                    Some((dbtime, flags)) if dbtime >= record.dbtime => {
+                        rows = flags & LEAF != 0 && flags & SPACE_TREE == 0;
+                        in_file = true;
+                        self.report.skipped += 1;
+                        if matches!(record.op, Op::Delta { .. }) {
+                            self.remember(&record, &Applied::default());
+                        }
+                    }
+                    _ => self.fail(ReplayError::BadPage {
+                        page: record.page,
+                        at,
+                    }),
+                },
                 Some((mut page, held)) => {
                     rows = page.flags() & LEAF != 0 && page.flags() & SPACE_TREE == 0;
                     let dbtime = page.dbtime();
@@ -936,13 +1063,33 @@ impl Replay<'_, '_> {
                 }
             }
         }
+        self.list(
+            &record,
+            bytes,
+            at,
+            transaction,
+            change,
+            (verified, in_file, rows),
+        );
+    }
+
+    /// Hands the change a row record makes to whoever listens, unless it is not one of rows.
+    fn list(
+        &mut self,
+        record: &RowRecord<'_>,
+        bytes: &[u8],
+        at: Lgpos,
+        transaction: Option<Transaction>,
+        change: Option<Applied>,
+        (verified, in_file, rows): (bool, bool, bool),
+    ) {
         let Some(kind) = change_kind(&record.op) else {
             return;
         };
         if !rows || record.space {
             return;
         }
-        let change = change.unwrap_or_else(|| unverified(&record));
+        let change = change.unwrap_or_else(|| unverified(record));
         let tree = Some(record.tree);
         let table = self
             .db
@@ -1682,6 +1829,273 @@ pub(crate) mod tst {
         let (replayed, report) = result.unwrap();
         assert!(report.pages_changed.is_empty());
         assert_eq!(names(&replayed), ["one", "two"]);
+    }
+
+    /// A Split2 record. `pages` are the page split, the new one, its right neighbour and the
+    /// parent; `lines` are the operation's line, the first line that moves and the line count.
+    struct Split {
+        pages: [u32; 4],
+        dbtimes: (u64, u64),
+        kind: u8,
+        oper: u8,
+        lines: [u16; 3],
+        flags: [u32; 2],
+        prefix_lines: [i32; 2],
+        separator: Vec<u8>,
+        prefix_new: Vec<u8>,
+    }
+
+    impl Default for Split {
+        fn default() -> Self {
+            Self {
+                pages: [PAGE, 0, 0, 0],
+                dbtimes: (5, 6),
+                kind: 1,
+                oper: 0,
+                lines: [0; 3],
+                flags: [0; 2],
+                prefix_lines: [-1; 2],
+                separator: Vec::new(),
+                prefix_new: Vec::new(),
+            }
+        }
+    }
+
+    fn split(s: Split) -> Vec<u8> {
+        let [page, new, right, parent] = s.pages;
+        let (before, after) = s.dbtimes;
+        let mut out = page_head(62, 110, page, after, before);
+        out[28] = 1;
+        put(&mut out, 32, &[new, right]);
+        put(&mut out, 48, &[parent]);
+        // The tree and the object the fixture's table is.
+        put(&mut out, 60, &[PAGE, shape(&database(5), PAGE).1]);
+        out[68] = s.kind;
+        out[69] = s.oper;
+        for (at, value) in [70, 72, 74].into_iter().zip(s.lines) {
+            out[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        put(&mut out, 76, &s.flags);
+        put(&mut out, 88, &s.prefix_lines.map(|line| line as u32));
+        out[98..100].copy_from_slice(&(s.prefix_new.len() as u16).to_le_bytes());
+        out[100..102].copy_from_slice(&(s.separator.len() as u16).to_le_bytes());
+        out.extend(s.separator);
+        out.extend(s.prefix_new);
+        out
+    }
+
+    /// The root of the table gets the space header every real root has, then moves its two
+    /// rows and a third down into page 100. The split is at dbtime 7.
+    fn grow_down() -> Vec<Vec<u8>> {
+        let root = shape(&database(5), PAGE).0;
+        let header = space_header(1, 1, 0, [0; 4]);
+        let mut body = words(&[header.len()]);
+        body.extend(header);
+        vec![
+            extend(120),
+            begin(),
+            row(Rec {
+                kind: 38,
+                body,
+                ..Rec::default()
+            }),
+            macro_mark(11, 7),
+            split(Split {
+                pages: [PAGE, 100, 0, 0],
+                dbtimes: (6, 7),
+                kind: 0,
+                oper: 1,
+                lines: [2, 0, 3],
+                // The new leaf, and the root that stays above it.
+                flags: [root & !0x0001, root & !0x0002],
+                ..Split::default()
+            }),
+            insert(2, 6, 3, "three"),
+            macro_mark(12, 7),
+            commit(),
+        ]
+    }
+
+    #[test]
+    fn a_root_that_splits_keeps_its_rows_one_level_down() {
+        let (result, events) = run("vertical", &grow_down());
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two", "three"]);
+        assert_eq!(report.pages_changed, [PAGE, 100]);
+        // One node with no key, naming the new page.
+        let (flags, _, dbtime, _, lines) = shape(&replayed, PAGE);
+        assert_eq!((flags & 0x0002, dbtime), (0, 7));
+        assert_eq!(lines, [[&[0u8, 0][..], &100u32.to_le_bytes()].concat()]);
+        assert_eq!(shape(&replayed, 100).4.len(), 3);
+        let changes = changes(&events);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].verified && changes[0].kind == ChangeKind::Inserted);
+    }
+
+    #[test]
+    fn a_leaf_splits_to_the_right_and_its_parent_learns_of_it() {
+        let third = [0x7F, 3];
+        let mut records = grow_down();
+        records.extend([
+            begin(),
+            macro_mark(11, 9),
+            // The level above only gets the separator.
+            split(Split {
+                pages: [PAGE, 0, 0, 0],
+                dbtimes: (7, 9),
+                ..Split::default()
+            }),
+            split(Split {
+                pages: [100, 101, 0, PAGE],
+                dbtimes: (7, 9),
+                oper: 1,
+                lines: [3, 2, 4],
+                flags: [shape(&database(5), PAGE).0 & !0x0001; 2],
+                separator: third.to_vec(),
+                ..Split::default()
+            }),
+            row(Rec {
+                page: 100,
+                before: 7,
+                after: 9,
+                line: 3,
+                body: {
+                    let (key, data) = ([0x7F, 4], data(4, "four"));
+                    let mut body = words(&[key.len(), 0, data.len()]);
+                    body.extend(key);
+                    body.extend(data);
+                    body
+                },
+                ..Rec::default()
+            }),
+            macro_mark(12, 9),
+            commit(),
+        ]);
+        let (result, _) = run("right", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two", "three", "four"]);
+        assert_eq!(report.pages_changed, [PAGE, 100, 101]);
+        let links = |page| {
+            let bytes = replayed.page_bytes(page).unwrap();
+            [16, 20].map(|at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+        };
+        assert_eq!((links(100), links(101)), ([0, 101], [100, 0]));
+        assert_eq!(shape(&replayed, 100).4.len(), 2);
+        // The separator leads to the old page, what was there before it to the new one.
+        let node = |key: &[u8], page: u32| {
+            [
+                &(key.len() as u16).to_le_bytes()[..],
+                key,
+                &page.to_le_bytes(),
+            ]
+            .concat()
+        };
+        assert_eq!(
+            shape(&replayed, PAGE).4,
+            [node(&third, 100), node(&[], 101)]
+        );
+    }
+
+    #[test]
+    fn a_split_that_does_not_fit_its_page_refuses() {
+        let mut records = grow_down();
+        // Says five lines where the page and the operation give three.
+        records[4][74] = 5;
+        let outcome = run("misfit", &records);
+        assert!(matches!(
+            error(&outcome),
+            ReplayError::BadPage { page: PAGE, .. }
+        ));
+    }
+
+    /// The table's page as it was, its free space cut out as a record stores it.
+    fn image_of_the_root() -> Vec<u8> {
+        let page = database(5).page_bytes(PAGE).unwrap().into_owned();
+        let tags = usize::from(u16::from_le_bytes([page[34], page[35]]) & 0x0FFF);
+        let used = usize::from(u16::from_le_bytes([page[32], page[33]]));
+        [&page[..40 + used], &page[PAGE_SIZE - tags * 4..]].concat()
+    }
+
+    /// A split of the root at dbtime 7 whose file page is already past it.
+    fn late_split(kind: u8, lines: [u16; 3], image: &[u8]) -> Vec<Vec<u8>> {
+        let leaf = shape(&database(5), PAGE).0 & !0x0001;
+        let mut record = split(Split {
+            pages: [PAGE, 100, 0, 0],
+            dbtimes: (6, 7),
+            kind,
+            oper: 1,
+            lines,
+            flags: [leaf; 2],
+            ..Split::default()
+        });
+        record[102] = 0x01; // dehydrated
+        put(&mut record, 106, &[image.len() as u32]);
+        record.extend(image);
+        vec![
+            extend(120),
+            begin(),
+            macro_mark(11, 7),
+            record,
+            insert(2, 6, 3, "three"),
+            macro_mark(12, 7),
+            commit(),
+        ]
+    }
+
+    #[test]
+    fn a_new_page_is_built_from_the_image_of_a_page_already_past_the_split() {
+        let records = late_split(0, [2, 0, 3], &image_of_the_root());
+        let (result, events) = run_files("image", files(&records, 8), &database(9), 1 << 20);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(report.pages_changed, [100]);
+        assert_eq!(shape(&replayed, 100).4.len(), 3);
+        // The file's page had the insert, so it is listed as such.
+        let changes = changes(&events);
+        assert!(changes[0].in_file && !changes[0].verified);
+    }
+
+    #[test]
+    fn a_page_appended_needs_nothing_from_the_page_split() {
+        let records = late_split(2, [2, 2, 3], &[]);
+        let (result, _) = run_files("append", files(&records, 8), &database(9), 1 << 20);
+        let (replayed, _) = result.unwrap();
+        let lines = shape(&replayed, 100).4;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with(&data(3, "three")));
+        // Without the image, a split that moves lines cannot be redone.
+        let records = late_split(1, [2, 1, 3], &[]);
+        let outcome = run_files("no-image", files(&records, 8), &database(9), 1 << 20);
+        assert!(matches!(error(&outcome), ReplayError::BadPage { .. }));
+    }
+
+    #[test]
+    fn a_split_begun_before_the_logs_read_is_skipped_if_the_file_has_it() {
+        let record = split(Split {
+            pages: [PAGE, 0, 0, 0],
+            dbtimes: (6, 7),
+            ..Split::default()
+        });
+        let records = [record];
+        let (result, _) = run_files("orphan", files(&records, 8), &database(9), 1 << 20);
+        assert!(result.unwrap().1.pages_changed.is_empty());
+        let outcome = run_files("orphan-due", files(&records, 8), &database(5), 1 << 20);
+        assert!(matches!(
+            error(&outcome),
+            ReplayError::Mismatch { page: PAGE, .. }
+        ));
+    }
+
+    #[test]
+    fn a_row_record_for_a_page_the_file_holds_newer_needs_no_page_to_read() {
+        // A tag count no page can hold.
+        let db = database_with(9, |bytes| {
+            let at = (PAGE as usize + 1) * PAGE_SIZE + 34;
+            bytes[at..at + 2].copy_from_slice(&0x0FFFu16.to_le_bytes());
+        });
+        let records = [begin(), insert(2, 5, 3, "three"), commit()];
+        let (result, events) = run_files("unread", files(&records, 4), &db, 1 << 20);
+        assert_eq!(result.unwrap().1.skipped, 1);
+        assert!(changes(&events)[0].in_file);
     }
 
     /// The key of the node on `line` of the table's page.

@@ -19,6 +19,8 @@ use crate::ese::page::Page;
 /// Which of the two files.
 /// Page flag bits that count writes to disk: two copies with the same content need not agree.
 const FLUSH_COUNT: u32 = 0x18000;
+/// Says which checksum the page carries; checksums are not compared.
+const CHECKSUM_FORMAT: u32 = 0x2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -60,12 +62,18 @@ pub fn compare(a: &[u8], b: &[u8]) -> ForensicResult<Vec<Difference>> {
     let mut found = Vec::new();
     for index in 0..pages_a.max(pages_b) {
         let number = index as u32 + 1;
+        let at = (index + 2) * size;
+        // Recovery cuts a file after its last page in use: what it cuts holds nothing.
+        let holds = |file: &[u8]| file[at..at + size].iter().any(|&byte| byte != 0);
         if index >= pages_a {
-            found.push(Difference::OnlyIn(Side::B, number));
+            if holds(b) {
+                found.push(Difference::OnlyIn(Side::B, number));
+            }
         } else if index >= pages_b {
-            found.push(Difference::OnlyIn(Side::A, number));
+            if holds(a) {
+                found.push(Difference::OnlyIn(Side::A, number));
+            }
         } else {
-            let at = (index + 2) * size;
             compare_page(
                 (&a[at..at + size], &header_a),
                 (&b[at..at + size], &header_b),
@@ -115,8 +123,8 @@ fn compare_page(
         found.push(Difference::Dbtime(number, dbtimes.0, dbtimes.1));
     }
     let flags = (
-        a.header.page_flags & !FLUSH_COUNT,
-        b.header.page_flags & !FLUSH_COUNT,
+        a.header.page_flags & !(FLUSH_COUNT | CHECKSUM_FORMAT),
+        b.header.page_flags & !(FLUSH_COUNT | CHECKSUM_FORMAT),
     );
     if flags.0 != flags.1 {
         found.push(Difference::Flags(number, flags.0, flags.1));
@@ -278,6 +286,30 @@ mod tests {
     }
 
     #[test]
+    fn how_a_checksum_is_made_is_not_a_difference() {
+        let a = database();
+        let mut b = a.clone();
+        b[start(FIRST_TABLE_PAGE) + 37] ^= 0x20;
+        assert_eq!(compare(&a, &b).unwrap(), []);
+    }
+
+    #[test]
+    fn pages_past_the_other_end_that_hold_nothing_are_no_difference() {
+        let a = database();
+        let mut b = a.clone();
+        b.resize(a.len() + 2 * PAGE_SIZE, 0);
+        assert_eq!(compare(&a, &b).unwrap(), []);
+        assert_eq!(compare(&b, &a).unwrap(), []);
+        // One byte written, and the page counts again.
+        b[a.len() + PAGE_SIZE] = 1;
+        let number = (a.len() / PAGE_SIZE) as u32;
+        assert_eq!(
+            compare(&a, &b).unwrap(),
+            [Difference::OnlyIn(Side::B, number)]
+        );
+    }
+
+    #[test]
     fn a_tag_less_is_reported_as_a_count() {
         let a = database();
         let mut b = a.clone();
@@ -300,7 +332,7 @@ mod tests {
         let a = database();
         let mut b = a.clone();
         let pages = (a.len() / PAGE_SIZE - 2) as u32;
-        b.extend(vec![0; PAGE_SIZE * 2]);
+        b.extend(vec![1; PAGE_SIZE * 2]);
         assert_eq!(
             compare(&a, &b).unwrap(),
             [

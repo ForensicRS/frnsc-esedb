@@ -8,6 +8,8 @@ use crate::ese::page::Page;
 
 /// Page flag saying the free space was overwritten; a change to the page ends it.
 const SCRUBBED: u32 = 0x4000;
+/// Page flag saying which checksum the page carries.
+const NEW_CHECKSUM_FORMAT: u32 = 0x2000;
 /// The tag count's low bits; the top four count the reserved tags on new enough databases.
 const COUNT_MASK: u16 = 0x0FFF;
 
@@ -161,6 +163,25 @@ impl EditPage {
 
     pub(crate) fn flags(&self) -> u32 {
         self.head_u32(36)
+    }
+
+    /// Gives the page other flags. How its checksum is made stays as it was.
+    pub(crate) fn set_flags(&mut self, flags: u32) {
+        let kept = self.flags() & NEW_CHECKSUM_FORMAT;
+        self.put(36, &(flags | kept).to_le_bytes());
+    }
+
+    pub(crate) fn set_previous(&mut self, page: u32) {
+        self.put(16, &page.to_le_bytes());
+    }
+
+    pub(crate) fn set_next(&mut self, page: u32) {
+        self.put(20, &page.to_le_bytes());
+    }
+
+    pub(crate) fn set_links(&mut self, previous: u32, next: u32) {
+        self.set_previous(previous);
+        self.set_next(next);
     }
 
     /// Bytes the page takes in memory, for a budget.
