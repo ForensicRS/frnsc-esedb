@@ -53,33 +53,6 @@ pub const TABLES: &[(&str, u8)] = &[
     ("PushNotification", TableFlags::PUSH_NOTIFICATION),
 ];
 
-/// Emits one [`ForensicData`] per SRUM event of every `SRUDB.dat` the run's [`ArtifactCatalog`]
-/// locates.
-///
-/// Stateless (`&self`): the open database, its ID index and the registered sources all live
-/// inside the [`ParserRun::Push`] closure [`Self::open`] returns — the timeline iterators borrow
-/// the open [`SrumDatabase`], so the whole borrow chain has to stay in one stack frame.
-///
-/// # Requires an artifact catalog
-///
-/// The database is located exclusively through [`ParseContext::locate_artifact_files`] over
-/// [`DEFINITION`]: at the location the definition names, or, on a collection with its own
-/// layout, by the file name it ends in (`SRUDB.dat`); every record says which in
-/// `artifact.located_by`. There is deliberately no local glob list here to drift from the
-/// knowledge base. A run with no catalog cannot be served and [`Self::can_parse`] returns
-/// `false`.
-///
-/// # What a record carries
-///
-/// Every integer foreign key is kept verbatim (`srum.app_id`, `srum.user_id`) beside whatever
-/// `SruDbIdMapTable` resolved it to, and an id the map does not cover simply has no resolved
-/// field — never a guessed one. `@timestamp` is the row's own `TimeStamp` column, the moment
-/// SRUM sampled the counters.
-///
-/// The `AppTimeline` per-second activity bitmaps are deliberately **not** flattened into
-/// records: they are blobs with no `Field` representation, and a record set carrying thirteen of
-/// them per row would be unusable. Every aggregate seconds counter beside them *is* carried, and
-/// the bitmaps stay reachable through [`SrumDatabase::app_timeline`].
 /// The SRUM databases of a source, as the parser finds them, and what kept the search from being
 /// whole.
 pub fn locate_databases(
@@ -116,6 +89,33 @@ fn located(ctx: &ParseContext<'_>) -> ForensicResult<Located> {
     Ok((located.files, problems))
 }
 
+/// Emits one [`ForensicData`] per SRUM event of every `SRUDB.dat` the run's [`ArtifactCatalog`]
+/// locates.
+///
+/// Stateless (`&self`): the open database, its ID index and the registered sources all live
+/// inside the [`ParserRun::Push`] closure [`Self::open`] returns — the timeline iterators borrow
+/// the open [`SrumDatabase`], so the whole borrow chain has to stay in one stack frame.
+///
+/// # Requires an artifact catalog
+///
+/// The database is located exclusively through [`ParseContext::locate_artifact_files`] over
+/// [`DEFINITION`]: at the location the definition names, or, on a collection with its own
+/// layout, by the file name it ends in (`SRUDB.dat`); every record says which in
+/// `artifact.located_by`. There is deliberately no local glob list here to drift from the
+/// knowledge base. A run with no catalog cannot be served and [`Self::can_parse`] returns
+/// `false`.
+///
+/// # What a record carries
+///
+/// Every integer foreign key is kept verbatim (`srum.app_id`, `srum.user_id`) beside whatever
+/// `SruDbIdMapTable` resolved it to, and an id the map does not cover simply has no resolved
+/// field — never a guessed one. `@timestamp` is the row's own `TimeStamp` column, the moment
+/// SRUM sampled the counters.
+///
+/// The `AppTimeline` per-second activity bitmaps are deliberately **not** flattened into
+/// records: they are blobs with no `Field` representation, and a record set carrying thirteen of
+/// them per row would be unusable. Every aggregate seconds counter beside them *is* carried, and
+/// the bitmaps stay reachable through [`SrumDatabase::app_timeline`].
 pub struct SrumParserFactory {
     descriptor: ParserDescriptor,
 }
