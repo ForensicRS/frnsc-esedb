@@ -51,6 +51,31 @@ impl EditPage {
         })
     }
 
+    /// A page made from nothing: no tags, no neighbours.
+    pub(crate) fn fresh(
+        header: &Header,
+        number: u32,
+        object: u32,
+        flags: u32,
+        dbtime: u64,
+    ) -> Self {
+        let size = header.page_size as usize;
+        let extended = size >= 16 << 10 && header.file_format_revision >= 0x11;
+        let mut page = Self {
+            head: vec![0; if extended { 80 } else { 40 }],
+            tags: Vec::new(),
+            reserved: 1,
+            large: crate::ese::tag::large_page_tags(header.file_format_revision, header.page_size),
+            size,
+        };
+        page.put(8, &dbtime.to_le_bytes());
+        page.put(24, &object.to_le_bytes());
+        page.put(36, &flags.to_le_bytes());
+        // Large pages name themselves past the first forty bytes.
+        page.put(64, &u64::from(number).to_le_bytes());
+        page
+    }
+
     #[cfg(test)]
     pub(crate) fn empty(size: usize, header_size: usize, large: bool) -> Self {
         Self {

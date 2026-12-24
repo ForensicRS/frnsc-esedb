@@ -56,6 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::copy(database, out)?;
         let mut file = std::fs::OpenOptions::new().write(true).open(out)?;
         let size = u64::from(replayed.header().page_size);
+        if u64::from(report.last_page) > file.metadata()?.len() / size - 2 {
+            file.set_len((u64::from(report.last_page) + 2) * size)?;
+        }
         for &number in &report.pages_changed {
             // The header takes the first two pages; page N follows at (N + 1) pages in.
             file.seek(SeekFrom::Start((u64::from(number) + 1) * size))?;

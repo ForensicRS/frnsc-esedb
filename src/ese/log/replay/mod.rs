@@ -24,6 +24,7 @@ use super::{EseLogSet, LogFile};
 
 mod page;
 mod record;
+mod structure;
 
 /// Node flags: a version exists, the node is deleted, its key starts with the page's prefix.
 const VERSION: u8 = 0x01;
@@ -169,6 +170,8 @@ pub struct Report {
     pub skipped: u64,
     /// Numbers of the pages the replay changed, in order.
     pub pages_changed: Vec<u32>,
+    /// How many pages the database has after the replay, which may be more than the file does.
+    pub last_page: u32,
     /// Where reading stopped short of the end of the logs: what follows is neither applied nor
     /// listed.
     pub cut_off: Option<Lgpos>,
@@ -197,12 +200,33 @@ pub fn replay(
         held: 0,
         sessions: HashMap::new(),
         macros: HashMap::new(),
-        report: Report::default(),
+        report: Report {
+            last_page: file_pages(db),
+            ..Report::default()
+        },
         failed: None,
         listing: last == 0,
     };
     replay.run(set, first, last);
     replay.finish()
+}
+
+/// How many pages the file holds, past its header and the header's copy.
+fn file_pages(db: &EseDb) -> u32 {
+    let pages = db.reader().total_size() / db.header().page_size as usize;
+    u32::try_from(pages.saturating_sub(2)).unwrap_or(u32::MAX)
+}
+
+/// The dbtime the file's page `number` carries; `None` past the end of the file.
+fn file_dbtime(db: &EseDb, number: u32) -> Option<u64> {
+    let header = db.header();
+    let offset = header.page_to_file_offset(u64::from(number)).ok()?;
+    let bytes = db
+        .reader()
+        .read_page(usize::try_from(offset).ok()?, header.page_size as usize)
+        .ok()?;
+    bytes.get(8..16)?;
+    Some(le_u64(&bytes, 8))
 }
 
 /// A record kept until its macro ends.
@@ -536,7 +560,7 @@ fn change_kind(op: &Op<'_>) -> Option<ChangeKind> {
 fn changes_no_page(kind: u8) -> bool {
     matches!(
         kind,
-        0..=12 | 15 | 17..=23 | 42 | 46 | 49..=57 | 59..=61 | 67..=73 | 79 | 80 | 92 | 97 | 98
+        0..=12 | 15 | 17..=23 | 42 | 46 | 49..=57 | 59..=61 | 67 | 69..=73 | 79 | 80 | 92 | 97 | 98
     )
 }
 
@@ -677,14 +701,11 @@ impl Replay<'_, '_> {
                     None => self.row(bytes, at, current, true),
                 }
             }
-            // CreateDB of this database: every page of it is built by the logs.
-            14 => {
-                if Some(third) == current {
-                    self.fail(ReplayError::Unsupported { kind, at });
-                }
-            }
-            // AttachDB and DetachDB are followed above.
-            16 => {}
+            // CreateDB, AttachDB and DetachDB are followed above. A new database's pages
+            // come from the records that make them.
+            14 | 16 => {}
+            24 | 25 | 58 | 95 => self.structure(bytes, at, current),
+            68 => self.extend(bytes, at, current),
             _ if changes_no_page(kind) => {}
             _ => {
                 // Records that name their database and pages: only ours matter. Any other
@@ -694,6 +715,96 @@ impl Replay<'_, '_> {
                 }
             }
         }
+    }
+
+    /// Whether records at `at` are applied to pages: recovery skips what was logged before
+    /// the database was attached.
+    fn applies(&self, at: Lgpos) -> bool {
+        self.failed.is_none() && !self.listing && at > self.db.header().attach_position
+    }
+
+    /// The furthest page the database may grow to: the budget bounds what it gains.
+    fn page_limit(&self) -> u32 {
+        let gained = self.options.max_bytes / self.db.header().page_size as usize;
+        file_pages(self.db).saturating_add(u32::try_from(gained).unwrap_or(u32::MAX))
+    }
+
+    /// Makes the pages a record creates, where the file does not already hold them newer.
+    fn structure(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
+        let kind = bytes.first().copied().unwrap_or(0);
+        if bytes.get(3).copied() != current || !self.applies(at) {
+            return;
+        }
+        let Some(structure) = structure::parse(bytes) else {
+            return self.fail(ReplayError::BadRecord { kind, at });
+        };
+        if structure.level > 0 {
+            // Undoing it is what an open transaction would need.
+            self.sessions.entry(le_u16(bytes, 1)).or_default().changed = true;
+        }
+        let limit = self.page_limit();
+        for fresh in structure.fresh {
+            let number = fresh.number;
+            if number == 0 || number > limit {
+                return self.fail(ReplayError::BadPage { page: number, at });
+            }
+            let held = self.pages.get(&number).map(EditPage::dbtime);
+            if held
+                .or_else(|| file_dbtime(self.db, number))
+                .is_some_and(|dbtime| dbtime >= structure.dbtime)
+            {
+                continue;
+            }
+            let header = self.db.header();
+            let mut page =
+                EditPage::fresh(header, number, fresh.object, fresh.flags, structure.dbtime);
+            if let Some(external) = fresh.external {
+                page.set_external(external);
+                for (line, value) in fresh.lines.into_iter().enumerate() {
+                    if !page.insert(line, 0, value) {
+                        return self.fail(ReplayError::BadPage { page: number, at });
+                    }
+                }
+            }
+            // The page it replaces, if one was held, goes out of the count.
+            if let Some(old) = self.pages.remove(&number) {
+                self.held = self.held.saturating_sub(old.weight());
+            }
+            self.report.last_page = self.report.last_page.max(number);
+            self.keep(number, page);
+        }
+        let Some(root) = structure.reheaded else {
+            return;
+        };
+        let number = root.page;
+        let Some((mut page, held)) = self.page(number) else {
+            return self.fail(ReplayError::BadPage { page: number, at });
+        };
+        if page.dbtime() >= structure.dbtime {
+            if held {
+                self.keep(number, page);
+            }
+        } else if page.dbtime() != root.dbtime_before {
+            self.fail(ReplayError::Mismatch { page: number, at });
+        } else {
+            page.set_external(root.external);
+            page.set_dbtime(structure.dbtime);
+            self.keep(number, page);
+        }
+    }
+
+    /// ExtendDB: the file has more pages from here on.
+    fn extend(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
+        let Some((dbid, last)) = structure::extension(bytes) else {
+            return self.fail(ReplayError::BadRecord { kind: 68, at });
+        };
+        if Some(dbid) != current || !self.applies(at) {
+            return;
+        }
+        if last > self.page_limit() {
+            return self.fail(ReplayError::Budget);
+        }
+        self.report.last_page = self.report.last_page.max(last);
     }
 
     /// Applies what a macro held if it committed; otherwise only lists it.
@@ -936,8 +1047,11 @@ impl Replay<'_, '_> {
             }
         }
         self.report.pages_changed = self.pages.keys().copied().collect();
+        let base = self.db.shared_reader();
+        let grown = (self.report.last_page as usize + 2).saturating_mul(header.page_size as usize);
         let reader = Arc::new(Overlay {
-            base: self.db.shared_reader(),
+            size: base.total_size().max(grown),
+            base,
             pages,
         });
         let db = EseDb::from_shared(reader).map_err(|e| ReplayError::Open(e.to_string()))?;
@@ -959,6 +1073,8 @@ struct Overlay {
     base: Arc<dyn PageReader>,
     /// By offset in the file.
     pages: BTreeMap<usize, Vec<u8>>,
+    /// The file's length once grown.
+    size: usize,
 }
 
 impl PageReader for Overlay {
@@ -970,11 +1086,17 @@ impl PageReader for Overlay {
         {
             return Ok(Cow::Borrowed(slice));
         }
-        self.base.read_page(offset, size)
+        match self.base.read_page(offset, size) {
+            // Past the file's end but within what it grew to: nothing was written there.
+            Err(_) if offset.checked_add(size).is_some_and(|end| end <= self.size) => {
+                Ok(Cow::Owned(vec![0; size]))
+            }
+            read => read,
+        }
     }
 
     fn total_size(&self) -> usize {
-        self.base.total_size()
+        self.size
     }
 }
 
@@ -1393,6 +1515,173 @@ pub(crate) mod tst {
         records.extend((0..50).map(|_| insert(2, 5, 3, &"x".repeat(1000))));
         let (result, _) = run_files("macro-budget", files(&records, 40), &database(5), 20_000);
         assert_eq!(result.err(), Some(ReplayError::Budget));
+    }
+
+    /// The fixed part a structural record starts with: who, which page, and its dbtimes.
+    fn page_head(kind: u8, len: usize, page: u32, after: u64, before: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        out[0] = kind;
+        out[1..3].copy_from_slice(&SESSION.to_le_bytes());
+        out[3] = DBID;
+        out[4..8].copy_from_slice(&page.to_le_bytes());
+        out[8..16].copy_from_slice(&after.to_le_bytes());
+        out[16..24].copy_from_slice(&before.to_le_bytes());
+        out[31] = 0x04; // unique keys
+        out
+    }
+
+    fn put(record: &mut [u8], at: usize, values: &[u32]) {
+        for (i, value) in values.iter().enumerate() {
+            record[at + i * 4..at + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn new_page(page: u32, objid: u32, dbtime: u64) -> Vec<u8> {
+        let mut out = vec![95u8, 0, 0, DBID];
+        out.extend(page.to_le_bytes());
+        out.extend(objid.to_le_bytes());
+        out.extend(dbtime.to_le_bytes());
+        out
+    }
+
+    fn extend(last: u32) -> Vec<u8> {
+        let mut out = vec![68u8, 5, 0, 0, 0, DBID];
+        out.extend(last.to_le_bytes());
+        out
+    }
+
+    /// What the replayed page holds: flags, owner, dbtime, external header and lines.
+    type Shape = (u32, u32, u64, Vec<u8>, Vec<Vec<u8>>);
+
+    fn shape(db: &EseDb, page: u32) -> Shape {
+        let bytes = db.page_bytes(page).unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let dbtime = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let parsed = crate::ese::page::Page::new(Cow::Borrowed(&bytes), page, db.header()).unwrap();
+        let tags: Vec<Vec<u8>> = (0..parsed.tags.len())
+            .map(|n| parsed.get_tag(n).unwrap().data.to_vec())
+            .collect();
+        let external = tags.first().cloned().unwrap_or_default();
+        let lines = tags.into_iter().skip(1).collect();
+        (u32_at(36), u32_at(24), dbtime, external, lines)
+    }
+
+    fn space_header(primary: u32, parent: u32, flags: u8, last: [u8; 4]) -> Vec<u8> {
+        let mut out = [primary.to_le_bytes(), parent.to_le_bytes()].concat();
+        out.extend([flags, 0, 0, 0]);
+        out.extend(last);
+        out
+    }
+
+    /// A node of a space tree: the extent's last page, and how many it has.
+    fn extent(last: u32, pages: u32) -> Vec<u8> {
+        [
+            &4u16.to_le_bytes()[..],
+            &last.to_be_bytes(),
+            &pages.to_le_bytes(),
+        ]
+        .concat()
+    }
+
+    const NEW: u32 = 0x0800;
+    const ROOT_LEAF: u32 = 0x0003;
+    const SPACE_ROOT: u32 = 0x0023;
+
+    #[test]
+    fn a_new_page_past_the_end_of_the_file_is_built() {
+        let records = [extend(120), new_page(100, 33, 50)];
+        let (result, events) = run("newpage", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(report.last_page, 120);
+        assert_eq!(report.pages_changed, [100]);
+        let (flags, objid, dbtime, ..) = shape(&replayed, 100);
+        assert_eq!((flags, objid, dbtime), (NEW | 0x2_0000, 33, 50));
+        // A page in between is as a grown file has it.
+        assert!(replayed.page_bytes(90).unwrap().iter().all(|&b| b == 0));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn the_file_grows_no_further_than_the_budget() {
+        let (result, _) = run("grow", &[extend(u32::MAX - 2)]);
+        assert_eq!(result.err(), Some(ReplayError::Budget));
+        let outcome = run("far", &[new_page(u32::MAX - 2, 1, 50)]);
+        assert!(matches!(error(&outcome), ReplayError::BadPage { .. }));
+    }
+
+    #[test]
+    fn a_small_tree_has_its_space_in_its_root() {
+        let mut create = page_head(25, 48, 100, 50, 0);
+        put(&mut create, 32, &[33, 1, 5, 0x0080]);
+        let (result, _) = run("single", &[extend(120), create]);
+        let (replayed, _) = result.unwrap();
+        let (flags, objid, dbtime, external, lines) = shape(&replayed, 100);
+        assert_eq!((flags, objid, dbtime), (NEW | ROOT_LEAF | 0x0080, 33, 50));
+        // Four of the five pages are free: bits 0 to 3, the highest page first.
+        assert_eq!(external, space_header(5, 1, 0, [0, 0, 0, 0x0F]));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn a_large_tree_has_two_space_trees() {
+        let mut create = page_head(24, 56, 100, 50, 0);
+        put(&mut create, 32, &[33, 101, 102, 1, 40, 0]);
+        create[31] = 0;
+        let (result, _) = run("multiple", &[extend(160), create]);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(report.pages_changed, [100, 101, 102]);
+        let (flags, _, _, external, _) = shape(&replayed, 100);
+        assert_eq!(flags, NEW | ROOT_LEAF);
+        // More than one extent, keys that repeat, and where the owned extents start.
+        assert_eq!(external, space_header(40, 1, 0x03, 101u32.to_le_bytes()));
+        for (page, pages) in [(101, 40), (102, 37)] {
+            let (flags, objid, dbtime, external, lines) = shape(&replayed, page);
+            assert_eq!((flags, objid, dbtime), (NEW | SPACE_ROOT, 33, 50));
+            assert_eq!(external, [0; 16]);
+            assert_eq!(lines, [extent(139, pages)]);
+        }
+    }
+
+    #[test]
+    fn a_tree_outgrowing_its_root_moves_its_space_out() {
+        let mut create = page_head(25, 48, 100, 50, 0);
+        put(&mut create, 32, &[33, 1, 5, 0]);
+        let mut convert = page_head(58, 68, 100, 60, 50);
+        // Root, the two new trees, parent, the new extent's first page, both sizes, the
+        // free pages of the old extent (102 and 101) and the root's flags.
+        put(
+            &mut convert,
+            32,
+            &[33, 105, 106, 1, 105, 5, 8, 0b0011, 0x0003],
+        );
+        let (result, _) = run("convert", &[extend(120), create, convert]);
+        let (replayed, _) = result.unwrap();
+        let (_, _, dbtime, external, _) = shape(&replayed, 100);
+        assert_eq!(dbtime, 60);
+        assert_eq!(external, space_header(5, 1, 0x01, 105u32.to_le_bytes()));
+        // Owned: the first extent (100..=104) and the new one (105..=112).
+        assert_eq!(shape(&replayed, 105).4, [extent(104, 5), extent(112, 8)]);
+        // Free: two pages of the first, and the new one but for its two tree roots.
+        assert_eq!(shape(&replayed, 106).4, [extent(102, 2), extent(112, 6)]);
+    }
+
+    #[test]
+    fn a_database_created_in_the_logs_is_not_refused() {
+        let mut create = vec![0u8; 43];
+        create[0] = 14;
+        create[3] = DBID;
+        create[12..40].copy_from_slice(&SIGNATURE);
+        let (result, _) = run("createdb", &[create, new_page(PAGE, 33, 4)]);
+        assert_eq!(names(&result.unwrap().0), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_page_the_file_holds_newer_is_left_alone() {
+        let records = [new_page(PAGE, 33, 4)];
+        let (result, _) = run("held", &records);
+        let (replayed, report) = result.unwrap();
+        assert!(report.pages_changed.is_empty());
+        assert_eq!(names(&replayed), ["one", "two"]);
     }
 
     /// The key of the node on `line` of the table's page.
