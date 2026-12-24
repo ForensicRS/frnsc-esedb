@@ -6,6 +6,7 @@ pub mod compare;
 #[cfg(test)]
 mod compat_tests;
 pub mod compression;
+pub mod coverage;
 pub mod db;
 pub mod forensic_db;
 pub mod format;

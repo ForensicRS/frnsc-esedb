@@ -27,7 +27,7 @@ pub mod volume;
 
 pub use enrichment::{SrumEnrichment, WinEventEnrichment};
 pub use index::{AppEntry, SrumIdIndex};
-pub use parser::SrumParserFactory;
+pub use parser::{SrumParserFactory, locate_databases};
 pub use timeline::{TableFlags, TimelineBuilder, TimelineEvent};
 pub use volume::VolumeMap;
 
@@ -48,7 +48,7 @@ use tables::{
 use crate::EseDb;
 
 /// Name of the ID-map table inside SRUDB.dat.
-const ID_MAP_TABLE: &str = "SruDbIdMapTable";
+pub(crate) const ID_MAP_TABLE: &str = "SruDbIdMapTable";
 
 // ---------------------------------------------------------------------------
 // SrumDatabase — main entry point

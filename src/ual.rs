@@ -343,6 +343,76 @@ fn is_ese(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<bool> {
     }
 }
 
+fn has_definition(ctx: &ParseContext<'_>) -> bool {
+    ctx.sources()
+        .catalog()
+        .is_some_and(|catalog| catalog.get(DEFINITION).is_some())
+}
+
+/// The UAL databases of a source, as the parser finds them, and what kept the search from being
+/// whole.
+pub fn locate_databases(
+    ctx: &ParseContext<'_>,
+) -> ForensicResult<(Vec<FPathBuf>, Vec<ForensicError>)> {
+    let fs = ctx.vfs().ok_or_else(|| {
+        ForensicError::missing_data(
+            "FileSystem source required",
+            CompactString::const_new(PARSER_ID),
+        )
+    })?;
+    let (files, problems) = located(ctx, fs.as_ref())?;
+    Ok((files.into_iter().map(|(path, _)| path).collect(), problems))
+}
+
+type Located = (Vec<(FPathBuf, FoundBy)>, Vec<ForensicError>);
+
+fn located(ctx: &ParseContext<'_>, fs: &dyn FileSystem) -> ForensicResult<Located> {
+    let mut problems = Vec::new();
+    let found: Vec<(FPathBuf, FoundBy)> = if has_definition(ctx) {
+        let located = ctx.locate_artifact_files(&[DEFINITION])?;
+        problems.extend(located.errors);
+        problems.extend(located.unresolved.into_iter().map(|u| {
+            ForensicError::other(
+                "catalog",
+                format!(
+                    "{DEFINITION}: source {:?} was not searched: {}",
+                    u.source, u.reason
+                ),
+            )
+        }));
+        located
+            .files
+            .into_iter()
+            .map(|f| (f.path, f.found_by))
+            .collect()
+    } else {
+        let mut found = fs.glob(BUILTIN_GLOB)?;
+        found.sort();
+        found.into_iter().map(|p| (p, FoundBy::Location)).collect()
+    };
+    // `*.mdb` by name alone also matches Access databases: only an ESE file is a candidate.
+    let mut files = Vec::with_capacity(found.len());
+    for (path, found_by) in found {
+        if found_by == FoundBy::FileName {
+            match is_ese(fs, path.as_path()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!(
+                        "{PARSER_ID}: {path} is named like a UAL database but isn't ESE, skipping"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    problems.push(e.with_path(path.clone()));
+                    continue;
+                }
+            }
+        }
+        files.push((path, found_by));
+    }
+    Ok((files, problems))
+}
+
 /// [`ArtifactParserFactory`] over `WindowsUserAccessLogging`: one record per row of every UAL
 /// table, roles named from the `SystemIdentity.mdb` in the same folder.
 pub struct UalParserFactory {
@@ -390,53 +460,14 @@ impl ArtifactParserFactory for UalParserFactory {
             )
         })?;
         let mut out: Vec<ForensicResult<ForensicData>> = Vec::new();
-        let has_definition = ctx
-            .sources()
-            .catalog()
-            .is_some_and(|catalog| catalog.get(DEFINITION).is_some());
-        let files: Vec<(FPathBuf, FoundBy)> = if has_definition {
-            let located = ctx.locate_artifact_files(&[DEFINITION])?;
-            out.extend(located.errors.into_iter().map(Err));
-            out.extend(located.unresolved.into_iter().map(|u| {
-                Err(ForensicError::other(
-                    "catalog",
-                    format!(
-                        "{DEFINITION}: source {:?} was not searched: {}",
-                        u.source, u.reason
-                    ),
-                ))
-            }));
-            located
-                .files
-                .into_iter()
-                .map(|f| (f.path, f.found_by))
-                .collect()
-        } else {
-            let mut found = fs.glob(BUILTIN_GLOB)?;
-            found.sort();
-            found.into_iter().map(|p| (p, FoundBy::Location)).collect()
-        };
+        let has_definition = has_definition(ctx);
+        let (files, problems) = located(ctx, fs.as_ref())?;
+        out.extend(problems.into_iter().map(Err));
         let definition = has_definition.then_some(DEFINITION);
 
         // Open every database first, so each folder's SystemIdentity.mdb names its roles.
         let mut databases: Vec<(FPathBuf, FoundBy, EseDb)> = Vec::new();
         for (path, found_by) in files {
-            // `*.mdb` by name alone also matches Access databases: only an ESE file is a candidate.
-            if found_by == FoundBy::FileName {
-                match is_ese(fs.as_ref(), path.as_path()) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        debug!(
-                            "{PARSER_ID}: {path} is named like a UAL database but isn't ESE, skipping"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        out.push(Err(e.with_path(path.clone())));
-                        continue;
-                    }
-                }
-            }
             let opened = fs
                 .open(path.as_path())
                 .and_then(EseDb::from_virtual_file)

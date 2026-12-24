@@ -80,6 +80,42 @@ pub const TABLES: &[(&str, u8)] = &[
 /// records: they are blobs with no `Field` representation, and a record set carrying thirteen of
 /// them per row would be unusable. Every aggregate seconds counter beside them *is* carried, and
 /// the bitmaps stay reachable through [`SrumDatabase::app_timeline`].
+/// The SRUM databases of a source, as the parser finds them, and what kept the search from being
+/// whole.
+pub fn locate_databases(
+    ctx: &ParseContext<'_>,
+) -> ForensicResult<(Vec<FPathBuf>, Vec<ForensicError>)> {
+    let (files, problems) = located(ctx)?;
+    Ok((files.into_iter().map(|f| f.path).collect(), problems))
+}
+
+type Located = (Vec<LocatedFile>, Vec<ForensicError>);
+
+fn located(ctx: &ParseContext<'_>) -> ForensicResult<Located> {
+    let located = ctx.locate_artifact_files(&[DEFINITION])?;
+    // A directory that could not be listed is not "the database is absent": it is a hole in
+    // the evidence, and it stays visible as its own item.
+    let mut problems = located.errors;
+    // Likewise a source of the definition that never became a search pattern at all: that
+    // part of the definition was not examined, which is not the same as "not found".
+    // `notes` below are only how the patterns were built (which fallback was used, ...), so
+    // those are for the engineer — every record already carries the path it really came
+    // from, and how it was found.
+    problems.extend(located.unresolved.into_iter().map(|u| {
+        ForensicError::other(
+            "catalog",
+            format!(
+                "{DEFINITION}: source {:?} was not searched: {}",
+                u.source, u.reason
+            ),
+        )
+    }));
+    for note in &located.notes {
+        debug!("{PARSER_ID}: {DEFINITION}: {note}");
+    }
+    Ok((located.files, problems))
+}
+
 pub struct SrumParserFactory {
     descriptor: ParserDescriptor,
 }
@@ -154,32 +190,12 @@ impl ArtifactParserFactory for SrumParserFactory {
                 format!("unknown artifact definition: {DEFINITION}"),
             ));
         }
-        let located = ctx.locate_artifact_files(&[DEFINITION])?;
-        // A directory that could not be listed is not "the database is absent": it is a hole in
-        // the evidence, and it stays visible as its own item.
-        head.extend(located.errors.into_iter().map(Err));
-        // Likewise a source of the definition that never became a search pattern at all: that
-        // part of the definition was not examined, which is not the same as "not found".
-        // `notes` below are only how the patterns were built (which fallback was used, ...), so
-        // those are for the engineer — every record already carries the path it really came
-        // from, and how it was found.
-        head.extend(located.unresolved.into_iter().map(|u| {
-            Err(ForensicError::other(
-                "catalog",
-                format!(
-                    "{DEFINITION}: source {:?} was not searched: {}",
-                    u.source, u.reason
-                ),
-            ))
-        }));
-        for note in &located.notes {
-            debug!("{PARSER_ID}: {DEFINITION}: {note}");
-        }
+        let (files, problems) = located(ctx)?;
+        head.extend(problems.into_iter().map(Err));
 
         // Sorted by path, each path once, so emission order does not depend on the filesystem's
         // walk order, and one registered source stands for exactly one real database file.
-        let targets: Vec<(FPathBuf, FoundBy, SourceHandle)> = located
-            .files
+        let targets: Vec<(FPathBuf, FoundBy, SourceHandle)> = files
             .into_iter()
             .map(|file| {
                 let source = ctx.register_source(SourceKey::Path(file.path.as_str().to_string()));
