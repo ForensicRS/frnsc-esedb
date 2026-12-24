@@ -97,10 +97,10 @@ impl<'a> Split<'a> {
 
 /// A line with its whole key.
 #[derive(Clone)]
-struct Line {
-    flags: u8,
-    key: Vec<u8>,
-    data: Vec<u8>,
+pub(super) struct Line {
+    pub(super) flags: u8,
+    pub(super) key: Vec<u8>,
+    pub(super) data: Vec<u8>,
 }
 
 impl Line {
@@ -114,7 +114,7 @@ impl Line {
     }
 
     /// The line as the page stores it, sharing as much of `prefix` as is worth it.
-    fn encode(&self, prefix: &[u8]) -> (u8, Vec<u8>) {
+    pub(super) fn encode(&self, prefix: &[u8]) -> (u8, Vec<u8>) {
         let common = self
             .key
             .iter()
@@ -136,7 +136,7 @@ impl Line {
 }
 
 /// Every line of `page`, its key made whole.
-fn lines_of(page: &EditPage) -> Option<Vec<Line>> {
+pub(super) fn lines_of(page: &EditPage) -> Option<Vec<Line>> {
     (0..page.len())
         .map(|line| {
             let (flags, value) = page.line(line)?;
@@ -244,7 +244,7 @@ impl Replay<'_, '_> {
     }
 
     /// The page at `number` if the record still has to change it: `before` is its dbtime then.
-    fn due(
+    pub(super) fn due(
         &mut self,
         number: u32,
         dbtime: u64,
@@ -271,7 +271,7 @@ impl Replay<'_, '_> {
     }
 
     /// Keeps a changed page, stamped with the record's dbtime.
-    fn done(
+    pub(super) fn done(
         &mut self,
         number: u32,
         mut page: EditPage,
@@ -461,7 +461,7 @@ impl Replay<'_, '_> {
 }
 
 /// The page image of a record: packed with XPRESS, its free space cut out, both or neither.
-fn unpack(image: &[u8], packed: u32, size: usize) -> Option<Vec<u8>> {
+pub(super) fn unpack(image: &[u8], packed: u32, size: usize) -> Option<Vec<u8>> {
     const DEHYDRATED: u32 = 0x1;
     const XPRESS: u32 = 0x2;
     let mut bytes = if packed & XPRESS != 0 {

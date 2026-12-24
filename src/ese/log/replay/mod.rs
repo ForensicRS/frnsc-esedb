@@ -22,6 +22,7 @@ use self::page::EditPage;
 use self::record::{Op, RowRecord, Undone, after_image};
 use super::{EseLogSet, LogFile};
 
+mod merge;
 mod page;
 mod record;
 mod split;
@@ -688,7 +689,7 @@ impl Replay<'_, '_> {
                     self.close_macro(records, kind == 12);
                 }
             }
-            29..=39 | 93 | 62 => {
+            29..=39 | 93 | 62 | 63 => {
                 let key = (session, le_u64(bytes, 8));
                 match self.macros.get_mut(&key) {
                     Some(records) => {
@@ -708,7 +709,7 @@ impl Replay<'_, '_> {
                     // A split outside a macro is not something the engine writes.
                     // Its macro began before the logs read: recovery skips it, the file
                     // having it already.
-                    None if kind == 62 => self.orphan_split(bytes, at, current),
+                    None if kind == 62 || kind == 63 => self.orphan(bytes, at, current),
                     None => self.row(bytes, at, current, true),
                 }
             }
@@ -748,18 +749,23 @@ impl Replay<'_, '_> {
             .or_else(|| file_dbtime(self.db, number))
     }
 
-    /// A split record of no macro: nothing to do if every page it touches is past it.
-    fn orphan_split(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
+    /// A split or merge record of no macro: nothing to do if every page it touches is past it.
+    fn orphan(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) {
         if bytes.get(3).copied() != current || !self.applies(at) {
             return;
         }
-        let Some(split) = split::Split::parse(bytes) else {
-            return self.fail(ReplayError::BadRecord { kind: 62, at });
+        let kind = bytes.first().copied().unwrap_or(0);
+        let parsed = if kind == 62 {
+            split::Split::parse(bytes).map(|s| (s.pages(), s.dbtime))
+        } else {
+            merge::Merge::parse(bytes).map(|m| (m.pages().collect(), m.dbtime))
         };
-        let behind = split.pages().into_iter().find(|&page| {
-            self.dbtime_of(page)
-                .is_none_or(|dbtime| dbtime < split.dbtime)
-        });
+        let Some((pages, after)) = parsed else {
+            return self.fail(ReplayError::BadRecord { kind, at });
+        };
+        let behind = pages
+            .into_iter()
+            .find(|&page| self.dbtime_of(page).is_none_or(|dbtime| dbtime < after));
         if let Some(page) = behind {
             self.fail(ReplayError::Mismatch { page, at });
         }
@@ -849,8 +855,48 @@ impl Replay<'_, '_> {
         if records.iter().any(|h| h.bytes.first() == Some(&62)) {
             return self.close_split(&records, committed);
         }
+        if records.iter().any(|h| h.bytes.first() == Some(&63)) {
+            return self.close_merge(&records, committed);
+        }
         for held in records {
             self.row(&held.bytes, held.at, held.current, committed);
+        }
+    }
+
+    /// A macro that merges a page: its levels are redone together.
+    fn close_merge(&mut self, records: &[Held], committed: bool) {
+        let mut path = Vec::new();
+        for held in records {
+            if Some(held.bytes.get(3).copied()) != Some(held.current) {
+                continue;
+            }
+            if held.bytes.first() != Some(&63) {
+                // Undo data and the like take the usual way.
+                self.row(&held.bytes, held.at, held.current, committed);
+                continue;
+            }
+            match merge::Merge::parse(&held.bytes) {
+                Some(level) => path.push(level),
+                None => {
+                    return self.fail(ReplayError::BadRecord {
+                        kind: 63,
+                        at: held.at,
+                    });
+                }
+            }
+        }
+        let Some(first) = records.first() else {
+            return;
+        };
+        if committed && self.applies(first.at) {
+            if let Err(error) = self.merge(&path, first.at) {
+                self.fail(error);
+            }
+        }
+        if committed && first.bytes.get(28) != Some(&0) {
+            // Undoing the merge is what an open transaction would need.
+            let session = le_u16(&first.bytes, 1);
+            self.sessions.entry(session).or_default().changed = true;
         }
     }
 
@@ -1932,8 +1978,8 @@ pub(crate) mod tst {
         assert!(changes[0].verified && changes[0].kind == ChangeKind::Inserted);
     }
 
-    #[test]
-    fn a_leaf_splits_to_the_right_and_its_parent_learns_of_it() {
+    /// A root over two leaves: 100 with two rows, 101 with two, split at dbtime 9.
+    fn two_leaves() -> Vec<Vec<u8>> {
         let third = [0x7F, 3];
         let mut records = grow_down();
         records.extend([
@@ -1971,6 +2017,13 @@ pub(crate) mod tst {
             macro_mark(12, 9),
             commit(),
         ]);
+        records
+    }
+
+    #[test]
+    fn a_leaf_splits_to_the_right_and_its_parent_learns_of_it() {
+        let third = [0x7F, 3];
+        let records = two_leaves();
         let (result, _) = run("right", &records);
         let (replayed, report) = result.unwrap();
         assert_eq!(names(&replayed), ["one", "two", "three", "four"]);
@@ -2107,6 +2160,245 @@ pub(crate) mod tst {
         });
         let (result, _) = run_files("emptied", files(&records, 8), &db, 1 << 20);
         assert_eq!(result.unwrap().1.pages_changed, [100]);
+    }
+
+    struct Merge {
+        page: u32,
+        /// The dbtime the page had, and the one the merge gives it.
+        dbtimes: (u64, u64),
+        /// The node a level above holds for the page below it.
+        line: u16,
+        /// 1: its key changes; 2: it goes; 4: the page is emptied.
+        flags: u8,
+        kind: u8,
+        /// The left and right pages of the leaf, and the dbtimes they had.
+        left: (u32, u64),
+        right: (u32, u64),
+        parent_before: u64,
+        lines_from: u16,
+        separator: Vec<u8>,
+        image: Vec<u8>,
+    }
+
+    impl Default for Merge {
+        fn default() -> Self {
+            Self {
+                page: PAGE,
+                dbtimes: (9, 11),
+                line: 0,
+                flags: 0,
+                kind: 0,
+                left: (0, 0),
+                right: (0, 0),
+                parent_before: 9,
+                lines_from: 0,
+                separator: Vec::new(),
+                image: Vec::new(),
+            }
+        }
+    }
+
+    fn merge(m: Merge) -> Vec<u8> {
+        let mut out = page_head(63, 96, m.page, m.dbtimes.1, m.dbtimes.0);
+        out[29..31].copy_from_slice(&m.line.to_le_bytes());
+        put(&mut out, 32, &[m.right.0]);
+        out[36..44].copy_from_slice(&m.right.1.to_le_bytes());
+        put(&mut out, 44, &[m.left.0]);
+        out[48..56].copy_from_slice(&m.left.1.to_le_bytes());
+        out[60..68].copy_from_slice(&m.parent_before.to_le_bytes());
+        put(&mut out, 68, &[PAGE, shape(&database(5), PAGE).1]);
+        out[82..84].copy_from_slice(&m.lines_from.to_le_bytes());
+        out[84] = m.flags;
+        out[85] = m.kind;
+        out[86..88].copy_from_slice(&(m.separator.len() as u16).to_le_bytes());
+        // The image's free space is cut out.
+        put(&mut out, 88, &[u32::from(!m.image.is_empty())]);
+        put(&mut out, 92, &[m.image.len() as u32]);
+        out.extend(m.separator);
+        out.extend(m.image);
+        out
+    }
+
+    /// The table grown to a root over two leaves, 100 holding "one" and "two" and 101
+    /// "three" and "four", then what `macro_of` merges at dbtime 11.
+    fn merged(macro_of: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut records = two_leaves();
+        records.push(begin());
+        records.push(macro_mark(11, 11));
+        records.extend(macro_of);
+        records.push(macro_mark(12, 11));
+        records.push(commit());
+        records
+    }
+
+    fn links(db: &EseDb, page: u32) -> [u32; 2] {
+        let bytes = db.page_bytes(page).unwrap();
+        [16, 20].map(|at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+    }
+
+    /// The node of an internal page as its line stores it.
+    fn node(key: &[u8], page: u32) -> Vec<u8> {
+        [
+            &(key.len() as u16).to_le_bytes()[..],
+            key,
+            &page.to_le_bytes(),
+        ]
+        .concat()
+    }
+
+    const EMPTIED: u32 = 0x0008;
+
+    #[test]
+    fn a_leaf_merged_whole_into_its_right_neighbour_leaves_its_parent() {
+        let records = merged(vec![
+            merge(Merge {
+                flags: 2,
+                ..Merge::default()
+            }),
+            merge(Merge {
+                page: 100,
+                flags: 4,
+                kind: 2,
+                right: (101, 9),
+                ..Merge::default()
+            }),
+        ]);
+        let (result, _) = run("merge-right", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(report.pages_changed, [PAGE, 100, 101]);
+        assert_eq!(names(&replayed), ["one", "two", "three", "four"]);
+        assert_eq!(shape(&replayed, PAGE).4, [node(&[], 101)]);
+        let (flags, _, dbtime, _, lines) = shape(&replayed, 100);
+        assert_eq!((flags & EMPTIED, dbtime, lines.len()), (EMPTIED, 11, 0));
+        assert_eq!(shape(&replayed, 101).4.len(), 4);
+        assert_eq!(links(&replayed, 101), [0, 0]);
+    }
+
+    #[test]
+    fn a_partial_merge_moves_the_last_lines_and_changes_the_separator() {
+        let records = merged(vec![
+            merge(Merge {
+                flags: 1,
+                ..Merge::default()
+            }),
+            merge(Merge {
+                page: 100,
+                kind: 3,
+                right: (101, 9),
+                lines_from: 1,
+                separator: vec![0x7F, 2],
+                ..Merge::default()
+            }),
+        ]);
+        let (result, _) = run("merge-partial", &records);
+        let (replayed, _) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two", "three", "four"]);
+        assert_eq!(shape(&replayed, 100).4.len(), 1);
+        assert_eq!(shape(&replayed, 101).4.len(), 3);
+        assert_eq!(
+            shape(&replayed, PAGE).4,
+            [node(&[0x7F, 2], 100), node(&[], 101)]
+        );
+        assert_eq!(links(&replayed, 101), [100, 0]);
+    }
+
+    #[test]
+    fn a_leaf_merged_whole_into_its_left_neighbour_gives_it_its_node() {
+        let records = merged(vec![
+            merge(Merge {
+                line: 1,
+                flags: 3,
+                ..Merge::default()
+            }),
+            merge(Merge {
+                page: 101,
+                flags: 4,
+                kind: 5,
+                left: (100, 9),
+                lines_from: 1,
+                ..Merge::default()
+            }),
+        ]);
+        let (result, _) = run("merge-left", &records);
+        let (replayed, _) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two", "three", "four"]);
+        assert_eq!(shape(&replayed, PAGE).4, [node(&[], 100)]);
+        assert_eq!(shape(&replayed, 100).4.len(), 4);
+        assert_eq!(links(&replayed, 100), [0, 0]);
+    }
+
+    #[test]
+    fn an_emptied_last_leaf_leaves_the_node_before_it_without_a_key() {
+        let records = merged(vec![
+            merge(Merge {
+                line: 1,
+                flags: 2,
+                ..Merge::default()
+            }),
+            merge(Merge {
+                page: 101,
+                flags: 4,
+                kind: 1,
+                left: (100, 9),
+                ..Merge::default()
+            }),
+        ]);
+        let (result, _) = run("merge-empty", &records);
+        let (replayed, _) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two"]);
+        assert_eq!(shape(&replayed, PAGE).4, [node(&[], 100)]);
+        assert_eq!(links(&replayed, 100), [0, 0]);
+    }
+
+    /// The table's rows moved to a page made at dbtime 6, the file's page already past it.
+    fn late_merge(image: &[u8]) -> Vec<Vec<u8>> {
+        vec![
+            extend(120),
+            begin(),
+            new_page(100, shape(&database(5), PAGE).1, 6),
+            macro_mark(11, 7),
+            merge(Merge {
+                dbtimes: (5, 7),
+                flags: 4,
+                kind: 2,
+                right: (100, 6),
+                image: image.to_vec(),
+                ..Merge::default()
+            }),
+            macro_mark(12, 7),
+            commit(),
+        ]
+    }
+
+    #[test]
+    fn lines_already_gone_from_the_file_come_from_the_record_s_image() {
+        let records = late_merge(&image_of_the_root());
+        let (result, _) = run_files("merge-image", files(&records, 8), &database(9), 1 << 20);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(report.pages_changed, [100]);
+        assert_eq!(shape(&replayed, 100).4.len(), 2);
+        let outcome = run_files(
+            "merge-no-image",
+            files(&late_merge(&[]), 8),
+            &database(9),
+            1 << 20,
+        );
+        assert!(matches!(error(&outcome), ReplayError::BadPage { .. }));
+    }
+
+    #[test]
+    fn a_merge_that_lacks_a_level_it_names_refuses() {
+        let records = merged(vec![merge(Merge {
+            page: 100,
+            flags: 4,
+            kind: 9,
+            ..Merge::default()
+        })]);
+        let outcome = run("merge-kind", &records);
+        assert!(matches!(
+            error(&outcome),
+            ReplayError::BadRecord { kind: 63, .. }
+        ));
     }
 
     /// The key of the node on `line` of the table's page.

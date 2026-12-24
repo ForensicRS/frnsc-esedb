@@ -65,7 +65,8 @@ impl EditPage {
         let extended = size >= 16 << 10 && header.file_format_revision >= 0x11;
         let mut page = Self {
             head: vec![0; if extended { 80 } else { 40 }],
-            tags: Vec::new(),
+            // Every page has its external header, empty until something sets it.
+            tags: vec![(0, Vec::new())],
             reserved: 1,
             large: crate::ese::tag::large_page_tags(header.file_format_revision, header.page_size),
             size,
@@ -251,6 +252,16 @@ mod tst {
         let header = Header::from_buff(&file).unwrap();
         let start = (FIRST_TABLE_PAGE as usize + 1) * PAGE_SIZE;
         (header, file[start..start + PAGE_SIZE].to_vec())
+    }
+
+    #[test]
+    fn a_page_made_from_nothing_takes_lines() {
+        let (header, _) = small();
+        let mut page = EditPage::fresh(&header, 7, 3, 0x2, 1);
+        assert_eq!(page.len(), 0);
+        assert!(page.insert(0, 0, b"line".to_vec()));
+        assert_eq!(lines(&page), [(0, b"line".to_vec())]);
+        assert!(page.external().is_empty());
     }
 
     fn lines(page: &EditPage) -> Vec<(u8, Vec<u8>)> {
