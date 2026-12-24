@@ -5,6 +5,9 @@
 //! deleted row: it can share its key with a current row, so each one says how it relates to it.
 //! Only pages still linked into the table are searched.
 
+#[cfg(feature = "json")]
+pub mod json;
+
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 

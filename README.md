@@ -101,6 +101,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 > See the [`examples/`](examples/) directory for runnable versions of these snippets.
 
+## Command line
+
+```sh
+cargo install frnsc-esedb --features json
+
+esedb tables SRUDB.dat                       # every table, with row and remnant counts
+esedb export SRUDB.dat <table> --remnants    # current rows, then remnants
+esedb row SRUDB.dat <table> AutoIncId=42     # every state of one row
+```
+
+The output is JSON lines. Each record has a `state` (`current`, `flagged_deleted`, `carved`) and,
+for remnants, a `relation` to the current row of its key (`none_current`, `same`, `differs`,
+`partly_compared`, `not_compared`) and `not_read`, the columns that were not read. A `carved`
+record was found by its shape alone and can be a false match. The last line is a summary.
+
+Only pages still linked into a table are searched: freed pages and secondary indexes are not. A
+database that was not cleanly shut down is read as it is on disk, without its transaction logs.
+
 ## Framework integration
 
 `EseDb` implements three `forensic-rs` traits, so it plugs directly into a triage pipeline or any tool written against the framework rather than against this crate:

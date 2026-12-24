@@ -7,10 +7,13 @@
 //! Seeds: the synthetic databases of `frnsc_esedb::fixtures` (see `AGENTS.md`), never a real one.
 #![no_main]
 
+use std::ops::ControlFlow;
+
 use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
 use forensic_rs::prelude::*;
 use forensic_rs::traits::db::ForensicDb;
 use frnsc_esedb::EseDb;
+use frnsc_esedb::ese::remnants::{Options, scan_table};
 use libfuzzer_sys::fuzz_target;
 
 /// More `next()` calls than any fuzz-sized database holds rows: a stream still going past this
@@ -77,7 +80,18 @@ fuzz_target!(|data: &[u8]| {
         }
         if let Some(first) = columns.first() {
             let _ = db.row_history(name, &[first.as_str()]);
+            let key = [first.as_str()];
+            let options = Options {
+                key: &key,
+                max_index_bytes: 1 << 20,
+                ..Options::default()
+            };
+            let _ = scan_table(&db, name, &options, &mut |record| {
+                std::hint::black_box(record.row);
+                ControlFlow::Continue(())
+            });
         }
+        std::hint::black_box(frnsc_esedb::ese::coverage::parser_of(&db, name));
     }
 });
 

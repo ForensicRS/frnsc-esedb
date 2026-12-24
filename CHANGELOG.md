@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Unreleased
 
+### Added
+
+- `ese::remnants::scan_table`: a table's current rows, flagged deleted entries and carved
+  records in one stream, each labelled with how it relates to the current row of its key and
+  with the columns that were not read.
+- `esedb`, a command line tool (feature `json`): `tables`, `export` and `row` over any ESE
+  database, as JSON lines that end with what was not searched.
+- `ese::coverage` and `srum::locate_databases` / `ual::locate_databases`: which tables of a
+  database no parser reads, and whether its transaction logs are needed.
+
 ### Fixed
 
 - The archived logs of a log set called `edb` (`edb00001.log`, …) were not found, since the
