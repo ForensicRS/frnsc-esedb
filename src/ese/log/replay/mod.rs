@@ -104,6 +104,8 @@ pub struct Change {
     pub after: Option<Vec<u8>>,
     /// The change was applied to its page. If not, only what the record itself carries is here.
     pub verified: bool,
+    /// The structural change it was part of was given up or never ended: this did not happen.
+    pub abandoned: bool,
     /// The file's page already held this change.
     pub in_file: bool,
     /// The log record as written, so nothing it carries is lost when the page can't be used.
@@ -209,14 +211,9 @@ fn file_pages(db: &EseDb) -> u32 {
     u32::try_from(pages.saturating_sub(2)).unwrap_or(u32::MAX)
 }
 
-/// The dbtime the file's page `number` carries; `None` past the end of the file.
+/// The dbtime the file's page `number` carries, read without its tags: a page a later change
+/// emptied has none to read. `None` past the end of the file.
 fn file_dbtime(db: &EseDb, number: u32) -> Option<u64> {
-    file_head(db, number).map(|(dbtime, _)| dbtime)
-}
-
-/// The dbtime and flags of the file's page `number`, read without its tags: a page a later
-/// change emptied has none to read.
-fn file_head(db: &EseDb, number: u32) -> Option<(u64, u32)> {
     let header = db.header();
     let offset = header.page_to_file_offset(u64::from(number)).ok()?;
     let bytes = db
@@ -224,7 +221,7 @@ fn file_head(db: &EseDb, number: u32) -> Option<(u64, u32)> {
         .read_page(usize::try_from(offset).ok()?, header.page_size as usize)
         .ok()?;
     bytes.get(..40)?;
-    Some((le_u64(&bytes, 8), le_u32(&bytes, 36)))
+    Some(le_u64(&bytes, 8))
 }
 
 /// A record kept until its macro ends.
@@ -236,6 +233,18 @@ struct Held {
 
 fn held_weight(bytes: &[u8]) -> usize {
     32 + bytes.len()
+}
+
+/// What an open macro costs before any record of it.
+const MACRO_WEIGHT: usize = 64;
+
+/// What is known of a change when it is listed; see [`Change`].
+struct Standing {
+    verified: bool,
+    in_file: bool,
+    /// The record is of a node holding what the tree stores.
+    rows: bool,
+    abandoned: bool,
 }
 
 /// What a session is doing.
@@ -263,7 +272,7 @@ struct Replay<'a, 'e> {
     options: Options,
     events: &'e mut dyn FnMut(Event),
     pages: BTreeMap<u32, EditPage>,
-    /// Bytes of pages and undo data held.
+    /// Bytes of pages, undo data, open macros and learned names held.
     held: usize,
     sessions: HashMap<u16, Session>,
     /// The records of the structural changes under way, by session and dbtime.
@@ -273,8 +282,8 @@ struct Replay<'a, 'e> {
     failed: Option<ReplayError>,
     /// The database was shut down cleanly: its logs are read to list their changes only.
     listing: bool,
-    /// The trees catalog rows of the logs define, by root page, each with its table's object
-    /// id and whether it holds the long values.
+    /// The trees catalog rows of the logs define, by object id, which is never given twice,
+    /// each with its table's object id and whether it holds the long values.
     trees: HashMap<u32, (u32, bool)>,
     /// The names those rows give tables, by object id.
     named: HashMap<u32, String>,
@@ -627,6 +636,8 @@ impl<'a, 'e> Replay<'a, 'e> {
         }
         if self.failed.is_none() {
             // Nothing half applied is kept.
+            let freed: usize = self.pages.values().map(EditPage::weight).sum();
+            self.held = self.held.saturating_sub(freed);
             self.pages.clear();
             self.failed = Some(error);
         }
@@ -728,7 +739,11 @@ impl<'a, 'e> Replay<'a, 'e> {
             }
             // MacroBegin: the records of one structural change follow, named by its dbtime.
             11 => {
-                self.macros.entry((session, le_u64(bytes, 3))).or_default();
+                let key = (session, le_u64(bytes, 3));
+                if self.macros.insert(key, Vec::new()).is_none() {
+                    self.held += MACRO_WEIGHT;
+                    self.check_budget();
+                }
             }
             // MacroCommit and MacroAbort.
             12 | 13 => {
@@ -746,12 +761,7 @@ impl<'a, 'e> Replay<'a, 'e> {
                             at,
                             current,
                         });
-                        if self.held > self.options.max_bytes {
-                            // Give the macro up, and keep listing what it held.
-                            let records = self.macros.remove(&key).unwrap_or_default();
-                            self.fail(ReplayError::Budget);
-                            self.close_macro(records, false);
-                        }
+                        self.check_budget();
                     }
                     // A split outside a macro is not something the engine writes.
                     // Its macro began before the logs read: recovery skips it, the file
@@ -898,7 +908,8 @@ impl<'a, 'e> Replay<'a, 'e> {
 
     /// Applies what a macro held if it committed; otherwise only lists it.
     fn close_macro(&mut self, records: Vec<Held>, committed: bool) {
-        let weight: usize = records.iter().map(|h| held_weight(&h.bytes)).sum();
+        let weight: usize =
+            MACRO_WEIGHT + records.iter().map(|h| held_weight(&h.bytes)).sum::<usize>();
         self.held = self.held.saturating_sub(weight);
         if records.iter().any(|h| h.bytes.first() == Some(&62)) {
             return self.close_split(&records, committed);
@@ -1066,7 +1077,12 @@ impl<'a, 'e> Replay<'a, 'e> {
             held.at,
             transaction,
             applied,
-            (verified, in_file, true),
+            Standing {
+                verified,
+                in_file,
+                rows: true,
+                abandoned: !committed,
+            },
         );
     }
 
@@ -1091,6 +1107,10 @@ impl<'a, 'e> Replay<'a, 'e> {
 
     /// Keeps what undoing the version will need.
     fn save(&mut self, session: u16, version: u32, saved: Saved) {
+        // Nothing is undone once nothing is applied.
+        if self.failed.is_some() {
+            return;
+        }
         self.held += saved.weight();
         let state = self.sessions.entry(session).or_default();
         if let Some(old) = state.undo.insert(version, saved) {
@@ -1100,12 +1120,23 @@ impl<'a, 'e> Replay<'a, 'e> {
     }
 
     fn check_budget(&mut self) {
-        if self.held > self.options.max_bytes {
-            self.fail(ReplayError::Budget);
-            for state in self.sessions.values_mut() {
-                state.undo.clear();
+        if self.held <= self.options.max_bytes {
+            return;
+        }
+        self.fail(ReplayError::Budget);
+        for state in self.sessions.values_mut() {
+            let freed: usize = state.undo.values().map(Saved::weight).sum();
+            self.held = self.held.saturating_sub(freed);
+            state.undo.clear();
+        }
+        // Open macros are given up too. With nothing applied any more their records are only
+        // listed, as records of a change that may yet have committed.
+        if self.held > self.options.max_bytes && !self.macros.is_empty() {
+            let mut open: Vec<Vec<Held>> = std::mem::take(&mut self.macros).into_values().collect();
+            open.sort_unstable_by_key(|records| records.first().map(|held| held.at));
+            for records in open {
+                self.close_macro(records, true);
             }
-            self.held = 0;
         }
     }
 
@@ -1144,9 +1175,8 @@ impl<'a, 'e> Replay<'a, 'e> {
         if apply_it {
             match self.page(record.page) {
                 // Unreadable and yet past the record: there is nothing to redo.
-                None => match file_head(self.db, record.page) {
-                    Some((dbtime, flags)) if dbtime >= record.dbtime => {
-                        rows = flags & LEAF != 0 && flags & SPACE_TREE == 0;
+                None => match file_dbtime(self.db, record.page) {
+                    Some(dbtime) if dbtime >= record.dbtime => {
                         in_file = true;
                         self.report.skipped += 1;
                         if matches!(record.op, Op::Delta { .. }) {
@@ -1159,8 +1189,12 @@ impl<'a, 'e> Replay<'a, 'e> {
                     }),
                 },
                 Some((mut page, held)) => {
-                    rows = page.flags() & LEAF != 0 && page.flags() & SPACE_TREE == 0;
                     let dbtime = page.dbtime();
+                    // A page past the record may since hold something else: what the record
+                    // was about is then told by the record alone.
+                    if dbtime < record.dbtime {
+                        rows = page.flags() & LEAF != 0 && page.flags() & SPACE_TREE == 0;
+                    }
                     if dbtime >= record.dbtime {
                         in_file = true;
                         self.report.skipped += 1;
@@ -1208,7 +1242,12 @@ impl<'a, 'e> Replay<'a, 'e> {
             at,
             transaction,
             change,
-            (verified, in_file, rows),
+            Standing {
+                verified,
+                in_file,
+                rows,
+                abandoned: !happened,
+            },
         );
     }
 
@@ -1220,8 +1259,14 @@ impl<'a, 'e> Replay<'a, 'e> {
         at: Lgpos,
         transaction: Option<Transaction>,
         change: Option<Applied>,
-        (verified, in_file, rows): (bool, bool, bool),
+        standing: Standing,
     ) {
+        let Standing {
+            verified,
+            in_file,
+            rows,
+            abandoned,
+        } = standing;
         let Some(kind) = change_kind(&record.op) else {
             return;
         };
@@ -1229,10 +1274,11 @@ impl<'a, 'e> Replay<'a, 'e> {
             return;
         }
         let change = change.unwrap_or_else(|| unverified(record));
-        if record.tree == CATALOG_ROOT_PAGE {
+        // A row of a change that was given up names nothing.
+        if record.tree == CATALOG_ROOT_PAGE && !abandoned {
             self.learn(change.after.as_deref());
         }
-        let (table, long_value) = self.table_of(record.tree);
+        let (table, long_value) = self.table_of(record.tree, record.object);
         (self.events)(Event::Change(Box::new(Change {
             at,
             transaction,
@@ -1246,21 +1292,26 @@ impl<'a, 'e> Replay<'a, 'e> {
             after: change.after,
             verified,
             in_file,
+            abandoned,
             record: bytes.to_vec(),
         })));
     }
 
     /// Takes note of the tree a new catalog row defines.
     fn learn(&mut self, row: Option<&[u8]>) {
+        // Past the budget there is no room for more names.
+        if self.held > self.options.max_bytes {
+            return;
+        }
         let held = match row.and_then(catalog::defined) {
-            Some(Defined::Table { id, root, name }) => {
-                self.trees.insert(root, (id, false));
+            Some(Defined::Table { id, name }) => {
+                self.trees.insert(id, (id, false));
                 let held = name.len() + 64;
                 self.named.insert(id, name);
                 held
             }
-            Some(Defined::LongValues { table, root }) => {
-                self.trees.insert(root, (table, true));
+            Some(Defined::LongValues { table, object }) => {
+                self.trees.insert(object, (table, true));
                 64
             }
             None => return,
@@ -1269,11 +1320,11 @@ impl<'a, 'e> Replay<'a, 'e> {
         self.check_budget();
     }
 
-    /// The table whose rows or long values the tree rooted at `root` holds. What the logs
-    /// define comes before the catalog on disk, which may be older.
-    fn table_of(&self, root: u32) -> (Option<String>, bool) {
+    /// The table whose rows or long values the tree rooted at `root`, of `object`, holds.
+    /// What the logs define comes before the catalog on disk, which may be older.
+    fn table_of(&self, root: u32, object: u32) -> (Option<String>, bool) {
         let tables = &self.db.catalog().tables;
-        if let Some(&(id, long_value)) = self.trees.get(&root) {
+        if let Some(&(id, long_value)) = self.trees.get(&object) {
             let name = self.named.get(&id).cloned().or_else(|| {
                 let table = tables.iter().find(|t| t.table_id == id);
                 table.map(|t| t.name.clone())
@@ -1281,9 +1332,11 @@ impl<'a, 'e> Replay<'a, 'e> {
             return (name, long_value);
         }
         let tree = Some(root);
+        // A table's root page may since be another tree's. The catalog does not keep the
+        // object id of a long-value tree, so for one the root page is all there is.
         let table = tables
             .iter()
-            .find(|t| Some(t.fdp_page) == tree || t.lv_fdp_page == tree);
+            .find(|t| (Some(t.fdp_page) == tree && t.table_id == object) || t.lv_fdp_page == tree);
         let long_value = table.is_some_and(|t| t.lv_fdp_page == tree);
         (table.map(|t| t.name.clone()), long_value)
     }
@@ -1425,8 +1478,8 @@ pub(crate) mod tst {
     use crate::ese::column::ColumnType;
     use crate::fixtures::logs::LogBuilder;
     use crate::fixtures::{
-        CATALOG_PAGE, EseDbBuilder, FIRST_TABLE_PAGE, PAGE_SIZE, Record, TableBuilder,
-        msys_objects_columns,
+        CATALOG_PAGE, EseDbBuilder, FIRST_TABLE_ID, FIRST_TABLE_PAGE, PAGE_SIZE, Record,
+        TableBuilder, msys_objects_columns,
     };
 
     const DBID: u8 = 1;
@@ -1477,6 +1530,7 @@ pub(crate) mod tst {
         out[31] = u8::from(r.versioned);
         out[32..36].copy_from_slice(&r.version.to_le_bytes());
         out[36..40].copy_from_slice(&PAGE.to_le_bytes());
+        out[40..44].copy_from_slice(&FIRST_TABLE_ID.to_le_bytes());
         out.extend(r.body);
         out
     }
@@ -1813,7 +1867,7 @@ pub(crate) mod tst {
         ];
         let (result, events) = run("macro", &records);
         assert_eq!(names(&result.unwrap().0), ["one", "two", "three"]);
-        assert!(changes(&events)[0].verified);
+        assert!(changes(&events)[0].verified && !changes(&events)[0].abandoned);
     }
 
     #[test]
@@ -1824,9 +1878,10 @@ pub(crate) mod tst {
             records.push(commit());
             let (result, events) = run(name, &records);
             assert_eq!(names(&result.unwrap().0), ["one", "two"], "{name}");
-            // What it would have done is still listed.
+            // What it would have done is still listed, and marked as never done.
             let changes = changes(&events);
             assert_eq!(changes.len(), 1, "{name}");
+            assert!(changes[0].abandoned, "{name}");
             assert!(!changes[0].verified && !changes[0].in_file, "{name}");
         }
     }
@@ -2231,9 +2286,9 @@ pub(crate) mod tst {
         let (replayed, report) = result.unwrap();
         assert_eq!(report.pages_changed, [100]);
         assert_eq!(shape(&replayed, 100).4.len(), 3);
-        // The file's page had the insert, so it is listed as such.
+        // The insert went to the new page, which the file did not have: it is made here.
         let changes = changes(&events);
-        assert!(changes[0].in_file && !changes[0].verified);
+        assert!(changes[0].verified && !changes[0].in_file);
     }
 
     #[test]
@@ -2624,17 +2679,17 @@ pub(crate) mod tst {
 
     #[test]
     fn rows_of_a_table_the_logs_create_carry_its_name() {
-        let in_tree = |tree: u32| {
+        let in_tree = |tree: u32, object: u32| {
             let mut record = split_free(tree);
-            record[36..40].copy_from_slice(&tree.to_le_bytes());
+            put(&mut record, 36, &[tree, object]);
             record
         };
         let records = [
             begin(),
             catalog_row(1, 100, "Made"),
             catalog_row(4, 101, "LV"),
-            in_tree(100),
-            in_tree(101),
+            in_tree(100, 7),
+            in_tree(101, 8),
             commit(),
         ];
         // Listing needs no page to apply to, only dbtimes the file is past.
@@ -2648,6 +2703,167 @@ pub(crate) mod tst {
                 .collect::<Vec<_>>(),
             [(Some("Made"), false), (Some("Made"), true)]
         );
+    }
+
+    #[test]
+    fn a_change_the_file_holds_is_listed_though_its_page_is_no_longer_a_leaf() {
+        // Since the insert the page became an internal one.
+        let db = database_with(9, |bytes| {
+            bytes[(PAGE as usize + 1) * PAGE_SIZE + 36] &= !0x02;
+        });
+        let records = [begin(), insert(2, 5, 3, "three"), commit()];
+        let (result, events) = run_files("reshaped", files(&records, 4), &db, 1 << 20);
+        result.unwrap();
+        let changes = changes(&events);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].in_file);
+    }
+
+    #[test]
+    fn a_name_is_given_only_to_rows_of_the_object_it_was_given_to() {
+        // The root page of a table never committed, later another tree's.
+        let mut other = split_free(100);
+        put(&mut other, 36, &[100, 555]);
+        // And the root page of the table on disk, later another tree's.
+        let mut reused = split_free(PAGE);
+        put(&mut reused, 36, &[PAGE, 999]);
+        let records = [
+            begin(),
+            catalog_row(1, 100, "Made"),
+            rollback(),
+            begin(),
+            other,
+            reused,
+            commit(),
+        ];
+        let db = database(9);
+        let (_, events) = run_files("objects", files(&records, 8), &db, 1 << 20);
+        let tables: Vec<_> = changes(&events)[1..]
+            .iter()
+            .map(|c| c.table.as_deref())
+            .collect();
+        assert_eq!(tables, [None, None]);
+    }
+
+    /// What is held after `records`, given straight to a replay with room for `max_bytes`.
+    fn held_after(records: impl Iterator<Item = Vec<u8>>, max_bytes: usize) -> (usize, usize) {
+        let db = database(5);
+        let mut ignore = |_: Event| {};
+        let mut replay = Replay::new(&db, Options { max_bytes }, &mut ignore, false);
+        let at = Lgpos {
+            generation: 1,
+            sector: 1,
+            byte: 0,
+        };
+        for record in records {
+            replay.record(&record, at, Some(DBID));
+        }
+        assert_eq!(replay.failed, Some(ReplayError::Budget));
+        let kept: usize = replay.macros.values().map(|held| 1 + held.len()).sum();
+        (replay.macros.len(), kept)
+    }
+
+    #[test]
+    fn macros_left_open_are_held_no_further_than_the_budget() {
+        let (macros, _) = held_after((0..10_000).map(|n| macro_mark(11, n)), 4_000);
+        assert!(macros <= 100, "{macros}");
+        // Macro records, then undo data that alone is over the budget, again and again.
+        let undo_info = |n: u64| {
+            let mut body = words(&[0, 0, 0, 0, 0, 2_000]);
+            body.extend(vec![0; 2_000]);
+            row(Rec {
+                kind: 36,
+                before: n,
+                after: n,
+                version: n as u32,
+                body,
+                ..Rec::default()
+            })
+        };
+        let rounds = (0..50u64).flat_map(|round| {
+            let mut records = vec![macro_mark(11, 100 + round)];
+            records.extend((0..20).map(|_| insert(2, 99 + round, 3, "three")));
+            records.push(undo_info(1_000 + round));
+            records
+        });
+        let (_, kept) = held_after(rounds, 4_000);
+        assert!(kept <= 100, "{kept}");
+    }
+
+    /// The table's one leaf split into itself and page 100, "two" replaced on the way, in a
+    /// file already past the split but for page 100.
+    fn split_replacing_two() -> Vec<Vec<u8>> {
+        let leaf = shape(&database(5), PAGE).0 & !0x0001;
+        let image = image_of_the_root();
+        let mut record = split(Split {
+            pages: [PAGE, 100, 0, 0],
+            dbtimes: (6, 7),
+            oper: 2,
+            lines: [1, 1, 2],
+            flags: [leaf; 2],
+            ..Split::default()
+        });
+        record[102] = 0x01;
+        put(&mut record, 106, &[image.len() as u32]);
+        record.extend(image);
+        let new = data(2, "zwei");
+        let mut body = words(&[new.len(), 0, new.len()]);
+        body.extend(new);
+        let replaced = row(Rec {
+            kind: 33,
+            page: 100,
+            before: 6,
+            after: 7,
+            line: 0,
+            version: 4,
+            body,
+            ..Rec::default()
+        });
+        vec![
+            extend(120),
+            begin(),
+            macro_mark(11, 7),
+            record,
+            replaced,
+            macro_mark(12, 7),
+        ]
+    }
+
+    #[test]
+    fn a_change_made_on_a_new_page_rebuilt_from_the_image_is_verified() {
+        let mut records = split_replacing_two();
+        records.push(commit());
+        let (result, events) = run_files("image-op", files(&records, 8), &database(9), 1 << 20);
+        result.unwrap();
+        let changes = changes(&events);
+        assert!(changes[0].verified && !changes[0].in_file);
+        assert_eq!(changes[0].before, Some(data(2, "two")));
+    }
+
+    #[test]
+    fn a_change_the_new_page_already_holds_is_not_said_to_be_made() {
+        let leaf = shape(&database(5), PAGE).0 & !0x0001;
+        let records = [
+            extend(120),
+            begin(),
+            new_page(100, shape(&database(5), PAGE).1, 9),
+            macro_mark(11, 7),
+            split(Split {
+                pages: [PAGE, 100, 0, 0],
+                dbtimes: (6, 7),
+                oper: 1,
+                lines: [2, 2, 3],
+                flags: [leaf; 2],
+                ..Split::default()
+            }),
+            insert(2, 6, 3, "three"),
+            macro_mark(12, 7),
+            commit(),
+        ];
+        let (result, events) = run_files("new-past", files(&records, 8), &database(6), 1 << 20);
+        result.unwrap();
+        let changes = changes(&events);
+        assert!(!changes[0].verified && changes[0].in_file);
     }
 
     /// The key of the node on `line` of the table's page.

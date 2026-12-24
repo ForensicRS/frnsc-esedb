@@ -376,9 +376,9 @@ impl Catalog {
 /// A B-tree a catalog row defines.
 pub(crate) enum Defined {
     /// A table: its object id, root page and name.
-    Table { id: u32, root: u32, name: String },
-    /// The long values of the table with this object id, and their root page.
-    LongValues { table: u32, root: u32 },
+    Table { id: u32, name: String },
+    /// The long values of the table with this object id, and their own object id.
+    LongValues { table: u32, object: u32 },
 }
 
 /// The tree `record`, a row of the catalog, defines, if it defines one that holds rows or
@@ -386,16 +386,14 @@ pub(crate) enum Defined {
 pub(crate) fn defined(record: &[u8]) -> Option<Defined> {
     let entry = TableValueEntry::from_bytes(record, false).ok()?;
     let row = OwnedRow::from_decoded(&msys_objects_schema().decode_record(&entry, None))?;
-    let root = u32::try_from(row.coltyp_or_pgno).ok()?;
     match row.obj_type {
         CatalogObjectType::Table if !row.name.is_empty() => Some(Defined::Table {
             id: u32::try_from(row.col_id).ok()?,
-            root,
             name: row.name,
         }),
         CatalogObjectType::LongValue => Some(Defined::LongValues {
             table: u32::try_from(row.objid_table).ok()?,
-            root,
+            object: u32::try_from(row.col_id).ok()?,
         }),
         _ => None,
     }

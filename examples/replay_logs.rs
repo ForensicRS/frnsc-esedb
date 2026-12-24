@@ -25,8 +25,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Event::Change(change) => {
             if list {
                 println!(
-                    "{:?} {:?} file={} long_value={} key={:?}",
-                    change.table, change.kind, change.in_file, change.long_value, change.key
+                    "{:?} {:?} file={} abandoned={} long_value={} key={:?}",
+                    change.table,
+                    change.kind,
+                    change.in_file,
+                    change.abandoned,
+                    change.long_value,
+                    change.key
                 );
             }
             changes += 1;

@@ -83,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   partial, and `examples/replay_logs.rs`): the database reads as the file and the logs together
   have it, and every row and long-value change is listed with its transaction and how that ended.
   Row changes, new databases, pages and trees, page splits and merges and emptied trees are
-  redone, and rows of a table the logs create carry its name. A log set that holds a record type
+  redone, and rows of a table the logs create carry its name. A change of a page split, merge or
+  other structural change that was given up is listed as `abandoned`. A log set that holds a record type
   not replayed, or a transaction never ended, or is damaged with later logs after the damage, is
   refused; the changes read up to there are listed anyway. A log record
   cut off at the very end of the logs ends the replay there. A database shut down cleanly comes

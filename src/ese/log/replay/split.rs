@@ -360,6 +360,12 @@ impl Replay<'_, '_> {
             }
             None => return Err(bad()),
         };
+        // The operation is made by rebuilding the page its line ends up on.
+        let landed = if split.kind == VERTICAL || split.line_oper >= split.line_split {
+            new_due
+        } else {
+            source.is_some()
+        };
         let mut applied = None;
         if split.new_flags & LEAF != 0 && split.oper != OPER_NONE {
             let operation = operation.ok_or_else(bad)?;
@@ -437,12 +443,10 @@ impl Replay<'_, '_> {
                 page.set_next(split.new);
             }
             self.done(number, page, split.dbtime, at)?;
-        } else {
-            applied = None;
         }
 
         self.relink(split, at)?;
-        Ok(applied)
+        Ok(applied.filter(|_| landed))
     }
 
     /// The page to the right of the one split now follows the new page.
