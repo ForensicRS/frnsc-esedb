@@ -1,9 +1,11 @@
 //! Applies the row changes of a log set to pages held in memory. The database file and the logs
 //! are only read. Hidden from docs, not part of the stable API yet.
 //!
-//! This is the redo of row operations only: a set that changes the shape of a tree, or holds a
-//! transaction that never ended, is refused, and nothing half applied is handed back. The list
-//! of changes is given in either case.
+//! Row operations are redone, and the records that make databases, pages and trees, split and
+//! merge pages and empty trees. A set that holds a record type not replayed, or a transaction
+//! that never ended, is refused, and nothing half applied is handed back. The list of changes
+//! is given in either case. Unlike recovery by the engine, no file is made shorter and no
+//! checksum is computed.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -196,23 +198,7 @@ pub fn replay(
         header.min_required_generation,
         header.max_required_generation,
     );
-    let mut replay = Replay {
-        db,
-        options,
-        events,
-        pages: BTreeMap::new(),
-        held: 0,
-        sessions: HashMap::new(),
-        macros: HashMap::new(),
-        report: Report {
-            last_page: file_pages(db),
-            ..Report::default()
-        },
-        failed: None,
-        listing: last == 0,
-        trees: HashMap::new(),
-        named: HashMap::new(),
-    };
+    let mut replay = Replay::new(db, options, events, last == 0);
     replay.run(set, first, last);
     replay.finish()
 }
@@ -495,6 +481,33 @@ fn apply(
     Ok(change)
 }
 
+/// Fuzzing: records, each after its length, redone against `db` as one database's log would
+/// have them, without the framing of a log.
+#[doc(hidden)]
+pub fn fuzz_records(db: &EseDb, mut data: &[u8]) {
+    let mut ignore = |_: Event| {};
+    let options = Options { max_bytes: 1 << 20 };
+    let mut replay = Replay::new(db, options, &mut ignore, false);
+    let at = Lgpos {
+        generation: u32::MAX,
+        sector: 0,
+        byte: 0,
+    };
+    while let Some((len, tail)) = data.split_first_chunk::<2>() {
+        let Some((record, tail)) = tail.split_at_checked(usize::from(u16::from_le_bytes(*len)))
+        else {
+            break;
+        };
+        data = tail;
+        replay.record(record, at, Some(1));
+    }
+    if let Ok((replayed, _)) = replay.finish() {
+        if let Ok(rows) = replayed.rows("T") {
+            rows.take(1000).for_each(drop);
+        }
+    }
+}
+
 /// Fuzzing: `data` as a page, then the records to apply to it, each after its length.
 #[doc(hidden)]
 pub fn fuzz(data: &[u8], header: &crate::ese::header::Header) {
@@ -581,7 +594,32 @@ fn changes_no_page(kind: u8) -> bool {
     )
 }
 
-impl Replay<'_, '_> {
+impl<'a, 'e> Replay<'a, 'e> {
+    fn new(
+        db: &'a EseDb,
+        options: Options,
+        events: &'e mut dyn FnMut(Event),
+        listing: bool,
+    ) -> Self {
+        Self {
+            db,
+            options,
+            events,
+            pages: BTreeMap::new(),
+            held: 0,
+            sessions: HashMap::new(),
+            macros: HashMap::new(),
+            report: Report {
+                last_page: file_pages(db),
+                ..Report::default()
+            },
+            failed: None,
+            listing,
+            trees: HashMap::new(),
+            named: HashMap::new(),
+        }
+    }
+
     fn fail(&mut self, error: ReplayError) {
         // Nothing is applied while only listing, so what can't be applied doesn't matter.
         if self.listing && matches!(error, ReplayError::Unsupported { .. }) {

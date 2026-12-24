@@ -79,11 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decompressed values instead of each having their own.
 ### Added
 
-- Redo of row changes, in memory (`ese::log::replay`, hidden from the docs while it is partial,
-  and `examples/replay_logs.rs`): the database reads as the file and the logs together have it,
-  and every row and long-value change is listed with its transaction and how that ended. A log
-  set that creates or reshapes pages, holds a transaction never ended, or is damaged with later
-  logs after the damage, is refused; the changes read up to there are listed anyway. A log record
+- Redo of the transaction logs, in memory (`ese::log::replay`, hidden from the docs while it is
+  partial, and `examples/replay_logs.rs`): the database reads as the file and the logs together
+  have it, and every row and long-value change is listed with its transaction and how that ended.
+  Row changes, new databases, pages and trees, page splits and merges and emptied trees are
+  redone, and rows of a table the logs create carry its name. A log set that holds a record type
+  not replayed, or a transaction never ended, or is damaged with later logs after the damage, is
+  refused; the changes read up to there are listed anyway. A log record
   cut off at the very end of the logs ends the replay there. A database shut down cleanly comes
   back as it is, with the changes its logs still hold listed.
 - `ese::log::survey` and `examples/log_survey.rs`: what a log set holds for a database, and what
@@ -95,9 +97,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ese::log::record`: the length and name of every transaction log record type, and the page a
   node record changes.
 - Compressed values are decompressed (`ese::compression::decompress`): XPRESS (Plain LZ77,
-  `[MS-XCA]`) and the two 7-bit schemes, for inline values and for long-value chunks, each only
+  `[MS-XCA]`), LZ4 and the two 7-bit schemes, for inline values and for long-value chunks, each only
   when the result is exactly the size it should be. They used to come back as raw bytes. The 7-bit
   layout has no published specification; it was confirmed on real Windows Search databases.
+- `ese::compare` no longer reports blank pages only one file is long enough to hold, which
+  recovery cuts off, or which checksum format a page is marked with.
 - A cursor reports what its scan lost, through `ForensicRows::incomplete_scan` and
   `RowIter::incomplete_scan`: pages that can't be read, entries that aren't records, and long
   values that are missing or not whole (compressed ones included). `EseDb::catalog_incomplete`
