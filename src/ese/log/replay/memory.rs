@@ -12,6 +12,7 @@ use super::record::{Op, RowRecord};
 use super::{Applied, Event, LEAF, Options, Replay, file_dbtime, load, node_data};
 use crate::EseDb;
 use crate::ese::lgpos::Lgpos;
+use crate::ese::log::record::{le_u16, le_u32};
 
 /// What a record found on its line.
 #[derive(Debug, Clone)]
@@ -38,6 +39,23 @@ pub(super) struct Memory {
     pub(super) whole: HashSet<u32>,
     clock: u64,
     attached: Option<u8>,
+    /// Where the engine last stopped cleanly with the database attached, until an attach.
+    stopped: Option<Lgpos>,
+}
+
+/// Where a log record starts in a sector of its own, past the segment header.
+const SECTOR_START: u16 = 40;
+
+/// Whether the AttachDB record `attach` says the database was last left consistent where the
+/// engine stopped at `stopped`: that the database attached is the one these logs left, not a copy
+/// put back or one changed elsewhere. The engine names the first record of a sector by no byte.
+fn names(attach: &[u8], stopped: Lgpos) -> bool {
+    attach.get(8..16).is_some_and(|named| {
+        let (byte, sector) = (le_u16(named, 0), le_u16(named, 2));
+        le_u32(named, 4) == stopped.generation
+            && sector == stopped.sector
+            && (byte == stopped.byte || (byte == 0 && stopped.byte == SECTOR_START))
+    })
 }
 
 /// A tag and its few bytes, as a page holds them in memory.
@@ -67,13 +85,22 @@ impl<'a, 'e> Replay<'a, 'e> {
 
     /// Takes one record, giving what it found if it is a delete or a change of a line.
     pub(super) fn feed(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) -> Vec<Found> {
-        // Attaching and detaching: what was learned of the database ends there.
-        if let (Some(14..=16), Some(memory)) = (bytes.first(), self.memory.as_ref())
-            && (bytes.get(3).copied() == current || memory.attached != current)
-        {
-            // Versions and macros left open mean nothing afterwards either.
-            self.forget_transactions();
-            self.forget_pages();
+        // Attaching and detaching: what was learned of the database ends there, unless it is
+        // shown that nothing touched it in between.
+        let ours = bytes.get(3).copied() == current;
+        match (bytes.first(), self.memory.as_mut()) {
+            // ShutDownMark: the engine stopped cleanly.
+            (Some(23), Some(memory)) if current.is_some() => memory.stopped = Some(at),
+            (Some(&(14..=16)), Some(memory)) if ours || memory.attached != current => {
+                let same = bytes.first() == Some(&15) && ours && memory.attached == current;
+                let stopped = memory.stopped.take();
+                // Versions and macros left open mean nothing afterwards either.
+                self.forget_transactions();
+                if !(same && stopped.is_some_and(|stopped| names(bytes, stopped))) {
+                    self.forget_pages();
+                }
+            }
+            _ => {}
         }
         if let Some(memory) = self.memory.as_mut() {
             memory.attached = current;
@@ -96,6 +123,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         self.told.clear();
         if let Some(memory) = self.memory.as_mut() {
             memory.found.clear();
+            memory.stopped = None;
         }
     }
 

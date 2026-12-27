@@ -243,3 +243,96 @@ fn the_budget_counts_the_lines_a_page_holds() {
     // Each line costs what its tag and its bytes take in memory, not only the page's size.
     assert!(m.pages.len() * 640 * 72 < 2 * max, "{}", m.pages.len());
 }
+
+/// ShutDownMark.
+fn mark() -> Vec<u8> {
+    vec![23]
+}
+
+/// AttachDB of the database, saying it was last left consistent at `consistent`.
+fn attach_naming(consistent: Lgpos) -> Vec<u8> {
+    let mut r = vec![0u8; 60];
+    r[0] = 15;
+    r[3] = DBID;
+    r[8..10].copy_from_slice(&consistent.byte.to_le_bytes());
+    r[10..12].copy_from_slice(&consistent.sector.to_le_bytes());
+    r[12..16].copy_from_slice(&consistent.generation.to_le_bytes());
+    r[16..44].copy_from_slice(&SIGNATURE);
+    r
+}
+
+/// A row inserted, the records of `between`, then the row deleted: what the delete is told.
+fn across(between: Vec<Vec<u8>>) -> Told {
+    let mut r = vec![begin(), insert(0, 100, 3, "three"), commit()];
+    r.extend(between);
+    r.extend([begin(), on_line(32, 0, 101), commit()]);
+    tell(&r, &[])
+}
+
+fn kept(told: &Told) -> bool {
+    told.first().is_some_and(|t| t.0 == Some(data(3, "three")))
+}
+
+#[test]
+fn a_restart_the_attach_record_vouches_for_keeps_what_was_learned() {
+    // The mark is the fourth record: byte 3 of the test's positions.
+    assert!(kept(&across(vec![mark(), attach_naming(pos(3))])));
+}
+
+#[test]
+fn a_mark_that_starts_its_sector_is_named_with_no_byte() {
+    // Positions of the test's records count in the byte, so the mark is put first in its
+    // sector by hand: it is at byte 40, past the segment header, and named at 0.
+    let db = database(5);
+    let mut nothing = |_: Event| {};
+    let mut m = Replay::memory(&db, Options::default(), &mut nothing, HashSet::new());
+    let at = |sector: u16, byte: u16| Lgpos {
+        generation: 9,
+        sector,
+        byte,
+    };
+    let records = [
+        (begin(), at(1, 40)),
+        (insert(0, 100, 3, "three"), at(1, 60)),
+        (commit(), at(1, 90)),
+        (mark(), at(2, 40)),
+        (attach_naming(at(2, 0)), at(4, 616)),
+        (begin(), at(5, 40)),
+        (on_line(32, 0, 101), at(5, 60)),
+    ];
+    let found: Vec<_> = records
+        .iter()
+        .flat_map(|(r, at)| m.feed(r, *at, Some(DBID)))
+        .collect();
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn an_attach_naming_an_earlier_shutdown_forgets() {
+    // A copy put back from before: it names a consistent point older than the last mark.
+    let earlier = Lgpos {
+        generation: 8,
+        sector: 1,
+        byte: 3,
+    };
+    assert_eq!(across(vec![mark(), attach_naming(earlier)]), []);
+}
+
+#[test]
+fn an_attach_with_no_shutdown_read_before_it_forgets() {
+    assert_eq!(across(vec![attach_naming(pos(3))]), []);
+}
+
+#[test]
+fn a_detach_still_forgets_whatever_the_next_attach_names() {
+    let mut detach = vec![0u8; 8];
+    detach[0] = 16;
+    detach[3] = DBID;
+    assert_eq!(across(vec![detach, mark(), attach_naming(pos(4))]), []);
+}
+
+#[test]
+fn a_shutdown_vouches_for_one_attach_only() {
+    let between = vec![mark(), attach_naming(pos(3)), attach_naming(pos(3))];
+    assert_eq!(across(between), []);
+}
