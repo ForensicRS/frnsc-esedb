@@ -185,7 +185,9 @@ pub fn history(
                 schemas
                     .entry(name.clone())
                     .or_insert_with(|| {
-                        catalog.table(name).map(|def| {
+                        // A table the logs dropped is still in the file's catalog.
+                        let def = catalog.table(name).or_else(|| db.catalog().table(name));
+                        def.map(|def| {
                             let schema = def.schema();
                             let columns = Columns::of(&schema);
                             (schema, columns)
@@ -437,6 +439,17 @@ mod tst {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(long, [Some((true, b"new chunk".to_vec()))]);
+    }
+
+    #[test]
+    fn a_table_the_logs_drop_is_decoded_with_the_file_s_catalog() {
+        let (db, records) = dropped_table();
+        let (result, entries) = read("dropped", &records, &db, 1 << 20);
+        assert!(result.unwrap().db.table("T").is_err());
+        assert_eq!(
+            entries.first(),
+            Some(&seen(UPDATED, Fate::Committed, Some("one"), Some("uno")))
+        );
     }
 
     #[test]

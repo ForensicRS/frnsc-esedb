@@ -3520,4 +3520,21 @@ pub(crate) mod tst {
         bytes[at..at + 8].copy_from_slice(&dbtime.to_le_bytes());
         EseDb::from_bytes(bytes).unwrap()
     }
+
+    /// Logs that update a row of `T` and delete the table's entry from the catalog.
+    pub(crate) fn dropped_table() -> (EseDb, Vec<Vec<u8>>) {
+        let db = database_with(5, |bytes| {
+            let at = (CATALOG_PAGE as usize + 1) * PAGE_SIZE + 8;
+            bytes[at..at + 8].copy_from_slice(&5u64.to_le_bytes());
+        });
+        let mut dropped = row(Rec {
+            kind: 32,
+            page: CATALOG_PAGE,
+            version: 20,
+            ..Rec::default()
+        });
+        dropped[36..40].copy_from_slice(&CATALOG_PAGE.to_le_bytes());
+        let records = vec![begin(), replace(0, 5, 2, 1, "uno"), dropped, commit()];
+        (db, records)
+    }
 }
