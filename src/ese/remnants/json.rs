@@ -6,6 +6,9 @@ use serde_json::{Map, Value, json};
 
 use super::{Image, Labelled, Relation, State};
 use crate::ese::column::{EseDateTime, OwnedColumnValue};
+use crate::ese::db::Row;
+use crate::ese::log::replay::ChangeKind;
+use crate::ese::log::replay::history::{Entry, Fate, Version};
 
 pub fn state_name(state: State) -> &'static str {
     match state {
@@ -99,13 +102,87 @@ pub fn matches(v: &OwnedColumnValue, wanted: &str) -> bool {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn fate_name(fate: Fate) -> &'static str {
+    match fate {
+        Fate::Committed => "committed",
+        Fate::RolledBack => "rolled_back",
+        Fate::Unfinished => "unfinished",
+        Fate::GivenUp => "given_up",
+        Fate::NoTransaction => "no_transaction",
+        Fate::Unknown => "unknown",
+    }
+}
+
+fn change_name(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Inserted => "inserted",
+        ChangeKind::Updated => "updated",
+        ChangeKind::Deleted => "deleted",
+        ChangeKind::Purged => "purged",
+        ChangeKind::Undone => "undone",
+    }
+}
+
+fn columns(row: &Row) -> Map<String, Value> {
+    row.iter()
+        .map(|(name, v)| (name.to_string(), value(v)))
+        .collect()
+}
+
+/// Its columns, or the stored bytes when it is not a row.
+fn version(version: &Option<Version>) -> Value {
+    match version {
+        None => Value::Null,
+        Some(Version {
+            row: Some(row),
+            not_read,
+            ..
+        }) => json!({"columns": columns(row), "not_read": not_read}),
+        Some(Version { raw, .. }) => json!({"hex": hex(raw)}),
+    }
+}
+
+/// One logged change as one object.
+pub fn history_line(database: &str, entry: &Entry<'_>) -> Value {
+    let change = entry.change;
+    let mut out = json!({
+        "database": database,
+        "table": change.table,
+        "change": change_name(change.kind),
+        "takes_back": change.takes_back.map(change_name),
+        "fate": fate_name(entry.fate),
+        "log": {
+            "generation": change.at.generation,
+            "sector": change.at.sector,
+            "byte": change.at.byte,
+        },
+        "transaction": change
+            .transaction
+            .map(|t| json!({"session": t.session, "number": t.number})),
+        "page": change.page,
+        "key": hex(&change.key),
+        "long_value": change.long_value,
+        "reused": change.reused,
+        "verified": change.verified,
+        "in_file": change.in_file,
+        "before": version(&entry.before),
+        "after": version(&entry.after),
+        "overwritten": version(&entry.overwritten),
+    });
+    // Without the page, the record itself is all there is of the values.
+    if !change.verified || (entry.before.is_none() && entry.after.is_none()) {
+        out["record_hex"] = json!(hex(&change.record));
+    }
+    out
+}
+
 /// The record as one object: where it is from, how it is labelled, and every column.
 pub fn line(database: &str, record: &Labelled<'_>) -> Value {
-    let columns: Map<String, Value> = record
-        .row
-        .iter()
-        .map(|(name, v)| (name.to_string(), value(v)))
-        .collect();
+    let columns = columns(record.row);
     let mut out = json!({
         "database": database,
         "table": record.table,

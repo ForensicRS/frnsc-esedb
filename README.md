@@ -14,7 +14,19 @@ Implements [`forensic-rs`](https://github.com/ForensicRS/forensic-rs)'s `Forensi
 
 Beyond the database file itself, `frnsc_esedb::ese::log` parses the surrounding **file set** — transaction logs (`.log`/`.jrs`), the checkpoint (`.chk`), and the flush map (`.jfm`) — and aggregates them into a log-set integrity report (`EseLogSet::report()`): which generations are present, whether the database needs log replay, and any anomalies found, each paired with the benign explanation an examiner should rule out first. `frnsc_esedb::ese::recovery` recovers rows absent from ordinary iteration — rows still addressable via a page's tag array but marked deleted, and candidates carved from a live page's unallocated slack — each citing the exact bytes it came from, and can group a table's live and recovered rows into a per-key history (`EseDb::row_history`) or export recovered rows to an opt-in JSONL sidecar. See `docs/internals.md` §11 and `examples/log_set.rs`/`examples/recover_rows.rs`/`examples/row_history.rs`.
 
-The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed against a database (`ese::log::survey`): what record types they hold and whether a strict replay could apply them. Logs are not replayed yet. See `examples/log_survey.rs`.
+The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed against a database (`ese::log::survey`): what record types they hold and whether a strict replay could apply them. See `examples/log_survey.rs`.
+
+### Reading a dirty database as recovered
+
+`ese::log::replay` applies a log set to pages held in memory; the database and its logs are only read. Changes of transactions the logs end inside of are undone, as Windows recovery does. A log set that cannot be replayed is refused with the reason, never applied in part.
+
+```sh
+esedb export <db> <table> --logs <dir> [--remnants]  # rows as recovery would leave them
+esedb history <db> [<table>] --logs <dir>            # every logged change, before and after
+esedb row <db> <table> <col>=<value> --logs <dir>    # every state of one row
+```
+
+(`cargo install --features json`.) Each row says which image it is from (`file` or `replayed`) and whether the replay changed its page. A flagged entry that only an uncommitted insert left is `never_committed`, not a deleted row. Each history line carries a `fate`: `committed`, `rolled_back`, `unfinished`, `given_up`, `no_transaction` or `unknown`. From Rust: `replay::history::history` and `remnants::scan_replayed`. The `srum` and `ual` parsers do not replay yet.
 
 ## Installation
 

@@ -1,5 +1,6 @@
-//! `esedb`: the tables of any ESE database, their rows and their remnants, as JSON lines. It
-//! only reads.
+//! `esedb`: the tables of any ESE database, their rows and their remnants, as JSON lines. With
+//! `--logs` the rows are those recovery would make of the database and its transaction logs, and
+//! `history` lists every change the logs hold. It only reads.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -9,37 +10,57 @@ use std::process::ExitCode;
 use forensic_rs::traits::db::IncompleteScan;
 use frnsc_esedb::EseDb;
 use frnsc_esedb::ese::coverage::{default_key, parser_of};
+use frnsc_esedb::ese::log::EseLogSet;
+use frnsc_esedb::ese::log::replay::Options as Replaying;
+use frnsc_esedb::ese::log::replay::history::{Entry, Replayed, history};
 use frnsc_esedb::ese::remnants::{
-    CARVED_CAVEAT, NOT_SEARCHED, Options, State, TableScan,
-    json::{line, matches},
-    scan_table,
+    CARVED_CAVEAT, Labelled, NOT_SEARCHED, Options, State, TableScan,
+    json::{history_line, line, matches},
+    scan_replayed, scan_table,
 };
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage:
-  esedb tables <db>
-  esedb export <db> <table> [--remnants] [--key <col>]...
-  esedb row <db> <table> <col>=<value>...";
+  esedb tables <db> [--logs <dir>]
+  esedb export <db> <table> [--remnants] [--key <col>]... [--logs <dir>]
+  esedb row <db> <table> <col>=<value>... [--logs <dir>]
+  esedb history <db> [<table>] --logs <dir>";
 
 enum Command {
     Tables,
     Export { remnants: bool, key: Vec<String> },
     Row { wanted: Vec<(String, String)> },
+    History,
 }
 
 struct Args {
     database: String,
     table: String,
     command: Command,
+    /// The directory of the database's transaction logs.
+    logs: Option<String>,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
+    let mut args = args.to_vec();
+    let mut logs = None;
+    if let Some(at) = args.iter().position(|a| a == "--logs") {
+        if at + 1 >= args.len() {
+            return None;
+        }
+        logs = Some(args.remove(at + 1));
+        args.remove(at);
+    }
     let mut args = args.iter();
     let name = args.next()?.as_str();
     let database = args.next()?.clone();
     let mut table = String::new();
     let command = match name {
         "tables" => Command::Tables,
+        "history" if logs.is_some() => {
+            table = args.next().cloned().unwrap_or_default();
+            Command::History
+        }
         "export" => {
             table = args.next()?.clone();
             let (mut remnants, mut key) = (false, Vec::new());
@@ -72,6 +93,7 @@ fn parse(args: &[String]) -> Option<Args> {
         database,
         table,
         command,
+        logs,
     })
 }
 
@@ -91,9 +113,74 @@ impl Totals {
         self.scan.current += scan.current;
         self.scan.flagged_deleted += scan.flagged_deleted;
         self.scan.carved += scan.carved;
+        self.scan.never_committed += scan.never_committed;
         self.scan.rejected += scan.rejected;
         self.incomplete.extend(incomplete(table, scan.incomplete));
     }
+}
+
+/// What replaying the logs gave.
+struct Recovery {
+    /// `None` when the replay was refused: the file is then read as it is.
+    replayed: Option<Replayed>,
+    said: Value,
+}
+
+/// Replays the logs of `dir` over `db`, giving `visit` each change.
+fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Recovery, String> {
+    let set = EseLogSet::for_database(db, dir)
+        .map_err(|e| format!("{dir}: {e}"))?
+        .ok_or_else(|| format!("{dir} holds no log set of this database"))?;
+    let needed = db.header().requires_log_replay();
+    Ok(match history(db, &set, Replaying::default(), visit) {
+        Ok(replayed) => {
+            let report = &replayed.report;
+            let said = json!({
+                "needed": needed,
+                "applied": report.applied,
+                "skipped": report.skipped,
+                "undone": report.undone.len(),
+                "pages_changed": report.pages_changed.len(),
+                "cut_off": report.cut_off.map(|at| format!("{at:?}")),
+                "uncommitted_partial": replayed.uncommitted.partial,
+            });
+            Recovery {
+                replayed: Some(replayed),
+                said,
+            }
+        }
+        Err(error) => Recovery {
+            replayed: None,
+            said: json!({"needed": needed, "refused": error.to_string()}),
+        },
+    })
+}
+
+/// The scan of one table, over the recovered state when there is one.
+fn scan(
+    db: &EseDb,
+    recovery: Option<&Recovery>,
+    table: &str,
+    options: &Options<'_>,
+    visit: &mut dyn FnMut(Labelled<'_>) -> ControlFlow<()>,
+) -> Result<TableScan, String> {
+    match recovery.and_then(|r| r.replayed.as_ref()) {
+        Some(replayed) => scan_replayed(db, replayed, table, options, visit),
+        None => scan_table(db, table, options, visit),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// Whether the columns `wanted` of one version of a row hold those values.
+fn holds(entry: &Entry<'_>, wanted: &[(String, String)]) -> bool {
+    [&entry.before, &entry.after, &entry.overwritten]
+        .into_iter()
+        .filter_map(|version| version.as_ref()?.row.as_ref())
+        .any(|row| {
+            wanted
+                .iter()
+                .all(|(c, w)| row.get(c).is_some_and(|v| matches(v, w)))
+        })
 }
 
 fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
@@ -107,24 +194,75 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
             ControlFlow::Break(())
         }
     };
+    // The changes of the logs come first, as they are read: `history` lists them, and `row`
+    // those of its row.
+    let mut listed = 0u64;
+    let mut open = true;
+    let recovery = match &args.logs {
+        None => None,
+        Some(dir) => Some(recover(&db, dir, &mut |entry| {
+            let of_table = entry
+                .change
+                .table
+                .as_ref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(&args.table));
+            let wanted = match &args.command {
+                Command::History => args.table.is_empty() || of_table,
+                Command::Row { wanted } => of_table && holds(&entry, wanted),
+                _ => false,
+            };
+            if wanted && open {
+                listed += 1;
+                open = put(out, &history_line(&args.database, &entry)).is_continue();
+            }
+        })?),
+    };
+    let recovered = recovery.as_ref().and_then(|r| r.replayed.as_ref());
+    // What the logs make of the database, else the file.
+    let current = recovered.map_or(&db, |r| &r.db);
+    if matches!(args.command, Command::History) {
+        if let Some(e) = failed {
+            return written(e);
+        }
+        let mut summary = json!({"database": args.database, "changes": listed});
+        if let Some(recovery) = &recovery {
+            summary["replay"] = recovery.said.clone();
+        }
+        return writeln!(out, "{}", json!({ "summary": summary }))
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string());
+    }
     match &args.command {
         Command::Tables => {
+            let mut tables = current.table_names();
+            // A table the logs dropped is still in the file.
             for table in db.table_names() {
-                let scan = scan_table(&db, table, &Options::default(), &mut |_| {
-                    ControlFlow::Continue(())
-                })
-                .map_err(|e| e.to_string())?;
+                if !tables.contains(&table) {
+                    tables.push(table);
+                }
+            }
+            for table in tables {
+                let scan = scan(
+                    &db,
+                    recovery.as_ref(),
+                    table,
+                    &Options::default(),
+                    &mut |_| ControlFlow::Continue(()),
+                )?;
                 totals.add(table, &scan);
-                let entry = json!({
+                let mut entry = json!({
                     "table": table,
                     "rows": scan.current,
                     "remnants": {
                         "flagged_deleted": scan.flagged_deleted,
                         "carved": scan.carved,
                     },
-                    "parser": parser_of(&db, table),
+                    "parser": parser_of(current, table),
                     "incomplete": incomplete(table, scan.incomplete),
                 });
+                if recovered.is_some() {
+                    entry["remnants"]["never_committed"] = json!(scan.never_committed);
+                }
                 if put(out, &entry).is_break() {
                     break;
                 }
@@ -132,7 +270,7 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
         }
         Command::Export { remnants, key } => {
             let key: Vec<&str> = match key.is_empty() {
-                true => default_key(&db, &args.table).to_vec(),
+                true => default_key(current, &args.table).to_vec(),
                 false => key.iter().map(String::as_str).collect(),
             };
             let options = Options {
@@ -140,10 +278,13 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                 key: &key,
                 ..Options::default()
             };
-            let scan = scan_table(&db, &args.table, &options, &mut |record| {
-                put(out, &line(&args.database, &record))
-            })
-            .map_err(|e| e.to_string())?;
+            let scan = scan(
+                &db,
+                recovery.as_ref(),
+                &args.table,
+                &options,
+                &mut |record| put(out, &line(&args.database, &record)),
+            )?;
             totals.add(&args.table, &scan);
         }
         Command::Row { wanted } => {
@@ -153,37 +294,40 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                 ..Options::default()
             };
             let (mut matched, mut unread) = (0, 0);
-            let scan = scan_table(&db, &args.table, &options, &mut |record| {
-                let values: Vec<_> = wanted
-                    .iter()
-                    .map(|(c, _)| record.row.get(c).filter(|v| !v.is_null()))
-                    .collect();
-                // A remnant whose column was not read may be this row: counted, not dropped.
-                if record.state != State::Current && values.iter().any(Option::is_none) {
-                    unread += 1;
-                }
-                let hit = values
-                    .iter()
-                    .zip(wanted)
-                    .all(|(v, (_, w))| v.is_some_and(|v| matches(v, w)));
-                if !hit {
-                    return ControlFlow::Continue(());
-                }
-                matched += 1;
-                put(out, &line(&args.database, &record))
-            })
-            .map_err(|e| e.to_string())?;
+            let scan = scan(
+                &db,
+                recovery.as_ref(),
+                &args.table,
+                &options,
+                &mut |record| {
+                    let values: Vec<_> = wanted
+                        .iter()
+                        .map(|(c, _)| record.row.get(c).filter(|v| !v.is_null()))
+                        .collect();
+                    // A remnant whose column was not read may be this row: counted, not dropped.
+                    if record.state != State::Current && values.iter().any(Option::is_none) {
+                        unread += 1;
+                    }
+                    let hit = values
+                        .iter()
+                        .zip(wanted)
+                        .all(|(v, (_, w))| v.is_some_and(|v| matches(v, w)));
+                    if !hit {
+                        return ControlFlow::Continue(());
+                    }
+                    matched += 1;
+                    put(out, &line(&args.database, &record))
+                },
+            )?;
             totals.add(&args.table, &scan);
             totals.extra.insert("matched", matched);
             totals.extra.insert("remnants_without_key", unread);
         }
+        // Handled above.
+        Command::History => {}
     }
     if let Some(e) = failed {
-        return match e.kind() {
-            // The reader of the output went away.
-            io::ErrorKind::BrokenPipe => Ok(()),
-            _ => Err(e.to_string()),
-        };
+        return written(e);
     }
     // Counts of what was not looked for are unknown, not zero.
     let searched = !matches!(
@@ -203,16 +347,28 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
         "rejected": counted(totals.scan.rejected),
         "carved_note": CARVED_CAVEAT,
         "incomplete": totals.incomplete,
-        "catalog_incomplete": db.catalog_incomplete().is_some(),
+        "catalog_incomplete": current.catalog_incomplete().is_some(),
         "dirty": db.header().requires_log_replay(),
         "not_searched": NOT_SEARCHED,
     });
+    if let Some(recovery) = &recovery {
+        summary["replay"] = recovery.said.clone();
+        summary["never_committed"] = json!(counted(totals.scan.never_committed));
+    }
     for (name, count) in totals.extra {
         summary[name] = json!(count);
     }
     writeln!(out, "{}", json!({ "summary": summary }))
         .and_then(|()| out.flush())
         .map_err(|e| e.to_string())
+}
+
+/// Output that could not be written: a reader that went away is not an error.
+fn written(e: io::Error) -> Result<(), String> {
+    match e.kind() {
+        io::ErrorKind::BrokenPipe => Ok(()),
+        _ => Err(e.to_string()),
+    }
 }
 
 fn main() -> ExitCode {

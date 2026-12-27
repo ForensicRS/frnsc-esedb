@@ -41,6 +41,290 @@ fn lines(args: &[&str]) -> Vec<Value> {
         .collect()
 }
 
+mod logs {
+    //! A dirty database and the log records that change it.
+    use std::path::PathBuf;
+
+    use frnsc_esedb::ese::log::EseLogSet;
+    use frnsc_esedb::fixtures::logs::LogBuilder;
+    use frnsc_esedb::fixtures::{
+        EseDbBuilder, FIRST_TABLE_ID, FIRST_TABLE_PAGE, PAGE_SIZE, Record, TableBuilder,
+    };
+    use frnsc_esedb::{ColumnType, EseDb};
+
+    const SIGNATURE: [u8; 28] = [7; 28];
+    const SESSION: [u8; 2] = 9u16.to_le_bytes();
+
+    fn record(id: i32, value: i32) -> Record {
+        Record::new().long(1, id).long(2, value)
+    }
+
+    fn table() -> TableBuilder {
+        TableBuilder::new(
+            "T",
+            &[(1, ColumnType::Long, "Id"), (2, ColumnType::Long, "Value")],
+        )
+        .with_rows([record(1, 10), record(2, 20)])
+    }
+
+    /// A directory holding `db`, with the rows (1, 10) and (2, 20), and `log`, its logs.
+    pub struct Case {
+        pub dir: PathBuf,
+        pub db: String,
+        pub log: String,
+    }
+
+    /// `clean` leaves the database shut down cleanly; `foreign` gives it another log set's
+    /// signature.
+    pub fn case(name: &str, records: &[Vec<u8>], clean: bool, foreign: bool) -> Case {
+        let dir = std::env::temp_dir().join(format!("esedb-logs-{}-{name}", std::process::id()));
+        let log = dir.join("log");
+        std::fs::create_dir_all(&log).unwrap();
+        let mut bytes = EseDbBuilder::new().with_table(table()).build().unwrap();
+        bytes[24..52].copy_from_slice(&SIGNATURE);
+        if !clean {
+            bytes[296..300].copy_from_slice(&1u32.to_le_bytes());
+            bytes[300..304].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let at = (FIRST_TABLE_PAGE as usize + 1) * PAGE_SIZE + 8;
+        bytes[at..at + 8].copy_from_slice(&5u64.to_le_bytes());
+        let mut builder = LogBuilder::new(1, 8);
+        builder.attach(1, SIGNATURE);
+        for r in records {
+            builder.record(r);
+        }
+        for (generation, file) in (1u32..).zip(builder.build()) {
+            std::fs::write(log.join(format!("log{generation:05X}.log")), file).unwrap();
+        }
+        // The database names the log set it belongs to.
+        let signature = EseLogSet::discover(&log).unwrap()[0].log_signature;
+        bytes[108..136].copy_from_slice(&if foreign { [3; 28] } else { signature });
+        let db = dir.join("db.edb");
+        std::fs::write(&db, bytes).unwrap();
+        Case {
+            db: db.to_str().unwrap().to_string(),
+            log: log.to_str().unwrap().to_string(),
+            dir,
+        }
+    }
+
+    impl Drop for Case {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub fn begin() -> Vec<u8> {
+        [&[5u8][..], &SESSION, &[0x10]].concat()
+    }
+
+    pub fn commit() -> Vec<u8> {
+        [&[6u8][..], &SESSION, &[0]].concat()
+    }
+
+    /// A record of kind `kind` on line `line` of the table's page.
+    fn change(kind: u8, line: u16, before: u64, version: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 44];
+        out[0] = kind;
+        out[1..3].copy_from_slice(&SESSION);
+        out[3] = 1;
+        out[4..8].copy_from_slice(&FIRST_TABLE_PAGE.to_le_bytes());
+        out[8..16].copy_from_slice(&(before + 1).to_le_bytes());
+        out[16..24].copy_from_slice(&before.to_le_bytes());
+        out[28] = 1;
+        out[29..31].copy_from_slice(&line.to_le_bytes());
+        out[31] = 1;
+        out[32..36].copy_from_slice(&version.to_le_bytes());
+        out[36..40].copy_from_slice(&FIRST_TABLE_PAGE.to_le_bytes());
+        out[40..44].copy_from_slice(&FIRST_TABLE_ID.to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn encoded(id: i32, value: i32) -> Vec<u8> {
+        let bytes = EseDbBuilder::new().with_table(table()).build().unwrap();
+        let db = EseDb::from_bytes(bytes).unwrap();
+        record(id, value)
+            .encode(db.table("T").unwrap().columns())
+            .unwrap()
+    }
+
+    fn words(values: &[usize]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&v| (v as u16).to_le_bytes())
+            .collect()
+    }
+
+    /// Row `line` becomes (`id`, `value`).
+    pub fn replace(line: u16, before: u64, version: u32, id: i32, value: i32) -> Vec<u8> {
+        let data = encoded(id, value);
+        let body = [words(&[data.len(), 0, data.len()]), data].concat();
+        change(33, line, before, version, &body)
+    }
+
+    pub fn insert(line: u16, before: u64, version: u32, id: i32, value: i32) -> Vec<u8> {
+        let (key, data) = ([0x7F, id as u8], encoded(id, value));
+        let body = [words(&[2, 0, data.len()]), key.to_vec(), data].concat();
+        change(29, line, before, version, &body)
+    }
+
+    /// A record type the replay does not know.
+    pub fn unknown() -> Vec<u8> {
+        let mut out = vec![0u8; 102];
+        out[0] = 27;
+        out[3] = 1;
+        out
+    }
+}
+
+/// Row 1 goes from 10 to 11 and commits; row 3 is inserted and never committed.
+fn changes() -> Vec<Vec<u8>> {
+    vec![
+        logs::begin(),
+        logs::replace(0, 5, 1, 1, 11),
+        logs::commit(),
+        logs::begin(),
+        logs::insert(2, 6, 2, 3, 30),
+    ]
+}
+
+fn values(out: &[Value]) -> Vec<(Value, Value, Value)> {
+    out.iter()
+        .filter(|l| l["state"].is_string())
+        .map(|l| {
+            let columns = &l["columns"];
+            (
+                l["state"].clone(),
+                columns["Id"].clone(),
+                columns["Value"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn without_logs_the_output_is_unchanged() {
+    let case = logs::case("unchanged", &changes(), false, false);
+    let out = lines(&["export", &case.db, "T"]);
+    assert_eq!(out.len(), 3);
+    assert!(out[0].get("image").is_none());
+    assert!(out[2]["summary"].get("replay").is_none());
+}
+
+#[test]
+fn export_with_logs_gives_the_recovered_rows() {
+    let case = logs::case("export", &changes(), false, false);
+    let out = lines(&["export", &case.db, "T", "--logs", &case.log, "--remnants"]);
+    assert_eq!(
+        values(&out),
+        [
+            (json!("current"), json!(1), json!(11)),
+            (json!("current"), json!(2), json!(20)),
+            (json!("never_committed"), json!(3), json!(30)),
+        ]
+    );
+    assert_eq!(out[0]["image"], "replayed");
+    assert_eq!(out[0]["replayed_page"], true);
+    let replay = &out.last().unwrap()["summary"]["replay"];
+    assert_eq!(replay["applied"], 2);
+    assert_eq!(replay["undone"], 1);
+}
+
+#[test]
+fn history_gives_each_change_with_its_fate() {
+    let case = logs::case("history", &changes(), false, false);
+    let out = lines(&["history", &case.db, "--logs", &case.log]);
+    let seen: Vec<_> = out[..out.len() - 1]
+        .iter()
+        .map(|l| {
+            (
+                l["change"].clone(),
+                l["fate"].clone(),
+                l["before"]["columns"]["Value"].clone(),
+                l["after"]["columns"]["Value"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (json!("updated"), json!("committed"), json!(10), json!(11)),
+            (
+                json!("inserted"),
+                json!("unfinished"),
+                Value::Null,
+                json!(30)
+            ),
+        ]
+    );
+    assert_eq!(out[0]["table"], "T");
+    assert_eq!(out[0]["log"]["generation"], 1);
+    assert_eq!(out.last().unwrap()["summary"]["changes"], 2);
+    // A table the logs do not touch.
+    let none = lines(&["history", &case.db, "Other", "--logs", &case.log]);
+    assert_eq!(none.len(), 1);
+}
+
+#[test]
+fn row_shows_every_state_of_a_row() {
+    let case = logs::case("row", &changes(), false, false);
+    let out = lines(&["row", &case.db, "T", "Id=1", "--logs", &case.log]);
+    assert_eq!(out[0]["change"], "updated");
+    assert_eq!(out[0]["before"]["columns"]["Value"], 10);
+    assert_eq!(values(&out), [(json!("current"), json!(1), json!(11))]);
+    assert_eq!(out.len(), 3);
+}
+
+#[test]
+fn a_refused_replay_falls_back_to_the_file_and_says_why() {
+    let records = [
+        logs::begin(),
+        logs::replace(0, 5, 1, 1, 11),
+        logs::unknown(),
+        logs::commit(),
+    ];
+    let case = logs::case("refused", &records, false, false);
+    let out = lines(&["export", &case.db, "T", "--logs", &case.log]);
+    assert_eq!(values(&out)[0], (json!("current"), json!(1), json!(10)));
+    assert!(out[0].get("image").is_none());
+    let refused = out.last().unwrap()["summary"]["replay"]["refused"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("not replayed"), "{refused}");
+    let history = lines(&["history", &case.db, "--logs", &case.log]);
+    assert_eq!(history[0]["change"], "updated");
+}
+
+#[test]
+fn a_directory_without_this_database_s_logs_is_an_error() {
+    let case = logs::case("foreign", &changes(), false, true);
+    assert_eq!(
+        run(&["export", &case.db, "T", "--logs", &case.log]).0,
+        Some(1)
+    );
+    assert_eq!(run(&["history", &case.db]).0, Some(2));
+}
+
+#[test]
+fn a_clean_database_lists_its_logs_changes_unverified() {
+    let case = logs::case("clean", &changes(), true, false);
+    let out = lines(&["history", &case.db, "--logs", &case.log]);
+    assert_eq!(out[0]["verified"], false);
+    assert_eq!(out.last().unwrap()["summary"]["replay"]["needed"], false);
+    let rows = lines(&["export", &case.db, "T", "--logs", &case.log]);
+    assert_eq!(values(&rows)[0], (json!("current"), json!(1), json!(10)));
+}
+
+#[test]
+fn tables_with_logs_counts_what_was_never_committed() {
+    let case = logs::case("tables", &changes(), false, false);
+    let out = lines(&["tables", &case.db, "--logs", &case.log]);
+    assert_eq!(out[0]["rows"], 2);
+    assert_eq!(out[0]["remnants"]["never_committed"], 1);
+}
+
 #[test]
 fn export_labels_every_line() {
     let db = database("export");

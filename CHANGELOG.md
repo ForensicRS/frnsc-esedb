@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the columns that were not read.
 - `esedb`, a command line tool (feature `json`): `tables`, `export` and `row` over any ESE
   database, as JSON lines that end with what was not searched.
+- `ese::log::replay` is public: a database read as recovery would leave it, `replay::history`
+  for every logged change with its values and fate, and `remnants::scan_replayed`.
+- `esedb --logs <dir>` on `tables`, `export` and `row`, and `esedb history`.
+- `remnants::State::NeverCommitted`, for a flagged entry only an uncommitted insert left.
 - `ese::coverage` and `srum::locate_databases` / `ual::locate_databases`: which tables of a
   database no parser reads, and whether its transaction logs are needed.
 
