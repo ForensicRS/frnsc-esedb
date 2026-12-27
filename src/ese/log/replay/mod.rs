@@ -1,11 +1,12 @@
-//! Applies the row changes of a log set to pages held in memory. The database file and the logs
+//! Applies the changes of a log set to pages held in memory. The database file and the logs
 //! are only read. Hidden from docs, not part of the stable API yet.
 //!
 //! Row operations are redone, and the records that make databases, pages and trees, split and
-//! merge pages and empty trees. A set that holds a record type not replayed, or a transaction
-//! that never ended, is refused, and nothing half applied is handed back. The list of changes
-//! is given in either case. Unlike recovery by the engine, no file is made shorter and no
-//! checksum is computed.
+//! merge pages and empty trees. What transactions the logs end inside of had changed is then
+//! undone, as recovery does, and listed in [`Report::undone`]. A set that holds a record type
+//! not replayed, or a change that cannot be undone, is refused, and nothing half applied is
+//! handed back. The list of changes is given in either case. Unlike recovery by the engine, no
+//! file is made shorter and no checksum is computed.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +31,8 @@ mod page;
 mod record;
 mod split;
 mod structure;
+mod undo;
+pub use undo::UndoneNode;
 
 /// Node flags: a version exists, the node is deleted, its key starts with the page's prefix.
 const VERSION: u8 = 0x01;
@@ -144,8 +147,10 @@ pub enum ReplayError {
         kind: u8,
         at: Lgpos,
     },
-    /// A transaction never ended, and undoing it is not supported yet.
-    Unfinished,
+    /// A change of a transaction never ended cannot be taken back.
+    Undo {
+        page: u32,
+    },
     Stream(StreamError),
     /// The logs end before a generation the database requires.
     MissingRequired(u32),
@@ -176,6 +181,8 @@ pub struct Report {
     /// Row records applied, and those the file already held.
     pub applied: u64,
     pub skipped: u64,
+    /// Nodes taken back because their transaction never ended, in the order undone.
+    pub undone: Vec<UndoneNode>,
     /// Numbers of the pages the replay changed, in order.
     pub pages_changed: Vec<u32>,
     /// How many pages the database has after the replay, which may be more than the file does.
@@ -255,16 +262,7 @@ struct Session {
     /// The open transaction has changed this database.
     changed: bool,
     /// What undoing its changes needs, by version.
-    undo: HashMap<u32, Saved>,
-}
-
-enum Saved {
-    Data(Vec<u8>),
-    Delta {
-        offset: usize,
-        delta: i64,
-        width: usize,
-    },
+    undo: undo::Versions,
 }
 
 struct Replay<'a, 'e> {
@@ -277,6 +275,11 @@ struct Replay<'a, 'e> {
     sessions: HashMap<u16, Session>,
     /// The records of the structural changes under way, by session and dbtime.
     macros: HashMap<(u16, u64), Vec<Held>>,
+    /// The last dbtime the logs give the database, and versions made so far.
+    last_dbtime: u64,
+    seq: u64,
+    /// Pages undo may still walk to the right looking for nodes.
+    walked: u64,
     report: Report,
     /// The first reason not to hand the database back. Changes are still listed after it.
     failed: Option<ReplayError>,
@@ -347,7 +350,7 @@ struct Applied {
 fn apply(
     page: &mut EditPage,
     record: &RowRecord<'_>,
-    saved: Option<&Saved>,
+    saved: Option<&undo::Action>,
     page_size: usize,
 ) -> Result<Applied, Refused> {
     use Refused::{Page, Record};
@@ -462,14 +465,14 @@ fn apply(
                 Undone::Insert => flags |= DELETED,
                 Undone::FlagDelete => flags &= !DELETED,
                 Undone::Replace => {
-                    let Some(Saved::Data(data)) = saved else {
+                    let Some(undo::Action::Restore(data)) = saved else {
                         return Err(Record);
                     };
                     value.truncate(at);
                     value.extend_from_slice(data);
                 }
                 Undone::Delta => {
-                    let Some(&Saved::Delta {
+                    let Some(&undo::Action::Add {
                         offset,
                         delta,
                         width,
@@ -477,7 +480,7 @@ fn apply(
                     else {
                         return Err(Record);
                     };
-                    add(&mut value, at + offset, delta.wrapping_neg(), width).ok_or(Page)?;
+                    add(&mut value, at + offset, delta, width).ok_or(Page)?;
                 }
             }
             change.after = value.get(at..).map(<[u8]>::to_vec);
@@ -537,8 +540,8 @@ pub fn fuzz(data: &[u8], header: &crate::ese::header::Header) {
         let Some(record) = RowRecord::parse(record) else {
             continue;
         };
-        if let Op::UndoInfo { before } = record.op {
-            saved = Some(Saved::Data(before.to_vec()));
+        if let Op::UndoInfo { before, .. } = record.op {
+            saved = Some(undo::Action::Restore(before.to_vec()));
             continue;
         }
         if apply(&mut page, &record, saved.as_ref(), size).is_ok() {
@@ -569,7 +572,7 @@ fn unverified(record: &RowRecord<'_>) -> Applied {
             change.key = [prefix, suffix].concat();
             change.after = Some(data.to_vec());
         }
-        Op::FlagInsert { key } => change.key = key.to_vec(),
+        Op::FlagInsert { key, .. } => change.key = key.to_vec(),
         Op::FlagInsertReplace { key, data, .. } => {
             change.key = key.to_vec();
             change.after = Some(data.to_vec());
@@ -618,6 +621,9 @@ impl<'a, 'e> Replay<'a, 'e> {
             held: 0,
             sessions: HashMap::new(),
             macros: HashMap::new(),
+            last_dbtime: 0,
+            seq: 0,
+            walked: 4 * u64::from(file_pages(db)) + (1 << 20),
             report: Report {
                 last_page: file_pages(db),
                 ..Report::default()
@@ -728,6 +734,14 @@ impl<'a, 'e> Replay<'a, 'e> {
                 } else {
                     third
                 };
+                // What a level committed belongs to the one below; what one rolled back
+                // has had its own records to undo it.
+                if kind == 7 {
+                    let freed = state.undo.roll_back_to(state.level);
+                    self.held = self.held.saturating_sub(freed);
+                } else {
+                    state.undo.commit_to(state.level);
+                }
                 if state.level == 0 {
                     let outcome = if kind == 7 {
                         Outcome::RolledBack
@@ -747,7 +761,12 @@ impl<'a, 'e> Replay<'a, 'e> {
             }
             // MacroCommit and MacroAbort.
             12 | 13 => {
+                // Only a change the logs finish counts towards the last dbtime.
                 if let Some(records) = self.macros.remove(&(session, le_u64(bytes, 3))) {
+                    let ours = records.iter().any(|h| h.bytes.get(3).copied() == h.current);
+                    if kind == 12 && ours {
+                        self.last_dbtime = self.last_dbtime.max(le_u64(bytes, 3));
+                    }
                     self.close_macro(records, kind == 12);
                 }
             }
@@ -1063,9 +1082,11 @@ impl<'a, 'e> Replay<'a, 'e> {
                 number: state.number,
             }
         });
-        if let Some(applied) = &applied {
-            self.remember(&record, applied);
+        if applied.is_some() {
             self.report.applied += 1;
+        }
+        if committed {
+            self.remember(&record, applied.as_ref());
         }
         let verified = applied.is_some();
         // A split that found its pages newer than itself is in the file.
@@ -1090,8 +1111,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         let Some(state) = self.sessions.get_mut(&session) else {
             return;
         };
-        let held: usize = state.undo.values().map(Saved::weight).sum();
-        state.undo.clear();
+        let held = state.undo.clear();
         self.held = self.held.saturating_sub(held);
         if std::mem::take(&mut state.changed) {
             (self.events)(Event::End {
@@ -1105,29 +1125,14 @@ impl<'a, 'e> Replay<'a, 'e> {
         state.number = state.number.wrapping_add(1);
     }
 
-    /// Keeps what undoing the version will need.
-    fn save(&mut self, session: u16, version: u32, saved: Saved) {
-        // Nothing is undone once nothing is applied.
-        if self.failed.is_some() {
-            return;
-        }
-        self.held += saved.weight();
-        let state = self.sessions.entry(session).or_default();
-        if let Some(old) = state.undo.insert(version, saved) {
-            self.held = self.held.saturating_sub(old.weight());
-        }
-        self.check_budget();
-    }
-
     fn check_budget(&mut self) {
         if self.held <= self.options.max_bytes {
             return;
         }
         self.fail(ReplayError::Budget);
         for state in self.sessions.values_mut() {
-            let freed: usize = state.undo.values().map(Saved::weight).sum();
+            let freed = state.undo.clear();
             self.held = self.held.saturating_sub(freed);
-            state.undo.clear();
         }
         // Open macros are given up too. With nothing applied any more their records are only
         // listed, as records of a change that may yet have committed.
@@ -1150,13 +1155,18 @@ impl<'a, 'e> Replay<'a, 'e> {
             return self.fail(ReplayError::BadRecord { kind, at });
         };
         let session = record.session;
-        // Not a change: the data to go back to if the transaction is rolled back.
-        if let Op::UndoInfo { before } = record.op {
-            if !happened {
-                return;
-            }
-            return self.save(session, record.version, Saved::Data(before.to_vec()));
+        // A record that changes no page, as `UndoInfo`, carries no dbtime: all ones.
+        if current.is_some() && happened && record.dbtime != u64::MAX {
+            self.last_dbtime = self.last_dbtime.max(record.dbtime);
         }
+        // Not a change: the data to go back to if the transaction is rolled back.
+        if matches!(record.op, Op::UndoInfo { .. }) {
+            if happened {
+                self.kept(&record);
+            }
+            return;
+        }
+        let undone = matches!(record.op, Op::Undo { .. }).then_some(record.version);
         // Recovery skips what was logged before the database was attached.
         let before_attach = at <= self.db.header().attach_position;
         // A change that never happened is part of no transaction.
@@ -1179,9 +1189,7 @@ impl<'a, 'e> Replay<'a, 'e> {
                     Some(dbtime) if dbtime >= record.dbtime => {
                         in_file = true;
                         self.report.skipped += 1;
-                        if matches!(record.op, Op::Delta { .. }) {
-                            self.remember(&record, &Applied::default());
-                        }
+                        self.remember(&record, None);
                     }
                     _ => self.fail(ReplayError::BadPage {
                         page: record.page,
@@ -1198,10 +1206,7 @@ impl<'a, 'e> Replay<'a, 'e> {
                     if dbtime >= record.dbtime {
                         in_file = true;
                         self.report.skipped += 1;
-                        // A delta can be undone without the page having held its old value.
-                        if matches!(record.op, Op::Delta { .. }) {
-                            self.remember(&record, &Applied::default());
-                        }
+                        self.remember(&record, None);
                         // A page only read stays as the file has it.
                         if held {
                             self.keep(record.page, page);
@@ -1215,12 +1220,13 @@ impl<'a, 'e> Replay<'a, 'e> {
                         let saved = self
                             .sessions
                             .get(&session)
-                            .and_then(|s| s.undo.get(&record.version));
+                            .and_then(|s| s.undo.get(record.version))
+                            .map(|e| &e.action);
                         let size = self.db.header().page_size as usize;
                         match apply(&mut page, &record, saved, size) {
                             Ok(applied) if page.to_bytes().is_some() => {
                                 page.set_dbtime(record.dbtime);
-                                self.remember(&record, &applied);
+                                self.remember(&record, Some(&applied));
                                 self.report.applied += 1;
                                 self.keep(record.page, page);
                                 change = Some(applied);
@@ -1234,6 +1240,13 @@ impl<'a, 'e> Replay<'a, 'e> {
                         }
                     }
                 }
+            }
+        }
+        // What a rollback has taken back is not taken back again, wherever the logs end.
+        if let (Some(version), true) = (undone, happened) {
+            if let Some(state) = self.sessions.get_mut(&session) {
+                let freed = state.undo.forget(version);
+                self.held = self.held.saturating_sub(freed);
             }
         }
         self.list(
@@ -1341,39 +1354,6 @@ impl<'a, 'e> Replay<'a, 'e> {
         (table.map(|t| t.name.clone()), long_value)
     }
 
-    /// Saves what undoing an applied change will need.
-    fn remember(&mut self, record: &RowRecord<'_>, applied: &Applied) {
-        if !record.versioned {
-            return;
-        }
-        let (version, saved) = match record.op {
-            Op::Replace { .. } | Op::ReplaceDiff { .. } => {
-                (record.version, applied.before.clone().map(Saved::Data))
-            }
-            Op::FlagInsertReplace { replaced, .. } => {
-                (replaced, applied.replaced.clone().map(Saved::Data))
-            }
-            Op::Delta {
-                offset,
-                delta,
-                width,
-                ..
-            } => (
-                record.version,
-                Some(Saved::Delta {
-                    offset,
-                    delta,
-                    width,
-                }),
-            ),
-            _ => return,
-        };
-        if let Some(saved) = saved {
-            self.save(record.session, version, saved);
-        }
-    }
-
-    /// The page as replayed so far, taken out of the store, and whether it was in it.
     fn page(&mut self, number: u32) -> Option<(EditPage, bool)> {
         if let Some(page) = self.pages.remove(&number) {
             self.held = self.held.saturating_sub(page.weight());
@@ -1384,6 +1364,7 @@ impl<'a, 'e> Replay<'a, 'e> {
 
     fn keep(&mut self, number: u32, page: EditPage) {
         if self.failed.is_none() {
+            self.last_dbtime = self.last_dbtime.max(page.dbtime());
             self.held += page.weight();
             self.pages.insert(number, page);
             self.check_budget();
@@ -1398,9 +1379,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             .map(|(&id, _)| id)
             .collect();
         open.sort_unstable();
-        if !open.is_empty() && !self.listing {
-            self.fail(ReplayError::Unfinished);
-        }
+        self.undo();
         for session in open {
             self.end(session, Outcome::Unfinished);
         }
@@ -1428,15 +1407,6 @@ impl<'a, 'e> Replay<'a, 'e> {
         });
         let db = EseDb::from_shared(reader).map_err(|e| ReplayError::Open(e.to_string()))?;
         Ok((db, self.report))
-    }
-}
-
-impl Saved {
-    fn weight(&self) -> usize {
-        32 + match self {
-            Self::Data(data) => data.len(),
-            Self::Delta { .. } => 0,
-        }
     }
 }
 
@@ -1599,6 +1569,10 @@ pub(crate) mod tst {
         [&[6u8][..], &SESSION.to_le_bytes(), &[0]].concat()
     }
 
+    fn commit_to(level: u8) -> Vec<u8> {
+        [&[6u8][..], &SESSION.to_le_bytes(), &[level]].concat()
+    }
+
     fn rollback() -> Vec<u8> {
         [&[7u8][..], &SESSION.to_le_bytes(), &[1]].concat()
     }
@@ -1694,7 +1668,7 @@ pub(crate) mod tst {
             begin(),
             insert(2, 5, 3, "three"),
             replace(0, 6, 2, 1, "uno"),
-            on_line(32, 1, 7),
+            versioned(32, 1, 7, 3),
             commit(),
         ];
         let (result, events) = run_files("rows", files(&records, 4), &original, 1 << 20);
@@ -1781,10 +1755,314 @@ pub(crate) mod tst {
     }
 
     #[test]
-    fn a_transaction_never_ended_refuses() {
-        let outcome = run("open", &[begin(), insert(2, 5, 3, "three")]);
-        assert!(matches!(error(&outcome), ReplayError::Unfinished));
-        assert_eq!(outcomes(&outcome.1), [Outcome::Unfinished]);
+    fn a_transaction_never_ended_is_undone() {
+        let records = [
+            begin(),
+            insert(2, 5, 3, "three"),
+            replace(0, 6, 2, 1, "uno"),
+            row(Rec {
+                kind: 32,
+                before: 7,
+                after: 8,
+                line: 1,
+                version: 3,
+                ..Rec::default()
+            }),
+        ];
+        let (result, events) = run("open", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two"]);
+        assert_eq!(outcomes(&events), [Outcome::Unfinished]);
+        let undone: Vec<_> = report.undone.iter().map(|u| u.kind).collect();
+        assert_eq!(
+            undone,
+            [
+                ChangeKind::Deleted,
+                ChangeKind::Updated,
+                ChangeKind::Inserted
+            ]
+        );
+        // Each node undone takes the next dbtime after the last in the logs.
+        assert_eq!(shape(&replayed, PAGE).2, 8 + 3);
+    }
+
+    /// What a page flushed with an open change leaves in the logs: the data it replaced.
+    fn undo_info_for(line: usize, version: u32, before: &[u8]) -> Vec<u8> {
+        let db = database(5);
+        let page = super::load(&db, PAGE).unwrap();
+        let key = super::node_key(&page, page.line(line).unwrap()).unwrap();
+        let mut body = words(&[key.len(), 0, 2, 0, 0, before.len()]);
+        body.extend(key);
+        body.extend_from_slice(before);
+        row(Rec {
+            kind: 36,
+            // Such a record carries no dbtime.
+            before: u64::MAX,
+            after: u64::MAX,
+            line: line as u16,
+            version,
+            body,
+            ..Rec::default()
+        })
+    }
+
+    #[test]
+    fn a_change_the_file_holds_is_undone_from_the_data_the_logs_kept() {
+        // The file already holds "uno", never committed.
+        let db = database_with(9, |_| {});
+        let records = [
+            begin(),
+            replace(0, 5, 2, 1, "one"),
+            undo_info_for(0, 2, &data(1, "eins")),
+        ];
+        let (result, _) = run_files("flushed", files(&records, 4), &db, 1 << 20);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["eins", "two"]);
+        assert_eq!(report.undone.len(), 1);
+        assert_eq!(shape(&replayed, PAGE).2, 6 + 1);
+    }
+
+    #[test]
+    fn a_change_the_file_holds_without_that_data_refuses() {
+        let records = [begin(), replace(0, 5, 2, 1, "one")];
+        let (result, _) = run_files("lost", files(&records, 4), &database(9), 1 << 20);
+        assert!(matches!(result, Err(ReplayError::Undo { .. })));
+    }
+
+    #[test]
+    fn what_the_logs_keep_after_a_commit_undoes_nothing() {
+        let records = [
+            begin(),
+            replace(0, 5, 2, 1, "uno"),
+            commit(),
+            undo_info_for(0, 2, &data(1, "one")),
+        ];
+        let (result, _) = run("committed-first", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["uno", "two"]);
+        assert!(report.undone.is_empty());
+    }
+
+    #[test]
+    fn a_change_never_finished_takes_no_dbtime() {
+        let records = [
+            begin(),
+            insert(2, 5, 3, "three"),
+            macro_mark(11, 40),
+            insert(3, 39, 4, "four"),
+        ];
+        let (result, _) = run("cut-macro", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(report.undone.len(), 1);
+        assert_eq!(shape(&replayed, PAGE).2, 6 + 1);
+    }
+
+    #[test]
+    fn a_new_page_nothing_is_put_in_has_no_entries() {
+        let (result, _) = run(
+            "bare",
+            &[
+                extend(120),
+                begin(),
+                new_page(100, shape(&database(5), PAGE).1, 9),
+                commit(),
+            ],
+        );
+        let (replayed, _) = result.unwrap();
+        assert_eq!(tag_count(&replayed, 100), 0);
+    }
+
+    #[test]
+    fn open_versions_past_the_budget_refuse() {
+        let records = std::iter::once(begin()).chain((0..100u32).map(|version| {
+            row(Rec {
+                kind: 32,
+                version,
+                ..Rec::default()
+            })
+        }));
+        let (held, _) = held_after(records, 4_000);
+        assert_eq!(held, 0);
+    }
+
+    #[test]
+    fn only_the_level_rolled_back_is_forgotten() {
+        let records = [
+            begin(),
+            replace(0, 5, 2, 1, "uno"),
+            begin(),
+            row(Rec {
+                kind: 32,
+                before: 6,
+                after: 7,
+                line: 1,
+                level: 2,
+                version: 3,
+                ..Rec::default()
+            }),
+            undo(1, 7, 3, 3, &key_of(1)),
+            rollback(),
+        ];
+        let (result, _) = run("nested", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two"]);
+        assert_eq!(report.undone.len(), 1);
+    }
+
+    #[test]
+    fn a_node_that_cannot_be_found_refuses_though_its_leaf_leads_to_itself() {
+        let db = database_with(9, |bytes| {
+            let next = (PAGE as usize + 1) * PAGE_SIZE + 20;
+            bytes[next..next + 4].copy_from_slice(&PAGE.to_le_bytes());
+        });
+        let mut body = words(&[1, 0, 3, 0, 0, 0]);
+        body.push(0xFF);
+        let kept = row(Rec {
+            kind: 36,
+            before: u64::MAX,
+            after: u64::MAX,
+            version: 2,
+            body,
+            ..Rec::default()
+        });
+        let records = [begin(), replace(0, 5, 2, 1, "uno"), kept];
+        let mut deleted = records.to_vec();
+        deleted[1] = row(Rec {
+            kind: 32,
+            version: 2,
+            ..Rec::default()
+        });
+        let (result, _) = run_files("cycle", files(&deleted, 4), &db, 1 << 20);
+        assert!(matches!(result, Err(ReplayError::Undo { .. })));
+    }
+
+    /// A record on a line of the leaf, with its own version number.
+    fn versioned(kind: u8, line: u16, before: u64, version: u32) -> Vec<u8> {
+        row(Rec {
+            kind,
+            before,
+            after: before + 1,
+            line,
+            version,
+            ..Rec::default()
+        })
+    }
+
+    #[test]
+    fn what_a_rollback_already_undid_is_not_undone_again() {
+        // The logs end between the Undo record and the Rollback.
+        let records = [
+            begin(),
+            replace(0, 5, 2, 1, "uno"),
+            undo(0, 6, 2, 2, &key_of(0)),
+        ];
+        let (result, _) = run("mid-rollback", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two"]);
+        assert!(report.undone.is_empty());
+        assert_eq!(shape(&replayed, PAGE).2, 7);
+    }
+
+    #[test]
+    fn two_changes_under_one_version_number_refuse() {
+        let records = [begin(), insert(2, 5, 3, "three"), insert(3, 6, 4, "four")];
+        let (result, _) = run("same-version", &records);
+        assert!(matches!(result, Err(ReplayError::Undo { .. })));
+    }
+
+    #[test]
+    fn an_insert_over_a_committed_delete_says_it_reused_the_node() {
+        let key = key_of(0);
+        let old = data(1, "one");
+        let mut body = words(&[key.len(), old.len()]);
+        body.extend_from_slice(&key);
+        body.extend(old);
+        let again = row(Rec {
+            kind: 30,
+            before: 6,
+            after: 7,
+            version: 9,
+            body,
+            ..Rec::default()
+        });
+        let records = [begin(), versioned(32, 0, 5, 3), commit(), begin(), again];
+        let (result, _) = run("reused", &records);
+        let (_, report) = result.unwrap();
+        assert!(report.undone[0].reused);
+    }
+
+    #[test]
+    fn an_open_delete_finds_its_node_among_nodes_of_one_key() {
+        // Both nodes of the page under one key, told apart by their data.
+        let db = database_with(5, |bytes| give_line_one_the_key_of_line_zero(bytes));
+        let records = [begin(), versioned(32, 1, 5, 3)];
+        let (result, _) = run_files("repeated", files(&records, 4), &db, 1 << 20);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed).len(), 2);
+        assert_eq!(report.undone.len(), 1);
+    }
+
+    #[test]
+    fn another_databases_macro_gives_no_dbtime() {
+        let records = [
+            begin(),
+            insert(2, 5, 3, "three"),
+            macro_mark(11, 1000),
+            macro_mark(12, 1000),
+        ];
+        let (result, _) = run("other-macro", &records);
+        assert_eq!(shape(&result.unwrap().0, PAGE).2, 6 + 1);
+    }
+
+    #[test]
+    fn nested_levels_cost_no_walk_over_what_is_open() {
+        let db = database(5);
+        let mut ignore = |_: Event| {};
+        let options = Options { max_bytes: 1 << 26 };
+        let mut replay = Replay::new(&db, options, &mut ignore, false);
+        let at = Lgpos {
+            generation: u32::MAX,
+            sector: 0,
+            byte: 0,
+        };
+        replay.record(&begin(), at, Some(DBID));
+        for version in 0..40_000 {
+            replay.record(&versioned(32, 0, 5, version), at, Some(DBID));
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..40_000 {
+            replay.record(&begin(), at, Some(DBID));
+            replay.record(&commit_to(1), at, Some(DBID));
+        }
+        assert!(started.elapsed().as_secs() < 3, "{:?}", started.elapsed());
+    }
+
+    fn give_line_one_the_key_of_line_zero(bytes: &mut [u8]) {
+        let node = [4u8, 0, 0, 0, 0, 1, 1, 128];
+        let at = bytes.windows(node.len()).position(|w| w == node).unwrap();
+        bytes[at + 5] = 0;
+    }
+
+    fn tag_count(db: &EseDb, number: u32) -> u16 {
+        let header = db.header();
+        let offset = header.page_to_file_offset(u64::from(number)).unwrap() as usize;
+        let size = header.page_size as usize;
+        let page = db.reader().read_page(offset, size).unwrap();
+        crate::ese::log::record::le_u16(&page, 34) & 0x0FFF
+    }
+
+    #[test]
+    fn a_row_moved_by_a_split_is_still_undone() {
+        // The vertical split with its transaction left open.
+        let mut records = grow_down();
+        assert_eq!(records.pop(), Some(commit()));
+        let (result, _) = run("moved", &records);
+        let (replayed, report) = result.unwrap();
+        assert_eq!(names(&replayed), ["one", "two"]);
+        assert_eq!(
+            report.undone.iter().map(|u| u.page).collect::<Vec<_>>(),
+            [100]
+        );
     }
 
     /// The record that undoes, on `line`, the change that left `version`.

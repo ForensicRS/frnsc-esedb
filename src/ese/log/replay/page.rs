@@ -13,6 +13,7 @@ const NEW_CHECKSUM_FORMAT: u32 = 0x2000;
 /// The tag count's low bits; the top four count the reserved tags on new enough databases.
 const COUNT_MASK: u16 = 0x0FFF;
 
+#[derive(Clone)]
 pub(crate) struct EditPage {
     /// The page header, extended one included.
     head: Vec<u8>,
@@ -65,8 +66,8 @@ impl EditPage {
         let extended = size >= 16 << 10 && header.file_format_revision >= 0x11;
         let mut page = Self {
             head: vec![0; if extended { 80 } else { 40 }],
-            // Every page has its external header, empty until something sets it.
-            tags: vec![(0, Vec::new())],
+            // A page nothing was put in has no entries at all.
+            tags: Vec::new(),
             reserved: 1,
             large: crate::ese::tag::large_page_tags(header.file_format_revision, header.page_size),
             size,
@@ -103,6 +104,10 @@ impl EditPage {
     pub(crate) fn insert(&mut self, line: usize, flags: u8, value: Vec<u8>) -> bool {
         if line > self.len() {
             return false;
+        }
+        // The first line brings the external header with it, empty until something sets it.
+        while self.tags.len() < self.reserved {
+            self.tags.push((0, Vec::new()));
         }
         self.tags.insert(self.reserved + line, (flags, value));
         true
@@ -170,6 +175,11 @@ impl EditPage {
     pub(crate) fn set_flags(&mut self, flags: u32) {
         let kept = self.flags() & NEW_CHECKSUM_FORMAT;
         self.put(36, &(flags | kept).to_le_bytes());
+    }
+
+    /// The page to the right of this one in its tree; 0 for none.
+    pub(crate) fn next(&self) -> u32 {
+        self.head_u32(20)
     }
 
     pub(crate) fn set_previous(&mut self, page: u32) {

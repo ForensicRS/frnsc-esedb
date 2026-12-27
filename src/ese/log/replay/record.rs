@@ -32,6 +32,7 @@ pub(crate) enum Op<'a> {
     },
     FlagInsert {
         key: &'a [u8],
+        data: &'a [u8],
     },
     FlagInsertReplace {
         key: &'a [u8],
@@ -59,6 +60,9 @@ pub(crate) enum Op<'a> {
     },
     /// Not a change: the data a node held before a transaction not yet ended replaced it.
     UndoInfo {
+        key: &'a [u8],
+        data: &'a [u8],
+        oper: u16,
         before: &'a [u8],
     },
     Undo {
@@ -113,6 +117,7 @@ impl<'a> RowRecord<'a> {
                 let mut at = NODE + 4;
                 Op::FlagInsert {
                     key: take(r, &mut at, field(0))?,
+                    data: take(r, &mut at, field(1))?,
                 }
             }
             31 => {
@@ -135,9 +140,10 @@ impl<'a> RowRecord<'a> {
             35 => Op::Delete,
             36 => {
                 let mut at = NODE + 12;
-                take(r, &mut at, field(0))?;
-                take(r, &mut at, field(1))?;
                 Op::UndoInfo {
+                    key: take(r, &mut at, field(0))?,
+                    data: take(r, &mut at, field(1))?,
+                    oper: le_u16(r, NODE + 4),
                     before: take(r, &mut at, field(5))?,
                 }
             }

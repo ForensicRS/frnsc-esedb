@@ -84,9 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have it, and every row and long-value change is listed with its transaction and how that ended.
   Row changes, new databases, pages and trees, page splits and merges and emptied trees are
   redone, and rows of a table the logs create carry its name. A change of a page split, merge or
-  other structural change that was given up is listed as `abandoned`. A log set that holds a record type
-  not replayed, or a transaction never ended, or is damaged with later logs after the damage, is
-  refused; the changes read up to there are listed anyway. A log record
+  other structural change that was given up is listed as `abandoned`. Transactions the logs end inside
+  of are undone, as Windows recovery does, and each node taken back is listed in
+  `Report::undone`: a row inserted and never committed stays in its page flagged deleted, and is
+  not a record that was deleted, unless the entry says it reused a node already deleted. A log set that holds a record type not replayed, or a change
+  that cannot be undone, or is damaged with later logs after the damage, is refused; the changes read up to there are listed anyway. A log record
   cut off at the very end of the logs ends the replay there. A database shut down cleanly comes
   back as it is, with the changes its logs still hold listed.
 - `ese::log::survey` and `examples/log_survey.rs`: what a log set holds for a database, and what
