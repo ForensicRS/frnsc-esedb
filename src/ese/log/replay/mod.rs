@@ -112,6 +112,11 @@ pub struct Change {
     pub key: Vec<u8>,
     /// The node's data before and after, as stored.
     pub before: Option<Vec<u8>>,
+    /// The record that put `before` or `overwritten` there, when the value was remembered from
+    /// the logs and not read off a page.
+    pub before_from: Option<Lgpos>,
+    /// Logged before the database was last attached: recovery leaves it alone.
+    pub before_attach: bool,
     pub after: Option<Vec<u8>>,
     /// The change was applied to its page. If not, only what the record itself carries is here.
     pub verified: bool,
@@ -226,14 +231,50 @@ pub fn replay(
     options: Options,
     events: &mut dyn FnMut(Event),
 ) -> Result<(EseDb, Report), ReplayError> {
+    read_through(db, set, options, events, None, false)
+}
+
+/// [`replay`]. With `older`, the logs from before those recovery needs are read first and their
+/// changes listed. `memory` reads every record read, ahead of the replay.
+fn read_through(
+    db: &EseDb,
+    set: &EseLogSet,
+    options: Options,
+    events: &mut dyn FnMut(Event),
+    mut memory: Option<&mut Replay<'_, '_>>,
+    older: bool,
+) -> Result<(EseDb, Report), ReplayError> {
     let header = db.header();
     let (first, last) = (
         header.min_required_generation,
         header.max_required_generation,
     );
+    // A database shut down cleanly requires none: the reading below starts at the oldest.
+    let mut carried = None;
+    let read_to = set.generations().into_iter().filter(|&g| g < first).max();
+    if let (true, Some(read_to)) = (older, read_to) {
+        let mut earlier = Replay::new(db, options, events, true);
+        earlier.run(set, 0, first, 0, memory.as_deref_mut());
+        if read_to.checked_add(1) == Some(first) {
+            carried = Some(earlier.carried());
+        } else if let Some(memory) = memory.as_deref_mut() {
+            memory.forget_across_a_gap();
+        }
+    }
     let mut replay = Replay::new(db, options, events, last == 0);
-    replay.run(set, first, last);
+    if let Some(carried) = carried {
+        replay.carry(carried);
+    }
+    replay.run(set, first, u32::MAX, last, memory);
     replay.finish()
+}
+
+/// What an earlier reading hands the replay: which transaction each session is in, and the
+/// names it learned. Nothing that says what a page holds or how to undo it.
+struct Carried {
+    sessions: HashMap<u16, Session>,
+    trees: HashMap<u32, (u32, bool)>,
+    named: HashMap<u32, String>,
 }
 
 /// How many pages the file holds, past its header and the header's copy.
@@ -316,6 +357,8 @@ struct Replay<'a, 'e> {
     named: HashMap<u32, String>,
     /// Set in a replay that only remembers what the lines held: see [`memory`].
     memory: Option<memory::Memory>,
+    /// What a remembering replay found for the record being read.
+    told: Vec<memory::Found>,
 }
 
 /// The page `number` of `db`'s file.
@@ -702,6 +745,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             trees: HashMap::new(),
             named: HashMap::new(),
             memory: None,
+            told: Vec::new(),
         }
     }
 
@@ -726,11 +770,20 @@ impl<'a, 'e> Replay<'a, 'e> {
         }
     }
 
-    fn run(&mut self, set: &EseLogSet, first: u32, last: u32) {
+    /// Reads the generations from `first` to before `until`, where `last` is the newest one the
+    /// database requires. `memory` reads each record before this replay does.
+    fn run(
+        &mut self,
+        set: &EseLogSet,
+        first: u32,
+        until: u32,
+        last: u32,
+        mut memory: Option<&mut Replay<'_, '_>>,
+    ) {
         let logs = set
             .generations()
             .iter()
-            .filter(|&&g| g >= first)
+            .filter(|&&g| g >= first && g < until)
             .map(|&g| set.open_log(g))
             .collect::<ForensicResult<Vec<LogFile>>>();
         let logs = match logs {
@@ -742,7 +795,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             .first()
             .is_none_or(|log| log.header().generation != first)
             || newest < last;
-        if short && !self.listing {
+        if short && !self.listing && self.memory.is_none() {
             self.fail(ReplayError::MissingRequired(last));
         }
         let signature = self.db.header().database_signature.raw;
@@ -780,7 +833,7 @@ impl<'a, 'e> Replay<'a, 'e> {
                             || (error.kind == StreamErrorKind::BadChecksum
                                 && error.at.generation > last
                                 && error.at.generation == newest);
-                        if torn || self.listing {
+                        if torn || self.listing || self.memory.is_some() {
                             self.report.cut_off.get_or_insert(error.at);
                         } else {
                             self.fail(ReplayError::Stream(error));
@@ -791,14 +844,26 @@ impl<'a, 'e> Replay<'a, 'e> {
                 };
                 follow_attachment(&record.bytes, &signature, self.db.file_name(), &mut current);
                 attached |= current.is_some();
-                self.record(&record.bytes, record.at, current);
+                if let Some(memory) = memory.as_deref_mut() {
+                    self.told = memory.feed(&record.bytes, record.at, current);
+                }
+                if self.memory.is_some() {
+                    self.feed(&record.bytes, record.at, current);
+                } else {
+                    self.record(&record.bytes, record.at, current);
+                }
+                self.told.clear();
             }
             let Some(error) = stopped else {
                 break;
             };
             (self.events)(Event::Gap { at: error.at });
+            // Nothing learned before a gap holds after it.
+            if let Some(memory) = memory.as_deref_mut() {
+                memory.forget_across_a_gap();
+            }
             // With nothing applied any more, what later logs hold is still listed.
-            if !self.listing && self.failed.is_none() {
+            if !self.listing && self.failed.is_none() && self.memory.is_none() {
                 break;
             }
             // A missing generation is found on entering the log after it.
@@ -809,13 +874,22 @@ impl<'a, 'e> Replay<'a, 'e> {
             let later = set
                 .generations()
                 .iter()
-                .filter(|&&g| g >= from)
+                .filter(|&&g| g >= from && g < until)
                 .map(|&g| set.open_log(g))
                 .collect::<ForensicResult<Vec<LogFile>>>();
             match later {
                 Ok(later) if !later.is_empty() => logs = later,
                 _ => break,
             }
+            if self.memory.is_some() {
+                self.forget_across_a_gap();
+            } else {
+                self.forget_transactions();
+            }
+        }
+        // The logs go on past what was to be read: what is open is not known to have been
+        // given up.
+        if until != u32::MAX {
             self.forget_transactions();
         }
         // Macros the logs end inside of never happened.
@@ -1257,6 +1331,27 @@ impl<'a, 'e> Replay<'a, 'e> {
         );
     }
 
+    fn carried(mut self) -> Carried {
+        for state in self.sessions.values_mut() {
+            state.undo.clear();
+        }
+        Carried {
+            sessions: self.sessions,
+            trees: self.trees,
+            named: self.named,
+        }
+    }
+
+    fn carry(&mut self, carried: Carried) {
+        self.held += carried
+            .named
+            .values()
+            .map(|name| name.len() + 64)
+            .sum::<usize>();
+        self.held += carried.trees.len() * 64;
+        (self.sessions, self.trees, self.named) = (carried.sessions, carried.trees, carried.named);
+    }
+
     fn end(&mut self, session: u16, outcome: Outcome) {
         let Some(state) = self.sessions.get_mut(&session) else {
             return;
@@ -1445,9 +1540,19 @@ impl<'a, 'e> Replay<'a, 'e> {
         if !rows || record.space {
             return;
         }
-        let change = change.unwrap_or_else(|| unverified(record));
+        let mut change = change.unwrap_or_else(|| unverified(record));
         if self.memory.is_some() {
             return self.note(record.page, at, &change);
+        }
+        // What the page did not give, an earlier record may.
+        let mut before_from = None;
+        if let Some(found) = self.told.iter().find(|found| found.at == at) {
+            if change.before.is_none() && found.before.is_some() {
+                (change.before, before_from) = (found.before.clone(), found.from);
+            }
+            if change.replaced.is_none() && found.replaced.is_some() {
+                (change.replaced, before_from) = (found.replaced.clone(), found.from);
+            }
         }
         // A row of a change that was given up names nothing.
         if record.tree == CATALOG_ROOT_PAGE && !abandoned {
@@ -1464,6 +1569,8 @@ impl<'a, 'e> Replay<'a, 'e> {
             page: record.page,
             key: change.key,
             before: change.before,
+            before_from,
+            before_attach: at <= self.db.header().attach_position,
             after: change.after,
             version: (record.versioned || matches!(record.op, Op::Undo { .. }))
                 .then_some(record.version),

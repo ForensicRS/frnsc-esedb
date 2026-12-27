@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
-    Change, ChangeKind, Event, Options, Outcome, ReplayError, Report, Transaction, replay,
+    Change, ChangeKind, Event, Options, Outcome, Replay, ReplayError, Report, Transaction,
+    read_through,
 };
 use crate::EseDb;
 use crate::ese::column::{OwnedColumnValue, TableSchema, Tally};
@@ -42,6 +43,9 @@ pub struct Version {
     pub not_read: Vec<String>,
     /// The data as stored.
     pub raw: Vec<u8>,
+    /// The record that logged this data, when it was remembered from the logs: the database no
+    /// longer held it for the change. `None` when a page or the change itself gave it.
+    pub from: Option<Lgpos>,
 }
 
 /// One logged change.
@@ -118,6 +122,11 @@ pub struct History {
     pub replayed: Result<Replayed, ReplayError>,
     /// Where reading stopped: what a damaged or missing part holds is not listed.
     pub stopped_at: Vec<Lgpos>,
+    /// Pages where what the logs say the lines held disagrees with the file: no value is
+    /// remembered from them.
+    pub distrusted_pages: u64,
+    /// The budget made the memory forget pages: some values it could have given are missing.
+    pub values_partial: bool,
 }
 
 /// A first reading of a log set: the recovered database, and what is needed to say what became
@@ -127,6 +136,9 @@ pub struct LogRead {
     pub replayed: Result<(EseDb, Report), ReplayError>,
     /// Where reading stopped: what a damaged or missing part holds is not listed.
     pub stopped_at: Vec<Lgpos>,
+    /// See [`History::distrusted_pages`] and [`History::values_partial`].
+    pub distrusted_pages: u64,
+    pub values_partial: bool,
     pub(crate) followed: Followed,
 }
 
@@ -136,15 +148,37 @@ pub(crate) struct Followed {
     /// The changes a rollback inside a transaction took back, by the versions they made.
     taken_back: HashSet<(Transaction, u32)>,
     options: Options,
+    /// Set when the logs older than recovery needs are read too and values remembered: the
+    /// pages the memory is wrong about.
+    remembered: Option<HashSet<u32>>,
 }
 
 /// Replays `set` over `db`. [`LogRead::changes`] then gives the changes the logs hold, which
 /// takes a second reading: how a transaction ended comes after its changes.
 pub fn read_logs(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
+    // A first pass of the memory alone: a page it gets wrong must give nothing from the start.
+    let mut nothing = |_: Event| {};
+    let mut memory = Replay::memory(db, options, &mut nothing, HashSet::new());
+    memory.run(set, 0, u32::MAX, 0, None);
+    let (distrusted, partial) = memory.learned();
+    let mut read = follow(db, set, options, true);
+    read.distrusted_pages = distrusted.len() as u64;
+    read.values_partial = partial;
+    read.followed.remembered = Some(distrusted);
+    read
+}
+
+/// [`read_logs`] from the first log recovery needs, with no memory of earlier records: what the
+/// parsers read.
+pub(crate) fn read_required(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
+    follow(db, set, options, false)
+}
+
+fn follow(db: &EseDb, set: &EseLogSet, options: Options, older: bool) -> LogRead {
     let mut outcomes: HashMap<Transaction, Outcome> = HashMap::new();
     let mut taken_back: HashSet<(Transaction, u32)> = HashSet::new();
     let mut stopped_at = Vec::new();
-    let replayed = replay(db, set, options, &mut |event| {
+    let mut listen = |event| {
         let room = (outcomes.len() + taken_back.len() + 1) * OUTCOME_WEIGHT <= options.max_bytes;
         match event {
             Event::End {
@@ -161,14 +195,18 @@ pub fn read_logs(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
             Event::Gap { at } => stopped_at.push(at),
             _ => {}
         }
-    });
+    };
+    let replayed = read_through(db, set, options, &mut listen, None, older);
     LogRead {
         replayed,
         stopped_at,
+        distrusted_pages: 0,
+        values_partial: false,
         followed: Followed {
             outcomes,
             taken_back,
             options,
+            remembered: None,
         },
     }
 }
@@ -205,8 +243,14 @@ impl Followed {
         let large = large_page_tags(header.file_format_revision, header.page_size);
         let mut schemas: HashMap<String, Option<(TableSchema, Arc<Columns>)>> = HashMap::new();
         let mut uncommitted = Uncommitted::default();
+        let mut nothing = |_: Event| {};
+        let mut memory = self
+            .remembered
+            .as_ref()
+            .map(|wrong| Replay::memory(db, options, &mut nothing, wrong.clone()));
+        let older = memory.is_some();
         // The same reading again gives the same events; what it returns is already held.
-        let _ = replay(db, set, options, &mut |event| {
+        let mut listen = |event| {
             let Event::Change(change) = event else {
                 return;
             };
@@ -247,22 +291,27 @@ impl Followed {
                         })
                         .as_ref()
                 });
-            let version =
-                |data: &Option<Vec<u8>>| data.as_ref().map(|data| decode(schema, data, large));
+            let version = |data: &Option<Vec<u8>>, from: Option<Lgpos>| {
+                data.as_ref().map(|data| Version {
+                    from,
+                    ..decode(schema, data, large)
+                })
+            };
             visit(Entry {
                 fate,
-                before: version(&change.before),
-                after: version(&change.after),
-                overwritten: version(&change.overwritten),
+                before: version(&change.before, change.before_from),
+                after: version(&change.after, None),
+                overwritten: version(&change.overwritten, change.before_from),
                 change: &change,
             });
-        });
+        };
+        let _ = read_through(db, set, options, &mut listen, memory.as_mut(), older);
         uncommitted
     }
 }
 
-/// [`read_logs`] and [`LogRead::changes`] in one. Both readings hold pages, so up to about
-/// three times `options.max_bytes` is held.
+/// [`read_logs`] and [`LogRead::changes`] in one. The readings and the memory beside them hold
+/// pages, so up to about four times `options.max_bytes` is held.
 pub fn history(
     db: &EseDb,
     set: &EseLogSet,
@@ -278,6 +327,8 @@ pub fn history(
             uncommitted,
         }),
         stopped_at: logs.stopped_at,
+        distrusted_pages: logs.distrusted_pages,
+        values_partial: logs.values_partial,
     }
 }
 
@@ -286,6 +337,7 @@ fn decode(schema: Option<&(TableSchema, Arc<Columns>)>, data: &[u8], large: bool
         row: None,
         not_read: Vec::new(),
         raw: data.to_vec(),
+        from: None,
     };
     let Some((schema, columns)) = schema else {
         return version;
@@ -656,5 +708,100 @@ mod tst {
         assert!(result.replayed.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(extra, Some(42));
+    }
+    use crate::ese::log::replay::{Options, replay};
+
+    /// Each change: its kind, the name it had before, and whether that was remembered.
+    type Told = Vec<(ChangeKind, Option<String>, bool, bool)>;
+
+    fn detail(test: &str, logs: Vec<Vec<u8>>, db: &EseDb) -> (History, Told, Option<Vec<u8>>) {
+        let dir =
+            std::env::temp_dir().join(format!("esedb-remember-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in (1u32..).zip(logs) {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let mut told = Vec::new();
+        let options = Options { max_bytes: 1 << 20 };
+        let result = history(db, &set, options, &mut |e| {
+            told.push((
+                e.change.kind,
+                name(&e.before),
+                e.before.as_ref().is_some_and(|v| v.from.is_some()),
+                e.change.before_attach,
+            ));
+        });
+        let without = replay(db, &set, options, &mut |_| {})
+            .ok()
+            .map(|(db, _)| db.page_bytes(PAGE).unwrap().into_owned());
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, told, without)
+    }
+
+    /// A database requiring generations `from` to `to`; both zero for a clean one.
+    fn requiring(from: u32, to: u32) -> EseDb {
+        database_with(5, |bytes| {
+            bytes[296..300].copy_from_slice(&from.to_le_bytes());
+            bytes[300..304].copy_from_slice(&to.to_le_bytes());
+        })
+    }
+
+    const DELETED: ChangeKind = ChangeKind::Deleted;
+
+    fn three_then_gone() -> Vec<Vec<u8>> {
+        vec![
+            begin(),
+            insert(2, 100, 3, "three"),
+            commit(),
+            begin(),
+            on_line(32, 2, 101),
+            commit(),
+        ]
+    }
+
+    #[test]
+    fn a_delete_in_a_clean_database_has_the_values_its_insert_logged() {
+        let (result, told, _) = detail("clean", files(&three_then_gone(), 8), &requiring(0, 0));
+        assert_eq!(told[1], (DELETED, Some("three".into()), true, false));
+        assert_eq!((result.distrusted_pages, result.values_partial), (0, false));
+    }
+
+    #[test]
+    fn a_dirty_database_lists_changes_older_than_recovery_needs() {
+        let mut logs = files(&three_then_gone(), 8);
+        logs.extend(files_from(2, &[begin(), on_line(32, 0, 5), commit()]));
+        let (result, told, without) = detail("older", logs, &requiring(2, 2));
+        assert_eq!(told.len(), 3);
+        assert_eq!(told[1], (DELETED, Some("three".into()), true, false));
+        // The row the file holds is read off its page, not remembered.
+        assert_eq!(told[2], (DELETED, Some("one".into()), false, false));
+        let recovered = result.replayed.unwrap().db;
+        assert_eq!(
+            Some(recovered.page_bytes(PAGE).unwrap().into_owned()),
+            without
+        );
+    }
+
+    #[test]
+    fn changes_before_the_attachment_say_so() {
+        let mark = Lgpos {
+            generation: 2,
+            sector: 0,
+            byte: 0,
+        };
+        let raw = u64::from(mark.generation) << 32;
+        // Past the magic number and the signature.
+        let at = (64..600)
+            .find(|&at| {
+                let db = database_with(5, |b| b[at..at + 8].copy_from_slice(&raw.to_le_bytes()));
+                db.header().attach_position == mark
+            })
+            .unwrap();
+        let db = database_with(5, |bytes| {
+            bytes[at..at + 8].copy_from_slice(&raw.to_le_bytes());
+        });
+        let (_, told, _) = detail("attach", files(&three_then_gone(), 8), &db);
+        assert!(told.iter().all(|t| t.3), "{told:?}");
     }
 }

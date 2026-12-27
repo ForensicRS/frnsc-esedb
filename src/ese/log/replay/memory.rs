@@ -56,6 +56,12 @@ impl<'a, 'e> Replay<'a, 'e> {
         replay
     }
 
+    /// The pages it was wrong about, and whether the budget made it forget any.
+    pub(super) fn learned(self) -> (HashSet<u32>, bool) {
+        self.memory
+            .map_or_else(Default::default, |m| (m.distrusted, m.partial))
+    }
+
     /// Takes one record, giving what it found if it is a delete or a change of a line.
     pub(super) fn feed(&mut self, bytes: &[u8], at: Lgpos, current: Option<u8>) -> Vec<Found> {
         // Attaching and detaching: what was learned of the database ends there.
@@ -76,6 +82,16 @@ impl<'a, 'e> Replay<'a, 'e> {
             .as_mut()
             .map(|memory| std::mem::take(&mut memory.found))
             .unwrap_or_default()
+    }
+
+    /// A part of the logs is missing: what is open and what the pages held is not known.
+    pub(super) fn forget_across_a_gap(&mut self) {
+        self.forget_transactions();
+        self.forget_pages();
+        self.told.clear();
+        if let Some(memory) = self.memory.as_mut() {
+            memory.found.clear();
+        }
     }
 
     pub(super) fn forget_pages(&mut self) {

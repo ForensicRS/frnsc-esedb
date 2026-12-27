@@ -5,7 +5,7 @@ use std::sync::Arc;
 use forensic_rs::err::ForensicResult;
 use forensic_rs::prelude::*;
 
-use super::history::{Entry, Fate, Followed, read_logs};
+use super::history::{Entry, Fate, Followed, read_required};
 use super::{ChangeKind, Options, ReplayError};
 use crate::EseDb;
 use crate::ese::lgpos::Lgpos;
@@ -177,7 +177,7 @@ pub(crate) fn recover(
         Ok(None) => return (file, Ok(None)),
         Err(e) => return (file, Err(e)),
     };
-    let read = read_logs(&file, &set, Options::default());
+    let read = read_required(&file, &set, Options::default());
     let mut logged = Logged {
         set,
         followed: read.followed,
