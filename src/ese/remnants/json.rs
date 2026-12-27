@@ -174,6 +174,20 @@ pub fn history_line(database: &str, entry: &Entry<'_>) -> Value {
         "after": version(&entry.after),
         "overwritten": version(&entry.overwritten),
     });
+    // A value the database no longer held for the change, and the record that logged it.
+    let from = [&entry.before, &entry.overwritten]
+        .into_iter()
+        .find_map(|version| version.as_ref()?.from);
+    if let Some(from) = from {
+        out["before_from"] = json!({
+            "generation": from.generation,
+            "sector": from.sector,
+            "byte": from.byte,
+        });
+    }
+    if change.before_attach {
+        out["before_attach"] = json!(true);
+    }
     // Without the page, the record itself is all there is of the values.
     if !change.verified || (entry.before.is_none() && entry.after.is_none()) {
         out["record_hex"] = json!(hex(&change.record));

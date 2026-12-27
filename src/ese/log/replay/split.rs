@@ -213,7 +213,7 @@ impl Operation<'_> {
                 applied.key = line.key.clone();
                 let known = line.flags & UNKNOWN == 0;
                 let before = std::mem::replace(&mut line.data, data.to_vec());
-                applied.before = Some(before).filter(|_| known);
+                applied.before = known.then_some(before);
                 applied.before_from = line.from.replace(logged);
                 applied.after = Some(data.to_vec());
                 line.flags &= !UNKNOWN;
@@ -225,7 +225,7 @@ impl Operation<'_> {
                 applied.key = line.key.clone();
                 let known = line.flags & UNKNOWN == 0;
                 let replaced = std::mem::replace(&mut line.data, data.to_vec());
-                applied.replaced = Some(replaced).filter(|_| known);
+                applied.replaced = known.then_some(replaced);
                 applied.before_from = line.from.replace(logged);
                 applied.after = Some(data.to_vec());
                 line.flags = (line.flags & !(DELETED | UNKNOWN)) | version;

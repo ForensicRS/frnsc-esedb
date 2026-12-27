@@ -238,6 +238,26 @@ fn export_with_logs_gives_the_recovered_rows() {
 }
 
 #[test]
+fn history_says_where_a_value_came_from() {
+    // Row 3 is inserted and then blanked before it goes: the blank's earlier value is the
+    // insert's, which a clean database no longer has.
+    let records = [
+        logs::begin(),
+        logs::insert(2, 100, 1, 3, 30),
+        logs::commit(),
+        logs::begin(),
+        logs::blank(2, 101, 2),
+        logs::commit(),
+    ];
+    let case = logs::case("from", &records, true, false);
+    let out = lines(&["history", &case.db, "--logs", &case.log]);
+    assert_eq!(out[1]["before"]["columns"]["Value"], json!(30));
+    assert_eq!(out[1]["before_from"]["generation"], 1);
+    assert!(out[0].get("before_from").is_none());
+    assert!(out[1].get("before_attach").is_none());
+}
+
+#[test]
 fn history_gives_each_change_with_its_fate() {
     let case = logs::case("history", &changes(), false, false);
     let out = lines(&["history", &case.db, "--logs", &case.log]);

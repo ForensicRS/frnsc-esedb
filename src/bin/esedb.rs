@@ -162,6 +162,13 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
             }),
         },
     };
+    // Values remembered from earlier records: what was left out of them.
+    if read.distrusted_pages != 0 {
+        recovery.said["distrusted_pages"] = json!(read.distrusted_pages);
+    }
+    if read.values_partial {
+        recovery.said["values_partial"] = json!(true);
+    }
     // What an unread log holds is in neither the changes nor the rows.
     if !set.unread.is_empty() {
         recovery.said["unread_logs"] = json!(set.unread);
