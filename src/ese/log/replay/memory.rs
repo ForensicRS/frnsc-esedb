@@ -40,6 +40,9 @@ pub(super) struct Memory {
     attached: Option<u8>,
 }
 
+/// A tag and its few bytes, as a page holds them in memory.
+const LINE_WEIGHT: usize = 80;
+
 impl<'a, 'e> Replay<'a, 'e> {
     /// A replay that only remembers. `distrusted` are pages an earlier reading found wrong.
     pub(super) fn memory(
@@ -68,6 +71,8 @@ impl<'a, 'e> Replay<'a, 'e> {
         if let (Some(14..=16), Some(memory)) = (bytes.first(), self.memory.as_ref())
             && (bytes.get(3).copied() == current || memory.attached != current)
         {
+            // Versions and macros left open mean nothing afterwards either.
+            self.forget_transactions();
             self.forget_pages();
         }
         if let Some(memory) = self.memory.as_mut() {
@@ -103,7 +108,7 @@ impl<'a, 'e> Replay<'a, 'e> {
 
     pub(super) fn forget_page(&mut self, number: u32) {
         if let Some(page) = self.pages.remove(&number) {
-            self.held = self.held.saturating_sub(page.weight());
+            self.held = self.held.saturating_sub(self.weigh(&page));
         }
         if let Some(memory) = self.memory.as_mut() {
             memory.used.remove(&number);
@@ -122,8 +127,35 @@ impl<'a, 'e> Replay<'a, 'e> {
             let page = EditPage::fresh(self.db.header(), number, object, LEAF, before);
             self.keep(number, page);
         }
-        if let Some(page) = self.pages.get_mut(&number) {
-            page.pad(lines);
+        if let Some(mut page) = self.pages.remove(&number) {
+            self.held = self.held.saturating_sub(self.weigh(&page));
+            if page.len() < lines {
+                // It was not the whole page after all.
+                if let Some(memory) = self.memory.as_mut() {
+                    memory.whole.remove(&number);
+                }
+                page.pad(lines);
+            }
+            self.held += self.weigh(&page);
+            self.pages.insert(number, page);
+            self.check_budget();
+        }
+    }
+
+    /// What a page counts for against the budget. A remembering replay's stand-ins can be all
+    /// lines and no bytes, so their lines count too.
+    pub(super) fn weigh(&self, page: &EditPage) -> usize {
+        let lines = if self.memory.is_some() { page.len() } else { 0 };
+        page.weight()
+            .saturating_add(lines.saturating_mul(LINE_WEIGHT))
+    }
+
+    /// Lines of `from` went to `to`: if the first is not to be believed, nor is the second.
+    pub(super) fn taint(&mut self, from: u32, to: u32) {
+        if let Some(memory) = self.memory.as_mut()
+            && memory.distrusted.contains(&from)
+        {
+            memory.distrusted.insert(to);
         }
     }
 

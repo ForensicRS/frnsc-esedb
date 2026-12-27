@@ -444,6 +444,7 @@ impl Replay<'_, '_> {
             }
             self.done(split.new, page, split.dbtime, at)?;
             self.counted(split.new);
+            self.taint(number, split.new);
         }
 
         if let Some(mut page) = source {

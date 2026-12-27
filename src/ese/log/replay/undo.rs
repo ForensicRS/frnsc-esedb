@@ -237,7 +237,11 @@ impl Replay<'_, '_> {
         };
         // Once the transaction has ended there is nothing to take back, though the page may
         // be written, and this logged, only then.
-        let open = self.sessions.get(&record.session).map_or(0, |s| s.level);
+        let open = self
+            .sessions
+            .get(&record.session)
+            .filter(|s| !s.inherited)
+            .map_or(0, |s| s.level);
         if record.level == 0 || open == 0 {
             return;
         }

@@ -26,6 +26,8 @@ use self::page::{EditPage, UNKNOWN};
 use self::record::{Op, RowRecord, Undone, after_image};
 use super::{EseLogSet, LogFile};
 
+#[cfg(test)]
+mod adversarial;
 mod beside;
 pub(crate) use beside::{
     Logged, lost_deletes, mark_deleted, problems, recover, removed, unreadable_deletes,
@@ -255,11 +257,16 @@ fn read_through(
     if let (true, Some(read_to)) = (older, read_to) {
         let mut earlier = Replay::new(db, options, events, true);
         earlier.run(set, 0, first, 0, memory.as_deref_mut());
-        if read_to.checked_add(1) == Some(first) {
-            carried = Some(earlier.carried());
-        } else if let Some(memory) = memory.as_deref_mut() {
-            memory.forget_across_a_gap();
+        let joined = read_to.checked_add(1) == Some(first);
+        // Where the older logs stop short, how what was open ended is not known: its numbers
+        // are still used up.
+        if !joined || earlier.cut_short {
+            earlier.forget_transactions();
+            if let Some(memory) = memory.as_deref_mut() {
+                memory.forget_across_a_gap();
+            }
         }
+        carried = Some(earlier.carried());
     }
     let mut replay = Replay::new(db, options, events, last == 0);
     if let Some(carried) = carried {
@@ -324,6 +331,9 @@ struct Standing {
 struct Session {
     number: u32,
     level: u8,
+    /// The level was handed on by the reading of older logs, and this one has seen nothing
+    /// of the session yet: for what it keeps to undo, it knows of no open transaction.
+    inherited: bool,
     /// The open transaction has changed this database.
     changed: bool,
     /// What undoing its changes needs, by version.
@@ -357,6 +367,8 @@ struct Replay<'a, 'e> {
     named: HashMap<u32, String>,
     /// Set in a replay that only remembers what the lines held: see [`memory`].
     memory: Option<memory::Memory>,
+    /// The last reading ended where the logs could not be read further.
+    cut_short: bool,
     /// What a remembering replay found for the record being read.
     told: Vec<memory::Found>,
 }
@@ -435,7 +447,11 @@ fn writes_data(op: &Op<'_>) -> bool {
             | Op::Replace { .. }
             | Op::ReplaceDiff { .. }
             | Op::Delta { .. }
-            | Op::Undo { .. }
+            // Taking back an insert or a delete writes no data.
+            | Op::Undo {
+                of: Undone::Replace | Undone::Delta,
+                ..
+            }
     )
 }
 
@@ -749,6 +765,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             named: HashMap::new(),
             memory: None,
             told: Vec::new(),
+            cut_short: false,
         }
     }
 
@@ -766,7 +783,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         }
         if self.failed.is_none() {
             // Nothing half applied is kept.
-            let freed: usize = self.pages.values().map(EditPage::weight).sum();
+            let freed: usize = self.pages.values().map(|page| self.weigh(page)).sum();
             self.held = self.held.saturating_sub(freed);
             self.pages.clear();
             self.failed = Some(error);
@@ -857,6 +874,7 @@ impl<'a, 'e> Replay<'a, 'e> {
                 }
                 self.told.clear();
             }
+            self.cut_short = stopped.is_some();
             let Some(error) = stopped else {
                 break;
             };
@@ -937,6 +955,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             5 | 8 | 53 => {
                 let state = self.sessions.entry(session).or_default();
                 state.level = (third & 0x0F).saturating_add(third >> 4);
+                state.inherited = false;
             }
             // Commit and Commit0: the level committed to. Rollback: how many levels.
             6 | 9 | 7 => {
@@ -1107,7 +1126,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             }
             // The page it replaces, if one was held, goes out of the count.
             if let Some(old) = self.pages.remove(&number) {
-                self.held = self.held.saturating_sub(old.weight());
+                self.held = self.held.saturating_sub(self.weigh(&old));
             }
             self.report.last_page = self.report.last_page.max(number);
             self.keep(number, page);
@@ -1304,6 +1323,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         let transaction = (committed && record.level > 0).then(|| {
             let state = self.sessions.entry(record.session).or_default();
             state.level = state.level.max(record.level);
+            state.inherited = false;
             state.changed = true;
             Transaction {
                 session: record.session,
@@ -1338,6 +1358,7 @@ impl<'a, 'e> Replay<'a, 'e> {
     fn carried(mut self) -> Carried {
         for state in self.sessions.values_mut() {
             state.undo.clear();
+            state.inherited = true;
         }
         Carried {
             sessions: self.sessions,
@@ -1425,6 +1446,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         let transaction = (happened && record.level > 0).then(|| {
             let state = self.sessions.entry(session).or_default();
             state.level = state.level.max(record.level);
+            state.inherited = false;
             state.changed = true;
             Transaction {
                 session,
@@ -1644,7 +1666,7 @@ impl<'a, 'e> Replay<'a, 'e> {
 
     fn page(&mut self, number: u32) -> Option<(EditPage, bool)> {
         if let Some(page) = self.pages.remove(&number) {
-            self.held = self.held.saturating_sub(page.weight());
+            self.held = self.held.saturating_sub(self.weigh(&page));
             return Some((page, true));
         }
         if self.memory.is_some() {
@@ -1656,7 +1678,7 @@ impl<'a, 'e> Replay<'a, 'e> {
     fn keep(&mut self, number: u32, page: EditPage) {
         if self.failed.is_none() {
             self.last_dbtime = self.last_dbtime.max(page.dbtime());
-            self.held += page.weight();
+            self.held += self.weigh(&page);
             self.pages.insert(number, page);
             self.check(number);
             self.check_budget();
@@ -2922,21 +2944,21 @@ pub(crate) mod tst {
     }
 
     pub(crate) struct Merge {
-        page: u32,
+        pub(crate) page: u32,
         /// The dbtime the page had, and the one the merge gives it.
-        dbtimes: (u64, u64),
+        pub(crate) dbtimes: (u64, u64),
         /// The node a level above holds for the page below it.
-        line: u16,
+        pub(crate) line: u16,
         /// 1: its key changes; 2: it goes; 4: the page is emptied.
-        flags: u8,
-        kind: u8,
+        pub(crate) flags: u8,
+        pub(crate) kind: u8,
         /// The left and right pages of the leaf, and the dbtimes they had.
-        left: (u32, u64),
-        right: (u32, u64),
-        parent_before: u64,
-        lines_from: u16,
-        separator: Vec<u8>,
-        image: Vec<u8>,
+        pub(crate) left: (u32, u64),
+        pub(crate) right: (u32, u64),
+        pub(crate) parent_before: u64,
+        pub(crate) lines_from: u16,
+        pub(crate) separator: Vec<u8>,
+        pub(crate) image: Vec<u8>,
     }
 
     impl Default for Merge {

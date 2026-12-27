@@ -9,6 +9,7 @@ use super::{
     read_through,
 };
 use crate::EseDb;
+use crate::ese::catalog::TableDef;
 use crate::ese::column::{OwnedColumnValue, TableSchema, Tally};
 use crate::ese::db::{Columns, Row};
 use crate::ese::lgpos::Lgpos;
@@ -16,6 +17,9 @@ use crate::ese::log::EseLogSet;
 use crate::ese::page::entries::table_value::TableValueEntry;
 use crate::ese::remnants::{State, not_read};
 use crate::ese::tag::large_page_tags;
+
+/// The columns a tree's rows are decoded with, when the catalog knows them.
+type Schema = Option<(TableSchema, Arc<Columns>)>;
 
 /// What became of a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +245,8 @@ impl Followed {
         let catalog = recovered.catalog();
         let header = db.header();
         let large = large_page_tags(header.file_format_revision, header.page_size);
-        let mut schemas: HashMap<String, Option<(TableSchema, Arc<Columns>)>> = HashMap::new();
+        // By name and object id: what a row of that tree is decoded with.
+        let mut schemas: HashMap<(String, u32), Schema> = HashMap::new();
         let mut uncommitted = Uncommitted::default();
         let mut nothing = |_: Event| {};
         let mut memory = self
@@ -279,10 +284,15 @@ impl Followed {
                 .filter(|_| !change.long_value)
                 .and_then(|name| {
                     schemas
-                        .entry(name.clone())
+                        .entry((name.clone(), change.object))
                         .or_insert_with(|| {
                             // A table the logs dropped is still in the file's catalog.
-                            let def = catalog.table(name).or_else(|| db.catalog().table(name));
+                            // Another object that had or has the name has other columns.
+                            let own = |def: &&TableDef| def.table_id == change.object;
+                            let def = catalog
+                                .table(name)
+                                .filter(own)
+                                .or_else(|| db.catalog().table(name).filter(own));
                             def.map(|def| {
                                 let schema = def.schema();
                                 let columns = Columns::of(&schema);

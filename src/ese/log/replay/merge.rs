@@ -102,7 +102,12 @@ impl Replay<'_, '_> {
         if neighbour_twice || destination == Some(0) {
             return Err(bad);
         }
-        self.ensure(leaf.page, 0, leaf.dbtime_before, leaf.lines_from);
+        // A leftward merge moves the lines up to and with `lines_from`.
+        let had = match leaf.kind {
+            FULL_LEFT | PARTIAL_LEFT => leaf.lines_from.saturating_add(1),
+            _ => leaf.lines_from,
+        };
+        self.ensure(leaf.page, 0, leaf.dbtime_before, had);
         self.ensure(left, 0, leaf.left_before, 0);
         self.ensure(right, 0, leaf.right_before, 0);
         for (level, child) in above.iter().zip(&path[1..]) {
@@ -199,6 +204,9 @@ impl Replay<'_, '_> {
         let source = self.due(number, leaf.dbtime, leaf.dbtime_before, at)?;
         let partial = matches!(leaf.kind, PARTIAL_RIGHT | PARTIAL_LEFT);
         let rightward = matches!(leaf.kind, FULL_RIGHT | PARTIAL_RIGHT);
+        if let Some(destination) = destination {
+            self.taint(number, destination);
+        }
         for (neighbour, before) in [
             (leaf.left, leaf.left_before),
             (leaf.right, leaf.right_before),
@@ -234,8 +242,10 @@ impl Replay<'_, '_> {
                 let first = if rightward { 0 } else { page.len() };
                 // Which lines go over, and past how many, must both be known to say where
                 // each of them lands.
-                let guessed = lines.iter().any(|l| l.flags & UNKNOWN != 0)
-                    || (!rightward && !self.counts(neighbour));
+                // Rightward, the number that goes depends on how many the page had; leftward,
+                // where they land depends on how many the neighbour has.
+                let counted = if rightward { number } else { neighbour };
+                let guessed = lines.iter().any(|l| l.flags & UNKNOWN != 0) || !self.counts(counted);
                 if self.memory.is_some() && guessed {
                     self.forget_page(neighbour);
                     continue;
