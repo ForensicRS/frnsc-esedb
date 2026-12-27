@@ -4,10 +4,21 @@
 //! is not what its scenario says.
 
 use std::ffi::c_void;
+use std::io::Write;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Storage::Jet as j;
 use windows_sys::Win32::Storage::StructuredStorage::{JET_API_PTR, JET_TABLEID};
+
+/// Where [`Table::delete`] writes what it removes.
+static DELETED: OnceLock<String> = OnceLock::new();
+
+/// Has every row deleted from now on written to `path` first: its table, then each of its short
+/// columns as `id=hex`, tabs between. It is the list a replay's deleted values are held against.
+pub fn record_deletes(path: String) {
+    let _ = DELETED.set(path);
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -135,6 +146,7 @@ impl Engine {
     }
 
     pub fn create_table(&self, database: u32, name: &str) -> Table<'_> {
+        let label = name.to_string();
         let name = wide(name);
         let mut id: JET_TABLEID = 0 as _;
         // SAFETY: terminated name and out pointer.
@@ -142,10 +154,15 @@ impl Engine {
             unsafe { j::JetCreateTableW(self.session, database, name.as_ptr(), 1, 80, &mut id) },
             "JetCreateTable",
         );
-        Table { engine: self, id }
+        Table {
+            engine: self,
+            id,
+            name: label,
+        }
     }
 
     pub fn open_table(&self, database: u32, name: &str) -> Table<'_> {
+        let label = name.to_string();
         let name = wide(name);
         let mut id: JET_TABLEID = 0 as _;
         // SAFETY: terminated name and out pointer; no parameters.
@@ -163,7 +180,11 @@ impl Engine {
             },
             "JetOpenTable",
         );
-        Table { engine: self, id }
+        Table {
+            engine: self,
+            id,
+            name: label,
+        }
     }
 
     /// Sets the size of the database to `pages`.
@@ -236,6 +257,7 @@ impl Engine {
 pub struct Table<'a> {
     engine: &'a Engine,
     id: JET_TABLEID,
+    name: String,
 }
 
 impl Table<'_> {
@@ -389,7 +411,50 @@ impl Table<'_> {
         );
     }
 
+    /// The current row as a line of the list of deletes.
+    fn line(&self) -> String {
+        let mut line = self.name.clone();
+        // Fixed columns are numbered from 1, variable ones from 128; long values are left out.
+        for column in (1..=16).chain(128..=136) {
+            let mut value = [0u8; 512];
+            let mut actual = 0u32;
+            // SAFETY: the buffer is as long as the size given, and `actual` outlives the call.
+            let err = unsafe {
+                j::JetRetrieveColumn(
+                    self.engine.session,
+                    self.id,
+                    column,
+                    value.as_mut_ptr().cast(),
+                    value.len() as u32,
+                    &mut actual,
+                    0,
+                    null_mut(),
+                )
+            };
+            // An error for a column the table has not; 1004 is a null.
+            if err < 0 || err == 1004 {
+                continue;
+            }
+            line.push_str(&format!("\t{column}="));
+            for byte in value.iter().take(actual as usize) {
+                line.push_str(&format!("{byte:02x}"));
+            }
+        }
+        line
+    }
+
     pub fn delete(&self) {
+        if let Some(path) = DELETED.get() {
+            let written = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| writeln!(file, "{}", self.line()));
+            if let Err(error) = written {
+                eprintln!("{path}: {error}");
+                std::process::exit(1);
+            }
+        }
         // SAFETY: a cursor on a row.
         check(
             unsafe { j::JetDelete(self.engine.session, self.id) },

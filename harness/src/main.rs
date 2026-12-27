@@ -23,6 +23,7 @@ fn main() {
             let _ = std::io::stdin().read_line(&mut String::new());
         }
     };
+    jet::record_deletes(format!("{dir}deleted.txt"));
     let Some(engine) = scenarios::run(scenario, &dir, &mut pause) else {
         usage();
     };
