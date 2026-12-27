@@ -261,6 +261,7 @@ impl Followed {
             };
             let fate = match change.transaction {
                 _ if change.abandoned => Fate::GivenUp,
+                _ if change.unsettled => Fate::Unknown,
                 None => Fate::NoTransaction,
                 Some(t)
                     if change.kind != ChangeKind::Undone
@@ -759,6 +760,22 @@ mod tst {
 
     const DELETED: ChangeKind = ChangeKind::Deleted;
 
+    /// The fates of the changes listed.
+    fn fates(name: &str, logs: Vec<Vec<u8>>, db: &EseDb) -> Vec<Fate> {
+        let dir = std::env::temp_dir().join(format!("esedb-fates-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in (1u32..).zip(logs) {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let mut fates = Vec::new();
+        history(db, &set, Options { max_bytes: 1 << 20 }, &mut |e| {
+            fates.push(e.fate);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        fates
+    }
+
     fn three_then_gone() -> Vec<Vec<u8>> {
         vec![
             begin(),
@@ -831,5 +848,42 @@ mod tst {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(fates, [Fate::Committed, Fate::Committed]);
+    }
+
+    #[test]
+    fn a_log_after_a_gap_says_again_which_databases_are_attached() {
+        let mut detach = vec![0u8; 8];
+        detach[0] = 16;
+        detach[3] = DBID;
+        // Generation 2 is missing: whatever attached the database again is in it.
+        let mut logs: Vec<(u32, Vec<u8>)> = (1..).zip(files(&[detach], 8)).collect();
+        logs.extend((3..).zip(files_from(3, &three_then_gone())));
+        let dir = std::env::temp_dir().join(format!("esedb-remember-{}-regap", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in logs {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let mut values = Vec::new();
+        history(
+            &requiring(0, 0),
+            &set,
+            Options { max_bytes: 1 << 20 },
+            &mut |e| {
+                if e.change.kind == DELETED {
+                    values.push(e.before.is_some());
+                }
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(values, [true]);
+    }
+
+    #[test]
+    fn a_macro_aborted_in_the_first_required_log_is_not_committed() {
+        let mut logs = files(&[begin(), macro_mark(11, 6), insert(2, 5, 3, "three")], 8);
+        logs.extend(files_from(2, &[macro_mark(13, 6), commit()]));
+        let told = fates("aborted", logs, &requiring(2, 2));
+        assert_eq!(told, [Fate::Unknown]);
     }
 }

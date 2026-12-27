@@ -242,14 +242,18 @@ impl<'a, 'e> Replay<'a, 'e> {
         let Some(file) = load(self.db, number) else {
             return;
         };
-        let agrees = (0..page.len())
-            .filter(|&line| page.known(line))
-            .all(|line| {
-                let data = |page: &EditPage| {
-                    node_data(page, line).map(|(_, value, at)| value.get(at..).map(<[u8]>::to_vec))
-                };
-                data(page) == data(&file)
-            });
+        // A page whose every line was counted is the file's line for line.
+        let counted = !memory.whole.contains(&number) || page.len() == file.len();
+        let agrees = counted
+            && (0..page.len())
+                .filter(|&line| page.known(line))
+                .all(|line| {
+                    let data = |page: &EditPage| {
+                        node_data(page, line)
+                            .map(|(_, value, at)| value.get(at..).map(<[u8]>::to_vec))
+                    };
+                    data(page) == data(&file)
+                });
         if !agrees {
             memory.distrusted.insert(number);
         }
@@ -374,6 +378,18 @@ mod tst {
             commit(),
         ];
         assert_eq!(told("taught", &records), [data(4, "four")]);
+    }
+
+    #[test]
+    fn a_whole_page_with_another_count_than_the_files_is_distrusted() {
+        let db = database(5);
+        let mut nothing = |_: Event| {};
+        let mut memory = Replay::memory(&db, Options::default(), &mut nothing, HashSet::new());
+        // The file's page holds its two rows at dbtime 5: nine lines is not that page.
+        memory.ensure(PAGE, 2, 5, 9);
+        memory.counted(PAGE);
+        memory.check(PAGE);
+        assert_eq!(memory.learned().0, HashSet::from([PAGE]));
     }
 
     #[test]

@@ -132,6 +132,9 @@ pub struct Change {
     pub overwritten: Option<Vec<u8>>,
     /// The insert took a node already in the page flagged deleted.
     pub reused: bool,
+    /// Part of a structural change still open where the older logs end: how it ended is read by
+    /// the recovery after them, so it is not known here.
+    pub unsettled: bool,
     /// For [`ChangeKind::Undone`], the kind of change taken back.
     pub takes_back: Option<ChangeKind>,
     /// The log record as written, so nothing it carries is lost when the page can't be used.
@@ -369,6 +372,8 @@ struct Replay<'a, 'e> {
     memory: Option<memory::Memory>,
     /// The last reading ended where the logs could not be read further.
     cut_short: bool,
+    /// The changes being listed are of a structural change whose end is in logs not yet read.
+    unsettled: bool,
     /// What a remembering replay found for the record being read.
     told: Vec<memory::Found>,
 }
@@ -766,6 +771,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             memory: None,
             told: Vec::new(),
             cut_short: false,
+            unsettled: false,
         }
     }
 
@@ -819,16 +825,19 @@ impl<'a, 'e> Replay<'a, 'e> {
             self.fail(ReplayError::MissingRequired(last));
         }
         let signature = self.db.header().database_signature.raw;
-        let mut current = logs
-            .first()
-            .and_then(|log| log.params())
-            .into_iter()
-            .flat_map(|params| &params.attachments)
-            .find(|a| {
-                a.database_signature.raw == signature
-                    && same_file(&a.database_path, self.db.file_name())
-            })
-            .map(|a| a.dbid);
+        let db = self.db;
+        // The id the database had when `log` began, as its header lists the attached ones.
+        let attached_in = |log: Option<&LogFile>| {
+            log.and_then(|log| log.params())
+                .into_iter()
+                .flat_map(|params| &params.attachments)
+                .find(|a| {
+                    a.database_signature.raw == signature
+                        && same_file(&a.database_path, db.file_name())
+                })
+                .map(|a| a.dbid)
+        };
+        let mut current = attached_in(logs.first());
         // Where the signature was attached from, when not from a file of this name.
         let elsewhere = logs
             .first()
@@ -899,7 +908,11 @@ impl<'a, 'e> Replay<'a, 'e> {
                 .map(|&g| set.open_log(g))
                 .collect::<ForensicResult<Vec<LogFile>>>();
             match later {
-                Ok(later) if !later.is_empty() => logs = later,
+                Ok(later) if !later.is_empty() => {
+                    // What attached or detached in the gap, the next log's header says.
+                    current = attached_in(later.first());
+                    logs = later;
+                }
                 _ => break,
             }
             if self.memory.is_some() {
@@ -911,7 +924,9 @@ impl<'a, 'e> Replay<'a, 'e> {
         // The logs go on past what was to be read: a macro still open is not known to have
         // been given up, and its transaction goes on.
         if until != u32::MAX {
+            self.unsettled = true;
             self.close_open_macros(true);
+            self.unsettled = false;
         }
         // Macros the logs end inside of never happened.
         self.close_open_macros(false);
@@ -1585,7 +1600,9 @@ impl<'a, 'e> Replay<'a, 'e> {
             self.learn(change.after.as_deref());
         }
         let (table, long_value) = self.table_of(record.tree, record.object);
+        let unsettled = self.unsettled;
         (self.events)(Event::Change(Box::new(Change {
+            unsettled,
             at,
             transaction,
             kind,
