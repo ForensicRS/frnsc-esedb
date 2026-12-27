@@ -205,7 +205,7 @@ fn has_null(value: Option<&OwnedColumnValue>) -> bool {
 
 /// Columns a remnant of this kind may hold and that were not read; for a current row, the long
 /// columns that may be among what it lost.
-fn not_read(columns: &[ColumnDef], row: &Row, state: State) -> Vec<String> {
+pub(crate) fn not_read(columns: &[ColumnDef], row: &Row, state: State) -> Vec<String> {
     columns
         .iter()
         .filter(|c| match state {

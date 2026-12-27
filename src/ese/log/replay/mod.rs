@@ -26,6 +26,7 @@ use self::page::EditPage;
 use self::record::{Op, RowRecord, Undone, after_image};
 use super::{EseLogSet, LogFile};
 
+pub mod history;
 mod merge;
 mod page;
 mod record;
@@ -1471,10 +1472,10 @@ pub(crate) mod tst {
         TableBuilder, msys_objects_columns,
     };
 
-    const DBID: u8 = 1;
-    const PAGE: u32 = FIRST_TABLE_PAGE;
-    const SIGNATURE: [u8; 28] = [7; 28];
-    const SESSION: u16 = 9;
+    pub(crate) const DBID: u8 = 1;
+    pub(crate) const PAGE: u32 = FIRST_TABLE_PAGE;
+    pub(crate) const SIGNATURE: [u8; 28] = [7; 28];
+    pub(crate) const SESSION: u16 = 9;
 
     pub(crate) struct Rec {
         pub kind: u8,
@@ -1524,7 +1525,7 @@ pub(crate) mod tst {
         out
     }
 
-    fn words(values: &[usize]) -> Vec<u8> {
+    pub(crate) fn words(values: &[usize]) -> Vec<u8> {
         values
             .iter()
             .flat_map(|&v| (v as u16).to_le_bytes())
@@ -1532,7 +1533,7 @@ pub(crate) mod tst {
     }
 
     /// A row of the table: its id and name.
-    fn data(id: i32, name: &str) -> Vec<u8> {
+    pub(crate) fn data(id: i32, name: &str) -> Vec<u8> {
         let columns = database(5).catalog().table("T").unwrap().columns.clone();
         Record::new()
             .long(1, id)
@@ -1541,7 +1542,7 @@ pub(crate) mod tst {
             .unwrap()
     }
 
-    fn insert(line: u16, before: u64, id: i32, name: &str) -> Vec<u8> {
+    pub(crate) fn insert(line: u16, before: u64, id: i32, name: &str) -> Vec<u8> {
         let (key, data) = ([0x7F, id as u8], data(id, name));
         let mut body = words(&[key.len(), 0, data.len()]);
         body.extend_from_slice(&key);
@@ -1555,7 +1556,7 @@ pub(crate) mod tst {
         })
     }
 
-    fn replace(line: u16, before: u64, version: u32, id: i32, name: &str) -> Vec<u8> {
+    pub(crate) fn replace(line: u16, before: u64, version: u32, id: i32, name: &str) -> Vec<u8> {
         let data = data(id, name);
         let mut body = words(&[data.len(), 0, data.len()]);
         body.extend(data);
@@ -1570,7 +1571,7 @@ pub(crate) mod tst {
         })
     }
 
-    fn on_line(kind: u8, line: u16, before: u64) -> Vec<u8> {
+    pub(crate) fn on_line(kind: u8, line: u16, before: u64) -> Vec<u8> {
         row(Rec {
             kind,
             before,
@@ -1580,28 +1581,28 @@ pub(crate) mod tst {
         })
     }
 
-    fn begin() -> Vec<u8> {
+    pub(crate) fn begin() -> Vec<u8> {
         [&[5u8][..], &SESSION.to_le_bytes(), &[0x10]].concat()
     }
 
-    fn commit() -> Vec<u8> {
+    pub(crate) fn commit() -> Vec<u8> {
         [&[6u8][..], &SESSION.to_le_bytes(), &[0]].concat()
     }
 
-    fn commit_to(level: u8) -> Vec<u8> {
+    pub(crate) fn commit_to(level: u8) -> Vec<u8> {
         [&[6u8][..], &SESSION.to_le_bytes(), &[level]].concat()
     }
 
-    fn rollback() -> Vec<u8> {
+    pub(crate) fn rollback() -> Vec<u8> {
         [&[7u8][..], &SESSION.to_le_bytes(), &[1]].concat()
     }
 
     /// A table with the rows 1 "one" and 2 "two", its page at `dbtime`, requiring generation 1.
-    fn database(dbtime: u64) -> EseDb {
+    pub(crate) fn database(dbtime: u64) -> EseDb {
         database_with(dbtime, |_| {})
     }
 
-    fn database_with(dbtime: u64, change: impl FnOnce(&mut Vec<u8>)) -> EseDb {
+    pub(crate) fn database_with(dbtime: u64, change: impl FnOnce(&mut Vec<u8>)) -> EseDb {
         let table = TableBuilder::new(
             "T",
             &[(1, ColumnType::Long, "Id"), (128, ColumnType::Text, "Name")],
@@ -1621,7 +1622,7 @@ pub(crate) mod tst {
         EseDb::from_bytes(bytes).unwrap()
     }
 
-    fn files(records: &[Vec<u8>], sectors: u16) -> Vec<Vec<u8>> {
+    pub(crate) fn files(records: &[Vec<u8>], sectors: u16) -> Vec<Vec<u8>> {
         let mut log = LogBuilder::new(1, sectors);
         log.attach(DBID, SIGNATURE);
         for r in records {
@@ -1630,16 +1631,21 @@ pub(crate) mod tst {
         log.build()
     }
 
-    fn names(db: &EseDb) -> Vec<String> {
+    pub(crate) fn names(db: &EseDb) -> Vec<String> {
         db.rows("T")
             .unwrap()
             .map(|row| row.get_str("Name").unwrap())
             .collect()
     }
 
-    type Outcomes = (Result<(EseDb, Report), ReplayError>, Vec<Event>);
+    pub(crate) type Outcomes = (Result<(EseDb, Report), ReplayError>, Vec<Event>);
 
-    fn run_files(name: &str, files: Vec<Vec<u8>>, db: &EseDb, max_bytes: usize) -> Outcomes {
+    pub(crate) fn run_files(
+        name: &str,
+        files: Vec<Vec<u8>>,
+        db: &EseDb,
+        max_bytes: usize,
+    ) -> Outcomes {
         let dir = std::env::temp_dir().join(format!("esedb-replay-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (generation, bytes) in (1u32..).zip(files) {
@@ -1652,11 +1658,11 @@ pub(crate) mod tst {
         (result, events)
     }
 
-    fn run(name: &str, records: &[Vec<u8>]) -> Outcomes {
+    pub(crate) fn run(name: &str, records: &[Vec<u8>]) -> Outcomes {
         run_files(name, files(records, 4), &database(5), 1 << 20)
     }
 
-    fn changes(events: &[Event]) -> Vec<&Change> {
+    pub(crate) fn changes(events: &[Event]) -> Vec<&Change> {
         events
             .iter()
             .filter_map(|e| match e {
@@ -1666,7 +1672,7 @@ pub(crate) mod tst {
             .collect()
     }
 
-    fn outcomes(events: &[Event]) -> Vec<Outcome> {
+    pub(crate) fn outcomes(events: &[Event]) -> Vec<Outcome> {
         events
             .iter()
             .filter_map(|e| match e {
@@ -1676,7 +1682,7 @@ pub(crate) mod tst {
             .collect()
     }
 
-    fn error(outcome: &Outcomes) -> ReplayError {
+    pub(crate) fn error(outcome: &Outcomes) -> ReplayError {
         outcome.0.as_ref().err().cloned().expect("replay refused")
     }
 
@@ -1806,7 +1812,7 @@ pub(crate) mod tst {
     }
 
     /// What a page flushed with an open change leaves in the logs: the data it replaced.
-    fn undo_info_for(line: usize, version: u32, before: &[u8]) -> Vec<u8> {
+    pub(crate) fn undo_info_for(line: usize, version: u32, before: &[u8]) -> Vec<u8> {
         let db = database(5);
         let page = super::load(&db, PAGE).unwrap();
         let key = super::node_key(&page, page.line(line).unwrap()).unwrap();
@@ -1956,7 +1962,7 @@ pub(crate) mod tst {
     }
 
     /// A record on a line of the leaf, with its own version number.
-    fn versioned(kind: u8, line: u16, before: u64, version: u32) -> Vec<u8> {
+    pub(crate) fn versioned(kind: u8, line: u16, before: u64, version: u32) -> Vec<u8> {
         row(Rec {
             kind,
             before,
@@ -2056,13 +2062,13 @@ pub(crate) mod tst {
         assert!(started.elapsed().as_secs() < 3, "{:?}", started.elapsed());
     }
 
-    fn give_line_one_the_key_of_line_zero(bytes: &mut [u8]) {
+    pub(crate) fn give_line_one_the_key_of_line_zero(bytes: &mut [u8]) {
         let node = [4u8, 0, 0, 0, 0, 1, 1, 128];
         let at = bytes.windows(node.len()).position(|w| w == node).unwrap();
         bytes[at + 5] = 0;
     }
 
-    fn tag_count(db: &EseDb, number: u32) -> u16 {
+    pub(crate) fn tag_count(db: &EseDb, number: u32) -> u16 {
         let header = db.header();
         let offset = header.page_to_file_offset(u64::from(number)).unwrap() as usize;
         let size = header.page_size as usize;
@@ -2085,7 +2091,7 @@ pub(crate) mod tst {
     }
 
     /// The record that undoes, on `line`, the change that left `version`.
-    fn undo(line: u16, before: u64, version: u32, oper: usize, key: &[u8]) -> Vec<u8> {
+    pub(crate) fn undo(line: u16, before: u64, version: u32, oper: usize, key: &[u8]) -> Vec<u8> {
         let mut body = words(&[key.len(), 0, oper]);
         body.push(1);
         body.extend_from_slice(key);
@@ -2149,7 +2155,7 @@ pub(crate) mod tst {
         assert_eq!(result.err(), Some(ReplayError::Budget));
     }
     /// MacroBegin (11), MacroCommit (12) or MacroAbort (13) of the change made at `dbtime`.
-    fn macro_mark(kind: u8, dbtime: u64) -> Vec<u8> {
+    pub(crate) fn macro_mark(kind: u8, dbtime: u64) -> Vec<u8> {
         [&[kind][..], &SESSION.to_le_bytes(), &dbtime.to_le_bytes()].concat()
     }
 
@@ -2192,7 +2198,7 @@ pub(crate) mod tst {
     }
 
     /// The fixed part a structural record starts with: who, which page, and its dbtimes.
-    fn page_head(kind: u8, len: usize, page: u32, after: u64, before: u64) -> Vec<u8> {
+    pub(crate) fn page_head(kind: u8, len: usize, page: u32, after: u64, before: u64) -> Vec<u8> {
         let mut out = vec![0u8; len];
         out[0] = kind;
         out[1..3].copy_from_slice(&SESSION.to_le_bytes());
@@ -2204,13 +2210,13 @@ pub(crate) mod tst {
         out
     }
 
-    fn put(record: &mut [u8], at: usize, values: &[u32]) {
+    pub(crate) fn put(record: &mut [u8], at: usize, values: &[u32]) {
         for (i, value) in values.iter().enumerate() {
             record[at + i * 4..at + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
 
-    fn new_page(page: u32, objid: u32, dbtime: u64) -> Vec<u8> {
+    pub(crate) fn new_page(page: u32, objid: u32, dbtime: u64) -> Vec<u8> {
         let mut out = vec![95u8, 0, 0, DBID];
         out.extend(page.to_le_bytes());
         out.extend(objid.to_le_bytes());
@@ -2218,16 +2224,16 @@ pub(crate) mod tst {
         out
     }
 
-    fn extend(last: u32) -> Vec<u8> {
+    pub(crate) fn extend(last: u32) -> Vec<u8> {
         let mut out = vec![68u8, 5, 0, 0, 0, DBID];
         out.extend(last.to_le_bytes());
         out
     }
 
     /// What the replayed page holds: flags, owner, dbtime, external header and lines.
-    type Shape = (u32, u32, u64, Vec<u8>, Vec<Vec<u8>>);
+    pub(crate) type Shape = (u32, u32, u64, Vec<u8>, Vec<Vec<u8>>);
 
-    fn shape(db: &EseDb, page: u32) -> Shape {
+    pub(crate) fn shape(db: &EseDb, page: u32) -> Shape {
         let bytes = db.page_bytes(page).unwrap();
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let dbtime = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -2240,7 +2246,7 @@ pub(crate) mod tst {
         (u32_at(36), u32_at(24), dbtime, external, lines)
     }
 
-    fn space_header(primary: u32, parent: u32, flags: u8, last: [u8; 4]) -> Vec<u8> {
+    pub(crate) fn space_header(primary: u32, parent: u32, flags: u8, last: [u8; 4]) -> Vec<u8> {
         let mut out = [primary.to_le_bytes(), parent.to_le_bytes()].concat();
         out.extend([flags, 0, 0, 0]);
         out.extend(last);
@@ -2248,7 +2254,7 @@ pub(crate) mod tst {
     }
 
     /// A node of a space tree: the extent's last page, and how many it has.
-    fn extent(last: u32, pages: u32) -> Vec<u8> {
+    pub(crate) fn extent(last: u32, pages: u32) -> Vec<u8> {
         [
             &4u16.to_le_bytes()[..],
             &last.to_be_bytes(),
@@ -2257,9 +2263,9 @@ pub(crate) mod tst {
         .concat()
     }
 
-    const NEW: u32 = 0x0800;
-    const ROOT_LEAF: u32 = 0x0003;
-    const SPACE_ROOT: u32 = 0x0023;
+    pub(crate) const NEW: u32 = 0x0800;
+    pub(crate) const ROOT_LEAF: u32 = 0x0003;
+    pub(crate) const SPACE_ROOT: u32 = 0x0023;
 
     #[test]
     fn a_new_page_past_the_end_of_the_file_is_built() {
@@ -2360,7 +2366,7 @@ pub(crate) mod tst {
 
     /// A Split2 record. `pages` are the page split, the new one, its right neighbour and the
     /// parent; `lines` are the operation's line, the first line that moves and the line count.
-    struct Split {
+    pub(crate) struct Split {
         pages: [u32; 4],
         dbtimes: (u64, u64),
         kind: u8,
@@ -2388,7 +2394,7 @@ pub(crate) mod tst {
         }
     }
 
-    fn split(s: Split) -> Vec<u8> {
+    pub(crate) fn split(s: Split) -> Vec<u8> {
         let [page, new, right, parent] = s.pages;
         let (before, after) = s.dbtimes;
         let mut out = page_head(62, 110, page, after, before);
@@ -2413,7 +2419,7 @@ pub(crate) mod tst {
 
     /// The root of the table gets the space header every real root has, then moves its two
     /// rows and a third down into page 100. The split is at dbtime 7.
-    fn grow_down() -> Vec<Vec<u8>> {
+    pub(crate) fn grow_down() -> Vec<Vec<u8>> {
         let root = shape(&database(5), PAGE).0;
         let header = space_header(1, 1, 0, [0; 4]);
         let mut body = words(&[header.len()]);
@@ -2460,7 +2466,7 @@ pub(crate) mod tst {
     }
 
     /// A root over two leaves: 100 with two rows, 101 with two, split at dbtime 9.
-    fn two_leaves() -> Vec<Vec<u8>> {
+    pub(crate) fn two_leaves() -> Vec<Vec<u8>> {
         let third = [0x7F, 3];
         let mut records = grow_down();
         records.extend([
@@ -2543,7 +2549,7 @@ pub(crate) mod tst {
     }
 
     /// The table's page as it was, its free space cut out as a record stores it.
-    fn image_of_the_root() -> Vec<u8> {
+    pub(crate) fn image_of_the_root() -> Vec<u8> {
         let page = database(5).page_bytes(PAGE).unwrap().into_owned();
         let tags = usize::from(u16::from_le_bytes([page[34], page[35]]) & 0x0FFF);
         let used = usize::from(u16::from_le_bytes([page[32], page[33]]));
@@ -2551,7 +2557,7 @@ pub(crate) mod tst {
     }
 
     /// A split of the root at dbtime 7 whose file page is already past it.
-    fn late_split(kind: u8, lines: [u16; 3], image: &[u8]) -> Vec<Vec<u8>> {
+    pub(crate) fn late_split(kind: u8, lines: [u16; 3], image: &[u8]) -> Vec<Vec<u8>> {
         let leaf = shape(&database(5), PAGE).0 & !0x0001;
         let mut record = split(Split {
             pages: [PAGE, 100, 0, 0],
@@ -2643,7 +2649,7 @@ pub(crate) mod tst {
         assert_eq!(result.unwrap().1.pages_changed, [100]);
     }
 
-    struct Merge {
+    pub(crate) struct Merge {
         page: u32,
         /// The dbtime the page had, and the one the merge gives it.
         dbtimes: (u64, u64),
@@ -2679,7 +2685,7 @@ pub(crate) mod tst {
         }
     }
 
-    fn merge(m: Merge) -> Vec<u8> {
+    pub(crate) fn merge(m: Merge) -> Vec<u8> {
         let mut out = page_head(63, 96, m.page, m.dbtimes.1, m.dbtimes.0);
         out[29..31].copy_from_slice(&m.line.to_le_bytes());
         put(&mut out, 32, &[m.right.0]);
@@ -2702,7 +2708,7 @@ pub(crate) mod tst {
 
     /// The table grown to a root over two leaves, 100 holding "one" and "two" and 101
     /// "three" and "four", then what `macro_of` merges at dbtime 11.
-    fn merged(macro_of: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    pub(crate) fn merged(macro_of: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         let mut records = two_leaves();
         records.push(begin());
         records.push(macro_mark(11, 11));
@@ -2712,13 +2718,13 @@ pub(crate) mod tst {
         records
     }
 
-    fn links(db: &EseDb, page: u32) -> [u32; 2] {
+    pub(crate) fn links(db: &EseDb, page: u32) -> [u32; 2] {
         let bytes = db.page_bytes(page).unwrap();
         [16, 20].map(|at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
     }
 
     /// The node of an internal page as its line stores it.
-    fn node(key: &[u8], page: u32) -> Vec<u8> {
+    pub(crate) fn node(key: &[u8], page: u32) -> Vec<u8> {
         [
             &(key.len() as u16).to_le_bytes()[..],
             key,
@@ -2727,7 +2733,7 @@ pub(crate) mod tst {
         .concat()
     }
 
-    const EMPTIED: u32 = 0x0008;
+    pub(crate) const EMPTIED: u32 = 0x0008;
 
     #[test]
     fn a_leaf_merged_whole_into_its_right_neighbour_leaves_its_parent() {
@@ -2832,7 +2838,7 @@ pub(crate) mod tst {
     }
 
     /// The table's rows moved to a page made at dbtime 6, the file's page already past it.
-    fn late_merge(image: &[u8]) -> Vec<Vec<u8>> {
+    pub(crate) fn late_merge(image: &[u8]) -> Vec<Vec<u8>> {
         vec![
             extend(120),
             begin(),
@@ -2895,7 +2901,7 @@ pub(crate) mod tst {
 
     /// The table's tree emptied at dbtime 11: its root and the leaves listed, each with the
     /// dbtime it had.
-    fn empty_tree(pages: &[(u32, u64)]) -> Vec<u8> {
+    pub(crate) fn empty_tree(pages: &[(u32, u64)]) -> Vec<u8> {
         let mut out = page_head(48, 46, PAGE, 11, 9);
         put(&mut out, 36, &[PAGE, shape(&database(5), PAGE).1]);
         out[44..46].copy_from_slice(&((pages.len() * 16) as u16).to_le_bytes());
@@ -2952,7 +2958,7 @@ pub(crate) mod tst {
     }
 
     /// A catalog row for table 7: its own, or with `kind` 4 that of its long values.
-    fn catalog_row(kind: i16, tree: u32, name: &str) -> Vec<u8> {
+    pub(crate) fn catalog_row(kind: i16, tree: u32, name: &str) -> Vec<u8> {
         let data = Record::new()
             .long(1, 7)
             .short(2, kind)
@@ -3043,7 +3049,10 @@ pub(crate) mod tst {
     }
 
     /// What is held after `records`, given straight to a replay with room for `max_bytes`.
-    fn held_after(records: impl Iterator<Item = Vec<u8>>, max_bytes: usize) -> (usize, usize) {
+    pub(crate) fn held_after(
+        records: impl Iterator<Item = Vec<u8>>,
+        max_bytes: usize,
+    ) -> (usize, usize) {
         let db = database(5);
         let mut ignore = |_: Event| {};
         let mut replay = Replay::new(&db, Options { max_bytes }, &mut ignore, false);
@@ -3089,7 +3098,7 @@ pub(crate) mod tst {
 
     /// The table's one leaf split into itself and page 100, "two" replaced on the way, in a
     /// file already past the split but for page 100.
-    fn split_replacing_two() -> Vec<Vec<u8>> {
+    pub(crate) fn split_replacing_two() -> Vec<Vec<u8>> {
         let leaf = shape(&database(5), PAGE).0 & !0x0001;
         let image = image_of_the_root();
         let mut record = split(Split {
@@ -3164,13 +3173,13 @@ pub(crate) mod tst {
     }
 
     /// The key of the node on `line` of the table's page.
-    fn key_of(line: usize) -> Vec<u8> {
+    pub(crate) fn key_of(line: usize) -> Vec<u8> {
         let db = database(5);
         let page = super::load(&db, PAGE).unwrap();
         super::node_key(&page, page.line(line).unwrap()).unwrap()
     }
 
-    fn split_record() -> Vec<u8> {
+    pub(crate) fn split_record() -> Vec<u8> {
         let mut split = vec![0u8; 102];
         split[0] = 27;
         split[3] = DBID;
@@ -3178,7 +3187,7 @@ pub(crate) mod tst {
     }
 
     /// `record` marked as an operation on a tree's space bookkeeping.
-    fn space(mut record: Vec<u8>) -> Vec<u8> {
+    pub(crate) fn space(mut record: Vec<u8>) -> Vec<u8> {
         record[31] |= 0x08;
         record
     }
@@ -3336,7 +3345,7 @@ pub(crate) mod tst {
         );
     }
 
-    fn split_free(page: u32) -> Vec<u8> {
+    pub(crate) fn split_free(page: u32) -> Vec<u8> {
         row(Rec {
             page,
             body: vec![0; 6],
@@ -3403,5 +3412,92 @@ pub(crate) mod tst {
         ];
         let (_, events) = run("takes-back", &records);
         assert_eq!(changes(&events)[2].takes_back, Some(ChangeKind::Inserted));
+    }
+
+    /// A table with a long value, and an insert into its long-value tree.
+    pub(crate) fn long_value_change() -> (EseDb, Vec<Vec<u8>>) {
+        let table = TableBuilder::new("T", &[(1, ColumnType::Long, "Id")])
+            .with_rows([Record::new().long(1, 1)])
+            .long_value(1, &[b"chunk"]);
+        let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+        bytes[24..52].copy_from_slice(&SIGNATURE);
+        bytes[296..300].copy_from_slice(&1u32.to_le_bytes());
+        bytes[300..304].copy_from_slice(&1u32.to_le_bytes());
+        let tree = EseDb::from_bytes(bytes.clone())
+            .unwrap()
+            .catalog()
+            .table("T")
+            .unwrap()
+            .lv_fdp_page
+            .unwrap();
+        let at = (tree as usize + 1) * PAGE_SIZE + 8;
+        bytes[at..at + 8].copy_from_slice(&5u64.to_le_bytes());
+        let lines = shape(&EseDb::from_bytes(bytes.clone()).unwrap(), tree)
+            .4
+            .len();
+        let (key, data) = ([0x7F, 0x7F], b"new chunk");
+        let mut body = words(&[key.len(), 0, data.len()]);
+        body.extend(key);
+        body.extend(data);
+        let mut record = row(Rec {
+            page: tree,
+            line: lines as u16,
+            body,
+            ..Rec::default()
+        });
+        record[36..40].copy_from_slice(&tree.to_le_bytes());
+        (
+            EseDb::from_bytes(bytes).unwrap(),
+            vec![begin(), record, commit()],
+        )
+    }
+
+    /// Logs that add the column `Extra` to `T` and then insert a row holding 42 in it.
+    pub(crate) fn added_column() -> (EseDb, Vec<Vec<u8>>) {
+        let db = database_with(5, |bytes| {
+            let at = (CATALOG_PAGE as usize + 1) * PAGE_SIZE + 8;
+            bytes[at..at + 8].copy_from_slice(&5u64.to_le_bytes());
+        });
+        let insert_at = |page: u32, tree: u32, line: u16, key: [u8; 2], data: Vec<u8>| {
+            let mut body = words(&[key.len(), 0, data.len()]);
+            body.extend(key);
+            body.extend(data);
+            let mut record = row(Rec {
+                page,
+                line,
+                body,
+                version: u32::from(line) + 10,
+                ..Rec::default()
+            });
+            record[36..40].copy_from_slice(&tree.to_le_bytes());
+            record
+        };
+        let column = Record::new()
+            .long(1, FIRST_TABLE_ID as i32)
+            .short(2, 2)
+            .long(3, 2)
+            .long(4, 4)
+            .variable(128, b"Extra".to_vec())
+            .encode(&msys_objects_columns())
+            .unwrap();
+        let lines = shape(&db, CATALOG_PAGE).4.len() as u16;
+        let mut columns = db.catalog().table("T").unwrap().columns.clone();
+        let mut extra = columns[0].clone();
+        extra.id = 2;
+        extra.name = "Extra".to_string();
+        columns.insert(1, extra);
+        let value = Record::new()
+            .long(1, 3)
+            .long(2, 42)
+            .variable(128, b"three".to_vec())
+            .encode(&columns)
+            .unwrap();
+        let records = vec![
+            begin(),
+            insert_at(CATALOG_PAGE, CATALOG_PAGE, lines, [0x7F, 0x7F], column),
+            insert_at(PAGE, PAGE, 2, [0x7F, 3], value),
+            commit(),
+        ];
+        (db, records)
     }
 }

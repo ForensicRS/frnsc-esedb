@@ -1,4 +1,5 @@
-//! `cargo +nightly fuzz run ese_log_replay`: hostile row records applied to a hostile page. The
+//! `cargo +nightly fuzz run ese_log_replay`: hostile row records applied to a hostile page, and
+//! the same bytes read as a row for the history. The
 //! first 4 KiB are the page, then each record follows its two-byte length. No input may panic,
 //! hang or allocate without bound.
 //!
@@ -6,7 +7,9 @@
 #![no_main]
 
 use frnsc_esedb::ese::header::Header;
+use frnsc_esedb::EseDb;
 use frnsc_esedb::ese::log::replay::fuzz;
+use frnsc_esedb::ese::log::replay::history::fuzz_version;
 use frnsc_esedb::ese::column::ColumnType;
 use frnsc_esedb::fixtures::{EseDbBuilder, Record, TableBuilder};
 use libfuzzer_sys::fuzz_target;
@@ -22,4 +25,21 @@ fuzz_target!(|data: &[u8]| {
         Header::from_buff(&file).ok()
     });
     fuzz(data, header.as_ref().expect("fixture header"));
+
+    static DB: OnceLock<Option<EseDb>> = OnceLock::new();
+    let db = DB.get_or_init(|| {
+        let table = TableBuilder::new(
+            "T",
+            &[
+                (1, ColumnType::Long, "Id"),
+                (128, ColumnType::Text, "Name"),
+                (256, ColumnType::LongText, "Text"),
+                (257, ColumnType::Binary, "Bytes"),
+            ],
+        );
+        let file = EseDbBuilder::new().with_table(table).build().expect("fixture");
+        EseDb::from_bytes(file).ok()
+    });
+    let large = data.first().is_some_and(|b| b & 1 != 0);
+    fuzz_version(db.as_ref().expect("fixture database"), data, large);
 });
