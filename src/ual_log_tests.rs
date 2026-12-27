@@ -142,6 +142,44 @@ fn a_yearly_copy_of_current_gets_none_of_its_changes() {
     );
 }
 
+/// A row of 30 inserted and deleted again, both before what the file holds.
+#[test]
+fn a_delete_of_a_row_the_logs_inserted_is_a_record_with_its_values() {
+    let columns = EseDb::from_bytes(clients().build().unwrap())
+        .unwrap()
+        .catalog()
+        .table("CLIENTS")
+        .unwrap()
+        .columns
+        .clone();
+    let (key, data) = (
+        [0x7F, 30],
+        Row_::new().long(1, 30).encode(&columns).unwrap(),
+    );
+    let mut body = words(&[key.len(), 0, data.len()]);
+    body.extend_from_slice(&key);
+    body.extend(data);
+    let insert = row(Rec {
+        before: 1,
+        after: 2,
+        line: 2,
+        body,
+        ..Rec::default()
+    });
+    let records = [
+        begin(),
+        insert,
+        commit(),
+        begin(),
+        versioned(32, 2, 2, 4),
+        commit(),
+    ];
+    let (rows, errors) = parse("gone", &records);
+    assert!(rows.contains(&record("Current.mdb", 30, true)), "{rows:?}");
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 #[test]
 fn a_delete_the_file_already_held_is_counted() {
     let records = [begin(), versioned(32, 0, 2, 3), commit()];

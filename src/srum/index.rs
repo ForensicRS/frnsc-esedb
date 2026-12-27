@@ -1,13 +1,13 @@
 use crate::{Row, RowIter};
 use forensic_rs::traits::db::IncompleteScan;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
 // AppEntry — what an app ID resolves to
 // ---------------------------------------------------------------------------
 
 /// A resolved app identity from SruDbIdMapTable.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEntry {
     /// Full kernel device path, e.g. `\Device\HarddiskVolume2\Windows\System32\foo.exe`.
     /// Use [`crate::srum::volume::VolumeMap`] to convert to a drive-letter path.
@@ -107,6 +107,9 @@ pub struct SrumIdIndex {
     /// Canonical Windows SID string, e.g. `"S-1-5-5-0-174464526"`.
     pub user: HashMap<i64, String>,
     incomplete: Option<IncompleteScan>,
+    /// Ids the logs give two meanings: named by neither.
+    two_apps: HashSet<i64>,
+    two_users: HashSet<i64>,
 }
 
 impl SrumIdIndex {
@@ -149,6 +152,37 @@ impl SrumIdIndex {
             IdType::Unknown(_) => {} // forward-compat: ignore gracefully
         }
         true
+    }
+
+    /// [`add`](Self::add) for a row the logs hold, which may be an earlier meaning of an id: an id
+    /// given two is named by neither from then on. Without `room`, no id is added.
+    pub(crate) fn add_logged(&mut self, row: &Row, room: bool) {
+        let mut one = SrumIdIndex::default();
+        one.add(row);
+        for (id, app) in one.app {
+            match self.app.get(&id) {
+                Some(have) if *have != app => {
+                    self.app.remove(&id);
+                    self.two_apps.insert(id);
+                }
+                None if room && !self.two_apps.contains(&id) => {
+                    self.app.insert(id, app);
+                }
+                _ => {}
+            }
+        }
+        for (id, user) in one.user {
+            match self.user.get(&id) {
+                Some(have) if *have != user => {
+                    self.user.remove(&id);
+                    self.two_users.insert(id);
+                }
+                None if room && !self.two_users.contains(&id) => {
+                    self.user.insert(id, user);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// What loading lost: ids that resolve to nothing may be among it.

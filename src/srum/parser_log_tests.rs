@@ -3,8 +3,10 @@
 use super::tests::{SRU_DIR, run, sources};
 use super::*;
 use crate::ese::column::ColumnType;
+use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
 use crate::ese::log::replay::tst::*;
+use crate::ese::log::stream::RecordStream;
 use crate::fixtures::srum::{APP_ID_PATH, ID_MAP_TABLE, USER_ID_A, id_map_table};
 use crate::fixtures::{EseDbBuilder, FIRST_TABLE_ID, PAGE_SIZE, Record, TableBuilder};
 use crate::srum::tables::network_usage::TABLE_GUID as NETWORK;
@@ -62,6 +64,75 @@ fn database(log_signature: [u8; 28], clean: bool) -> Vec<u8> {
     bytes
 }
 
+/// The record of a clean stop.
+fn mark() -> Vec<u8> {
+    vec![23]
+}
+
+/// Writes `at` into the header of `file` as where the database was last detached.
+fn closed_at(file: &mut [u8], at: Lgpos) {
+    let raw = |p: Lgpos| {
+        (u64::from(p.byte) | u64::from(p.sector) << 16 | u64::from(p.generation) << 32)
+            .to_le_bytes()
+    };
+    let probe = Lgpos {
+        generation: 7,
+        sector: 6,
+        byte: 5,
+    };
+    let field = (64..600)
+        .find(|&i| {
+            let mut tried = file.to_vec();
+            tried[i..i + 8].copy_from_slice(&raw(probe));
+            EseDb::from_bytes(tried).is_ok_and(|db| db.header().detach_position == probe)
+        })
+        .unwrap();
+    file[field..field + 8].copy_from_slice(&raw(at));
+}
+
+/// An insert into the id map saying the app id of the rows is another program.
+fn insert_app(line: u16, before: u64) -> Vec<u8> {
+    let db = EseDb::from_bytes(builder().build().unwrap()).unwrap();
+    let def = db.catalog().table(ID_MAP_TABLE).unwrap();
+    let blob: Vec<u8> = "other.exe\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let data = Record::new()
+        .long(1, 0)
+        .long(2, APP_ID_PATH)
+        .tagged_with_flags(256, 1, blob)
+        .encode(&def.columns)
+        .unwrap();
+    let key = [0x7F, 9];
+    let mut body = words(&[key.len(), 0, data.len()]);
+    body.extend_from_slice(&key);
+    body.extend(data);
+    let mut record = row(Rec {
+        before,
+        after: before + 1,
+        line,
+        body,
+        ..Rec::default()
+    });
+    record[4..8].copy_from_slice(&def.fdp_page.to_le_bytes());
+    record[36..40].copy_from_slice(&def.fdp_page.to_le_bytes());
+    record[40..44].copy_from_slice(&(FIRST_TABLE_ID + 1).to_le_bytes());
+    record
+}
+
+/// Row 3 inserted and deleted again, both before what the file holds.
+fn come_and_gone() -> Vec<Vec<u8>> {
+    vec![
+        begin(),
+        insert_network(2, 1, 3),
+        commit(),
+        begin(),
+        delete(NETWORK, 2, 2, 4),
+        commit(),
+    ]
+}
+
 fn insert_network(line: u16, before: u64, id: i32) -> Vec<u8> {
     let columns = EseDb::from_bytes(builder().build().unwrap())
         .unwrap()
@@ -117,10 +188,19 @@ fn parse_with(
     let dir = std::env::temp_dir().join(format!("esedb-srum-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("SRU00001.log"), &log).unwrap();
-    let signature = EseLogSet::discover(&dir).unwrap()[0].log_signature;
+    let set = EseLogSet::discover(&dir).unwrap().remove(0);
+    let signature = set.log_signature;
+    let mut file = database(signature, clean);
+    // A database shut down cleanly says in its header where the logs mark it.
+    let marked = RecordStream::new(vec![set.open_log(1).unwrap()])
+        .map(Result::unwrap)
+        .find(|r| r.bytes.first() == Some(&23));
+    if let Some(mark) = marked.filter(|_| clean) {
+        closed_at(&mut file, mark.at);
+    }
     let _ = std::fs::remove_dir_all(&dir);
     let mut fs = InMemoryVirtualFileSystem::new()
-        .with_file(format!("{SRU_DIR}/SRUDB.dat"), database(signature, clean))
+        .with_file(format!("{SRU_DIR}/SRUDB.dat"), file)
         .with_file(format!("{SRU_DIR}/SRU00001.log"), log);
     for (name, bytes) in others {
         fs = fs.with_file(format!("{SRU_DIR}/{name}"), bytes.to_vec());
@@ -228,14 +308,56 @@ fn a_refused_replay_gives_the_files_rows_and_says_why() {
 }
 
 #[test]
-fn the_logs_of_a_clean_database_change_no_record() {
+fn the_rows_of_a_clean_database_are_the_files() {
     let (records, errors) = parse(
         "clean",
         &[begin(), delete(NETWORK, 0, 5, 3), commit()],
         true,
     );
     assert_eq!(rows(&records), [(1, false), (2, false)]);
+    // Nothing earlier in the logs says what the deleted row held.
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("1 deleted row"), "{errors:?}");
+}
+
+#[test]
+fn a_clean_database_gives_the_deletes_its_logs_hold_values_for() {
+    let mut records = come_and_gone();
+    records.push(mark());
+    let (records, errors) = parse("clean-gone", &records, true);
+    assert_eq!(rows(&records), [(1, false), (2, false), (3, true)]);
+    let gone = &records[2];
+    let from = gone.field_as_str("ese.log.values_from").unwrap();
+    assert!(from.starts_with("1:"), "{from}");
+    assert!(gone.field("srum.app.identity").is_some());
+    assert!(gone.field("ese.log.before_attach").is_none());
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_clean_database_the_logs_are_not_shown_to_end_at_says_why_there_is_no_record() {
+    let (records, errors) = parse("clean-unclosed", &come_and_gone(), true);
+    assert_eq!(rows(&records), [(1, false), (2, false)]);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("1 deleted row(s) have values")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_id_the_logs_map_twice_is_not_named() {
+    let records = [
+        begin(),
+        insert_app(4, 1),
+        delete(NETWORK, 0, 5, 3),
+        commit(),
+    ];
+    let (records, _) = parse("twice", &records, false);
+    assert_eq!(rows(&records), [(2, false), (1, true)]);
+    assert!(records[0].field("srum.app.identity").is_some());
+    assert!(records[1].field("srum.app.identity").is_none());
 }
 
 /// A later log that does not open is not taken for a log that was never there.

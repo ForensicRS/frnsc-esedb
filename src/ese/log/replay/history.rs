@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::memory::Learned;
 use super::{
     Change, ChangeKind, Event, Options, Outcome, Replay, ReplayError, Report, Transaction,
     read_through,
@@ -152,9 +153,9 @@ pub(crate) struct Followed {
     /// The changes a rollback inside a transaction took back, by the versions they made.
     taken_back: HashSet<(Transaction, u32)>,
     options: Options,
-    /// Set when the logs older than recovery needs are read too and values remembered: the
-    /// pages the memory is wrong about.
-    remembered: Option<HashSet<u32>>,
+    /// Set when the logs older than recovery needs are read too and values remembered: what
+    /// the first reading says of the database.
+    remembered: Option<Learned>,
 }
 
 /// Replays `set` over `db`. [`LogRead::changes`] then gives the changes the logs hold, which
@@ -164,21 +165,15 @@ pub fn read_logs(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
     let mut nothing = |_: Event| {};
     let mut memory = Replay::memory(db, options, &mut nothing, HashSet::new());
     memory.run(set, 0, u32::MAX, 0, None);
-    let (distrusted, partial) = memory.learned();
-    let mut read = follow(db, set, options, true);
-    read.distrusted_pages = distrusted.len() as u64;
-    read.values_partial = partial;
-    read.followed.remembered = Some(distrusted);
+    let learned = memory.learned();
+    let mut read = follow(db, set, options);
+    read.distrusted_pages = learned.wrong.len() as u64;
+    read.values_partial = learned.partial;
+    read.followed.remembered = Some(learned);
     read
 }
 
-/// [`read_logs`] from the first log recovery needs, with no memory of earlier records: what the
-/// parsers read.
-pub(crate) fn read_required(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
-    follow(db, set, options, false)
-}
-
-fn follow(db: &EseDb, set: &EseLogSet, options: Options, older: bool) -> LogRead {
+fn follow(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
     let mut outcomes: HashMap<Transaction, Outcome> = HashMap::new();
     let mut taken_back: HashSet<(Transaction, u32)> = HashSet::new();
     let mut stopped_at = Vec::new();
@@ -200,7 +195,7 @@ fn follow(db: &EseDb, set: &EseLogSet, options: Options, older: bool) -> LogRead
             _ => {}
         }
     };
-    let replayed = read_through(db, set, options, &mut listen, None, older);
+    let replayed = read_through(db, set, options, &mut listen, None, true);
     LogRead {
         replayed,
         stopped_at,
@@ -233,6 +228,26 @@ impl LogRead {
 }
 
 impl Followed {
+    /// Whether the delete `entry` may be a record of its own, not only part of the history:
+    /// it happened, to a database these logs are shown to have left as it is. `clean` is a
+    /// database that needed no log, so nothing but the logs says they are about this file.
+    pub(crate) fn recordable(&self, clean: bool, entry: &Entry<'_>) -> bool {
+        if !matches!(entry.fate, Fate::Committed | Fate::NoTransaction) {
+            return false;
+        }
+        let Some(value) = entry.before.as_ref() else {
+            return false;
+        };
+        let learned = self.remembered.as_ref();
+        // Nothing unseen between the change and the database as it is now.
+        let continuous =
+            !entry.change.before_attach || learned.is_some_and(|l| entry.change.at > l.broken);
+        let wrong = learned.is_some_and(|l| !l.wrong.is_empty());
+        continuous
+            && !(wrong && (clean || value.from.is_some()))
+            && (!clean || learned.is_some_and(|l| l.closed))
+    }
+
     /// [`LogRead::changes`] for a caller that holds the recovered database itself.
     pub(crate) fn changes(
         &self,
@@ -252,7 +267,7 @@ impl Followed {
         let mut memory = self
             .remembered
             .as_ref()
-            .map(|wrong| Replay::memory(db, options, &mut nothing, wrong.clone()));
+            .map(|learned| Replay::memory(db, options, &mut nothing, learned.wrong.clone()));
         let older = memory.is_some();
         // The same reading again gives the same events; what it returns is already held.
         let mut listen = |event| {
@@ -388,7 +403,9 @@ pub fn fuzz_version(db: &EseDb, data: &[u8], large: bool) {
 #[cfg(test)]
 mod tst {
     use super::*;
+    use crate::ese::log::replay::adversarial::{attach_naming, mark};
     use crate::ese::log::replay::tst::*;
+    use crate::ese::log::stream::RecordStream;
 
     /// What an entry says, by the names of its rows.
     #[derive(Debug, PartialEq, Eq)]
@@ -885,5 +902,159 @@ mod tst {
         logs.extend(files_from(2, &[macro_mark(13, 6), commit()]));
         let told = fates("aborted", logs, &requiring(2, 2));
         assert_eq!(told, [Fate::Unknown]);
+    }
+
+    /// The position of the first ShutDownMark of `logs`.
+    fn marked(logs: &[Vec<u8>]) -> Lgpos {
+        let dir = std::env::temp_dir().join(format!("esedb-marked-{}", std::process::id()));
+        let dir = dir.join(format!("{:?}", std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in (1u32..).zip(logs) {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let logs = set
+            .generations()
+            .iter()
+            .map(|&g| set.open_log(g).unwrap())
+            .collect();
+        let at = RecordStream::new(logs)
+            .map(Result::unwrap)
+            .find(|record| record.bytes.first() == Some(&23))
+            .map(|record| record.at);
+        let _ = std::fs::remove_dir_all(&dir);
+        at.unwrap()
+    }
+
+    /// A database whose header says it was attached and detached at these, requiring the
+    /// generation `need`, or none for zero.
+    fn closed(attached: Lgpos, detached: Lgpos, need: u32) -> EseDb {
+        let raw = |p: Lgpos| {
+            u64::from(p.byte) | u64::from(p.sector) << 16 | u64::from(p.generation) << 32
+        };
+        let probe = Lgpos {
+            generation: 7,
+            sector: 6,
+            byte: 5,
+        };
+        let offset = |field: fn(&EseDb) -> Lgpos| {
+            (64..600)
+                .find(|&at| {
+                    let db = database_with(5, |b| {
+                        b[at..at + 8].copy_from_slice(&raw(probe).to_le_bytes())
+                    });
+                    field(&db) == probe
+                })
+                .unwrap()
+        };
+        let attach = offset(|db| db.header().attach_position);
+        let detach = offset(|db| db.header().detach_position);
+        database_with(5, |bytes| {
+            bytes[296..300].copy_from_slice(&need.to_le_bytes());
+            bytes[300..304].copy_from_slice(&need.to_le_bytes());
+            bytes[attach..attach + 8].copy_from_slice(&raw(attached).to_le_bytes());
+            bytes[detach..detach + 8].copy_from_slice(&raw(detached).to_le_bytes());
+        })
+    }
+
+    /// Whether each delete in `logs` may be a record, with `wrong` pages added to the reading.
+    fn recordable(name: &str, logs: Vec<Vec<u8>>, db: &EseDb, wrong: &[u32]) -> Vec<bool> {
+        let dir = std::env::temp_dir().join(format!("esedb-record-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in (1u32..).zip(logs) {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let mut read = read_logs(db, &set, Options { max_bytes: 1 << 20 });
+        if let Some(learned) = read.followed.remembered.as_mut() {
+            learned.wrong.extend(wrong);
+        }
+        let clean = !db.header().requires_log_replay();
+        let mut told = Vec::new();
+        read.changes(db, &set, &mut |e| {
+            if e.change.kind == DELETED {
+                told.push(read.followed.recordable(clean, &e));
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        told
+    }
+
+    /// The rows of [`three_then_gone`], a clean stop, then `rest`; and where the stop is.
+    fn stopped(rest: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Lgpos) {
+        let mut records = three_then_gone();
+        records.push(mark());
+        records.extend(rest);
+        let logs = files(&records, 8);
+        let at = marked(&logs);
+        (logs, at)
+    }
+
+    #[test]
+    fn a_clean_database_closed_where_its_logs_mark_gives_its_deletes() {
+        let (logs, at) = stopped(Vec::new());
+        let db = closed(Lgpos::default(), at, 0);
+        assert_eq!(recordable("closed", logs, &db, &[]), [true]);
+    }
+
+    #[test]
+    fn a_clean_database_whose_logs_go_on_gives_no_record() {
+        let (_, at) = stopped(Vec::new());
+        let (logs, _) = stopped(vec![attach_naming(at)]);
+        let db = closed(Lgpos::default(), at, 0);
+        assert_eq!(recordable("goes-on", logs, &db, &[]), [false]);
+    }
+
+    #[test]
+    fn a_clean_database_closed_elsewhere_gives_no_record() {
+        let (logs, mut at) = stopped(Vec::new());
+        at.generation += 1;
+        let db = closed(Lgpos::default(), at, 0);
+        assert_eq!(recordable("elsewhere", logs, &db, &[]), [false]);
+    }
+
+    #[test]
+    fn a_distrusted_database_gives_no_remembered_value() {
+        let (logs, at) = stopped(Vec::new());
+        let db = closed(Lgpos::default(), at, 0);
+        assert_eq!(recordable("distrusted", logs, &db, &[99]), [false]);
+    }
+
+    #[test]
+    fn an_unfinished_delete_is_no_record() {
+        let records = [
+            begin(),
+            insert(2, 100, 3, "three"),
+            commit(),
+            begin(),
+            on_line(32, 2, 101),
+        ];
+        let logs = files(&records, 8);
+        assert_eq!(
+            recordable("unfinished", logs, &requiring(1, 1), &[]),
+            [false]
+        );
+    }
+
+    #[test]
+    fn a_delete_from_before_an_attach_is_a_record_only_when_the_attach_vouches() {
+        let (_, at) = stopped(Vec::new());
+        let later = Lgpos {
+            generation: 1,
+            sector: 30,
+            byte: 0,
+        };
+        // Every change is before the attachment the header names.
+        let dirty = |named: Lgpos, name: &str| {
+            let (logs, _) = stopped(vec![attach_naming(named)]);
+            recordable(name, logs, &closed(later, at, 1), &[])
+        };
+        assert_eq!(dirty(at, "vouched"), [true]);
+        let earlier = Lgpos {
+            generation: 1,
+            sector: 0,
+            byte: 3,
+        };
+        assert_eq!(dirty(earlier, "unvouched"), [false]);
     }
 }

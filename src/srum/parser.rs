@@ -24,7 +24,9 @@ use forensic_rs::prelude::*;
 use forensic_rs::traits::db::IncompleteScan;
 
 use crate::ese::db::EseDb;
-use crate::ese::log::replay::{self, Logged, lost_deletes, mark_deleted, recover, removed};
+use crate::ese::log::replay::{
+    self, Logged, held_deletes, lost_deletes, mark_record, recover, removed,
+};
 use crate::srum::SrumDatabase;
 use crate::srum::index::{AppEntry, SrumIdIndex};
 use crate::srum::timeline::{TableFlags, TimelineEvent, event_of};
@@ -353,22 +355,29 @@ fn deleted_rows(
     record: &Record<'_>,
     out: &mut dyn ParserOutput,
 ) -> bool {
-    // A row's ids may be deleted after it in the logs, so they are gathered first.
+    // A row's ids may be deleted or reused after it in the logs, so they are gathered first.
     let mut index = db.index.clone();
-    let (mut ids, mut with_values, mut without, mut unread) = (0usize, 0u64, 0u64, 0u64);
+    let (mut ids, mut with_values, mut without, mut unread, mut held) =
+        (0usize, 0u64, 0u64, 0u64, 0u64);
     logs.changes(db.database(), &mut |entry| {
-        let Some(table) = entry.change.table.as_deref().filter(|_| removed(&entry)) else {
+        let Some(table) = entry.change.table.as_deref() else {
             return;
         };
-        let row = entry.before.as_ref().and_then(|v| v.row.as_ref());
         if table.eq_ignore_ascii_case(ID_MAP_TABLE) {
-            if let Some(row) = row.filter(|_| ids < DELETED_IDS) {
+            let versions = [&entry.before, &entry.after, &entry.overwritten];
+            for row in versions
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.row.as_ref())
+            {
+                index.add_logged(row, ids < DELETED_IDS);
                 ids += 1;
-                index.add(row);
             }
-        } else if is_read(table) {
+        } else if removed(&entry) && is_read(table) {
+            let row = entry.before.as_ref().and_then(|v| v.row.as_ref());
             match row.and_then(|row| event_of(table, row)) {
-                Some(_) => with_values += 1,
+                Some(_) if logs.is_record(&entry) => with_values += 1,
+                Some(_) => held += 1,
                 None if entry.before.is_some() => unread += 1,
                 None => without += 1,
             }
@@ -377,7 +386,7 @@ fn deleted_rows(
     let mut stopped = false;
     if with_values > 0 {
         logs.changes(db.database(), &mut |entry| {
-            if stopped || !removed(&entry) {
+            if stopped || !removed(&entry) || !logs.is_record(&entry) {
                 return;
             }
             let Some(table) = entry.change.table.as_deref() else {
@@ -390,12 +399,16 @@ fn deleted_rows(
                 return;
             };
             let mut data = record.data(&index, Recovery::LogReplayed, event);
-            mark_deleted(&mut data, entry.change.at, &version.not_read);
+            mark_record(&mut data, &entry, version);
             stopped = out.emit(Ok(data)).is_stop();
         });
     }
     if without > 0 && !stopped {
         let e = lost_deletes("SRUM", record.path.as_str(), without);
+        stopped = out.emit(Err(e)).is_stop();
+    }
+    if held > 0 && !stopped {
+        let e = held_deletes("SRUM", record.path.as_str(), held);
         stopped = out.emit(Err(e)).is_stop();
     }
     if unread > 0 && !stopped {

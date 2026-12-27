@@ -5,7 +5,7 @@ use std::sync::Arc;
 use forensic_rs::err::ForensicResult;
 use forensic_rs::prelude::*;
 
-use super::history::{Entry, Fate, Followed, read_required};
+use super::history::{Entry, Fate, Followed, Version, read_logs};
 use super::{ChangeKind, Options, ReplayError};
 use crate::EseDb;
 use crate::ese::lgpos::Lgpos;
@@ -28,10 +28,13 @@ pub fn logs_beside(
         .find(|set| set.log_signature == db.header().log_signature.raw))
 }
 
-/// A dirty database read through its logs, for the parsers.
+/// A database read with its logs, for the parsers: a dirty one for its rows and deletes, a
+/// clean one for the deletes alone.
 pub(crate) struct Logged {
     pub set: EseLogSet,
     followed: Followed,
+    /// The database needed no log to be read.
+    clean: bool,
     /// The database as the file has it, when the rows are read from the recovered one.
     file: Option<EseDb>,
     /// Pages the replay changed, in order.
@@ -47,6 +50,12 @@ impl Logged {
     pub fn changes(&self, rows: &EseDb, visit: &mut dyn FnMut(Entry<'_>)) {
         let file = self.file.as_ref().unwrap_or(rows);
         self.followed.changes(rows, file, &self.set, visit);
+    }
+
+    /// Whether the row `entry` removed is a record, not only part of the history: see
+    /// [`Followed::recordable`].
+    pub fn is_record(&self, entry: &Entry<'_>) -> bool {
+        self.followed.recordable(self.clean, entry)
     }
 }
 
@@ -133,6 +142,32 @@ pub(crate) fn mark_deleted(data: &mut ForensicData, at: Lgpos, not_read: &[Strin
     data.set("ese.log.byte", u64::from(at.byte));
 }
 
+/// [`mark_deleted`] for the row version `entry` removed, saying where the values are from when
+/// the delete does not carry them, and that it is from an earlier attachment when it is.
+pub(crate) fn mark_record(data: &mut ForensicData, entry: &Entry<'_>, version: &Version) {
+    mark_deleted(data, entry.change.at, &version.not_read);
+    if let Some(from) = version.from {
+        let from = format!("{}:{}:{}", from.generation, from.sector, from.byte);
+        data.set("ese.log.values_from", from);
+    }
+    if entry.change.before_attach {
+        data.set("ese.log.before_attach", "true");
+    }
+}
+
+/// The note for the deleted rows of `path` whose values the logs hold but which are no record.
+pub(crate) fn held_deletes(artifact: &str, path: &str, count: u64) -> ForensicError {
+    ForensicError::missing_data(
+        "rows deleted in the logs",
+        format!(
+            "{artifact}: {path}: {count} deleted row(s) have values in the logs but are not \
+             records, because the logs are not shown to have left this database as it is; they \
+             are in the log history"
+        )
+        .into(),
+    )
+}
+
 /// The note for the deletes of `path` the logs give no values for.
 pub(crate) fn lost_deletes(artifact: &str, path: &str, count: u64) -> ForensicError {
     ForensicError::missing_data(
@@ -159,7 +194,7 @@ pub(crate) fn unreadable_deletes(artifact: &str, path: &str, count: u64) -> Fore
 }
 
 /// The database to read rows from: `file` as its logs leave it when it needs them and they are
-/// beside it, and `file` otherwise.
+/// beside it, and `file` otherwise. Logs beside a clean database are read for their deletes.
 pub(crate) fn recover(
     file: EseDb,
     fs: &Arc<dyn FileSystem>,
@@ -169,24 +204,29 @@ pub(crate) fn recover(
         Some(name) => file.with_file_name(name),
         None => file,
     };
-    if !file.header().requires_log_replay() {
-        return (file, Ok(None));
-    }
+    let clean = !file.header().requires_log_replay();
     let set = match logs_beside(&file, fs, path) {
         Ok(Some(set)) => set,
         Ok(None) => return (file, Ok(None)),
         Err(e) => return (file, Err(e)),
     };
-    let read = read_required(&file, &set, Options::default());
+    let read = read_logs(&file, &set, Options::default());
     let mut logged = Logged {
         set,
         followed: read.followed,
+        clean,
         file: None,
         changed: Vec::new(),
         refused: None,
         stopped_at: read.stopped_at,
     };
     match read.replayed {
+        // A clean database's rows are the file's, and logs that are not its own say nothing.
+        Ok((_, report)) if clean => {
+            logged.stopped_at.extend(report.cut_off);
+            (file, Ok(Some(logged)))
+        }
+        Err(_) if clean => (file, Ok(None)),
         Ok((recovered, report)) => {
             logged.changed = report.pages_changed;
             logged.stopped_at.extend(report.cut_off);

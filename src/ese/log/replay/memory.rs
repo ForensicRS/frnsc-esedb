@@ -41,6 +41,24 @@ pub(super) struct Memory {
     attached: Option<u8>,
     /// Where the engine last stopped cleanly with the database attached, until an attach.
     stopped: Option<Lgpos>,
+    /// The last place the database may have changed out of sight: an attach or detach nothing
+    /// vouched for, or a gap in the logs.
+    broken: Lgpos,
+    /// The file was last closed at a place these logs mark, and nothing touched it after.
+    closed: bool,
+}
+
+/// What a first reading of all the logs says of a database.
+#[derive(Default)]
+pub(super) struct Learned {
+    /// Pages where what the logs say the lines held disagrees with the file.
+    pub wrong: HashSet<u32>,
+    /// The budget made the memory forget pages.
+    pub partial: bool,
+    /// See [`Memory::broken`].
+    pub broken: Lgpos,
+    /// See [`Memory::closed`].
+    pub closed: bool,
 }
 
 /// Where a log record starts in a sector of its own, past the segment header.
@@ -78,9 +96,21 @@ impl<'a, 'e> Replay<'a, 'e> {
     }
 
     /// The pages it was wrong about, and whether the budget made it forget any.
-    pub(super) fn learned(self) -> (HashSet<u32>, bool) {
-        self.memory
-            .map_or_else(Default::default, |m| (m.distrusted, m.partial))
+    pub(super) fn learned(self) -> Learned {
+        self.memory.map_or_else(Default::default, |m| Learned {
+            wrong: m.distrusted,
+            partial: m.partial,
+            broken: m.broken,
+            closed: m.closed,
+        })
+    }
+
+    /// The logs have a gap before `at`.
+    pub(super) fn broke(&mut self, at: Lgpos) {
+        if let Some(memory) = self.memory.as_mut() {
+            memory.broken = memory.broken.max(at);
+            memory.closed = false;
+        }
     }
 
     /// Takes one record, giving what it found if it is a delete or a change of a line.
@@ -88,6 +118,18 @@ impl<'a, 'e> Replay<'a, 'e> {
         // Attaching and detaching: what was learned of the database ends there, unless it is
         // shown that nothing touched it in between.
         let ours = bytes.get(3).copied() == current;
+        let detached = self.db.header().detach_position;
+        if let Some(memory) = self.memory.as_mut() {
+            match bytes.first() {
+                // DetachDB or ShutDownMark where the file says it was last closed.
+                Some(16 | 23) if at == detached => memory.closed = true,
+                // An attach, or a change to a page, of the database after that.
+                Some(14 | 15 | 29..=39 | 48 | 62 | 63 | 93 | 95) if current.is_some() && ours => {
+                    memory.closed = false;
+                }
+                _ => {}
+            }
+        }
         match (bytes.first(), self.memory.as_mut()) {
             // ShutDownMark: the engine stopped cleanly.
             (Some(23), Some(memory)) if current.is_some() => memory.stopped = Some(at),
@@ -98,6 +140,7 @@ impl<'a, 'e> Replay<'a, 'e> {
                 self.forget_transactions();
                 if !(same && stopped.is_some_and(|stopped| names(bytes, stopped))) {
                     self.forget_pages();
+                    self.broke(at);
                 }
             }
             _ => {}
@@ -389,7 +432,7 @@ mod tst {
         memory.ensure(PAGE, 2, 5, 9);
         memory.counted(PAGE);
         memory.check(PAGE);
-        assert_eq!(memory.learned().0, HashSet::from([PAGE]));
+        assert_eq!(memory.learned().wrong, HashSet::from([PAGE]));
     }
 
     #[test]

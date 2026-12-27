@@ -25,7 +25,7 @@ use forensic_rs::{dictionary, prelude::*};
 
 use crate::ese::db::{EseDb, Row};
 use crate::ese::log::replay::{
-    Logged, lost_deletes, mark_deleted, problems as log_problems, recover, removed,
+    Logged, held_deletes, lost_deletes, mark_record, problems as log_problems, recover, removed,
     unreadable_deletes,
 };
 
@@ -345,7 +345,7 @@ fn database_records(
     let Some(logs) = logs.filter(|l| l.refused.is_none()) else {
         return false;
     };
-    let (mut stopped, mut without, mut unread) = (false, 0u64, 0u64);
+    let (mut stopped, mut without, mut unread, mut held) = (false, 0u64, 0u64, 0u64);
     logs.changes(db, &mut |entry| {
         let Some(name) = entry.change.table.as_deref().filter(|_| removed(&entry)) else {
             return;
@@ -361,16 +361,25 @@ fn database_records(
             unread += 1;
             return;
         };
+        if !logs.is_record(&entry) {
+            held += 1;
+            return;
+        }
         if !stopped {
             let mut data = context.record(mint(Recovery::LogReplayed), table);
             fill(context, &mut data, row);
-            mark_deleted(&mut data, entry.change.at, &version.not_read);
+            mark_record(&mut data, &entry, version);
             stopped = out.emit(Ok(data)).is_stop();
         }
     });
     if without > 0 && !stopped {
         stopped = out
             .emit(Err(lost_deletes("UAL", context.path, without)))
+            .is_stop();
+    }
+    if held > 0 && !stopped {
+        stopped = out
+            .emit(Err(held_deletes("UAL", context.path, held)))
             .is_stop();
     }
     if unread > 0 && !stopped {

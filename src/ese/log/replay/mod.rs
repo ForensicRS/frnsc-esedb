@@ -30,7 +30,7 @@ use super::{EseLogSet, LogFile};
 mod adversarial;
 mod beside;
 pub(crate) use beside::{
-    Logged, lost_deletes, mark_deleted, problems, recover, removed, unreadable_deletes,
+    Logged, held_deletes, lost_deletes, mark_record, problems, recover, removed, unreadable_deletes,
 };
 pub mod history;
 
@@ -911,6 +911,10 @@ impl<'a, 'e> Replay<'a, 'e> {
                 Ok(later) if !later.is_empty() => {
                     // What attached or detached in the gap, the next log's header says.
                     current = attached_in(later.first());
+                    if let Some(memory) = memory.as_deref_mut() {
+                        memory.broke(error.at);
+                    }
+                    self.broke(error.at);
                     logs = later;
                 }
                 _ => break,

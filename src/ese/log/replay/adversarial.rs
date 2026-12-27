@@ -245,12 +245,12 @@ fn the_budget_counts_the_lines_a_page_holds() {
 }
 
 /// ShutDownMark.
-fn mark() -> Vec<u8> {
+pub(super) fn mark() -> Vec<u8> {
     vec![23]
 }
 
 /// AttachDB of the database, saying it was last left consistent at `consistent`.
-fn attach_naming(consistent: Lgpos) -> Vec<u8> {
+pub(super) fn attach_naming(consistent: Lgpos) -> Vec<u8> {
     let mut r = vec![0u8; 60];
     r[0] = 15;
     r[3] = DBID;
