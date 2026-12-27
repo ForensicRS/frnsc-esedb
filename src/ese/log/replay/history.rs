@@ -156,6 +156,8 @@ pub(crate) struct Followed {
     /// Set when the logs older than recovery needs are read too and values remembered: what
     /// the first reading says of the database.
     remembered: Option<Learned>,
+    /// Nothing is replayed onto this database, so only the logs say they are about this file.
+    lists_only: bool,
 }
 
 /// Replays `set` over `db`. [`LogRead::changes`] then gives the changes the logs hold, which
@@ -206,6 +208,7 @@ fn follow(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
             taken_back,
             options,
             remembered: None,
+            lists_only: db.header().max_required_generation == 0,
         },
     }
 }
@@ -229,9 +232,9 @@ impl LogRead {
 
 impl Followed {
     /// Whether the delete `entry` may be a record of its own, not only part of the history:
-    /// it happened, to a database these logs are shown to have left as it is. `clean` is a
-    /// database that needed no log, so nothing but the logs says they are about this file.
-    pub(crate) fn recordable(&self, clean: bool, entry: &Entry<'_>) -> bool {
+    /// it happened, to a database these logs are shown to have left as it is. Where nothing is
+    /// replayed onto the database, they must also mark where its header says it was closed.
+    pub(crate) fn recordable(&self, entry: &Entry<'_>) -> bool {
         if !matches!(entry.fate, Fate::Committed | Fate::NoTransaction) {
             return false;
         }
@@ -241,11 +244,11 @@ impl Followed {
         let learned = self.remembered.as_ref();
         // Nothing unseen between the change and the database as it is now.
         let continuous =
-            !entry.change.before_attach || learned.is_some_and(|l| entry.change.at > l.broken);
+            learned.map_or(!entry.change.before_attach, |l| entry.change.at > l.broken);
         let wrong = learned.is_some_and(|l| !l.wrong.is_empty());
         continuous
-            && !(wrong && (clean || value.from.is_some()))
-            && (!clean || learned.is_some_and(|l| l.closed))
+            && !(wrong && (self.lists_only || value.from.is_some()))
+            && (!self.lists_only || learned.is_some_and(|l| l.closed))
     }
 
     /// [`LogRead::changes`] for a caller that holds the recovered database itself.
@@ -959,9 +962,19 @@ mod tst {
 
     /// Whether each delete in `logs` may be a record, with `wrong` pages added to the reading.
     fn recordable(name: &str, logs: Vec<Vec<u8>>, db: &EseDb, wrong: &[u32]) -> Vec<bool> {
+        recordable_at(name, (1u32..).zip(logs).collect(), db, wrong)
+    }
+
+    /// [`recordable`] for logs of these generations.
+    fn recordable_at(
+        name: &str,
+        logs: Vec<(u32, Vec<u8>)>,
+        db: &EseDb,
+        wrong: &[u32],
+    ) -> Vec<bool> {
         let dir = std::env::temp_dir().join(format!("esedb-record-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (generation, bytes) in (1u32..).zip(logs) {
+        for (generation, bytes) in logs {
             std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
         }
         let set = EseLogSet::discover(&dir).unwrap().remove(0);
@@ -969,11 +982,10 @@ mod tst {
         if let Some(learned) = read.followed.remembered.as_mut() {
             learned.wrong.extend(wrong);
         }
-        let clean = !db.header().requires_log_replay();
         let mut told = Vec::new();
         read.changes(db, &set, &mut |e| {
             if e.change.kind == DELETED {
-                told.push(read.followed.recordable(clean, &e));
+                told.push(read.followed.recordable(&e));
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
@@ -1056,5 +1068,54 @@ mod tst {
             byte: 3,
         };
         assert_eq!(dirty(earlier, "unvouched"), [false]);
+    }
+
+    #[test]
+    fn a_gap_after_a_delete_keeps_it_out_of_a_clean_databases_records() {
+        // Generation 2 is missing, and the mark the header names is past it.
+        let at = Lgpos {
+            generation: 3,
+            ..marked(&files(&[mark()], 8))
+        };
+        let mut logs: Vec<(u32, Vec<u8>)> = (1..).zip(files(&three_then_gone(), 8)).collect();
+        logs.extend((3..).zip(files_from(3, &[mark()])));
+        let db = closed(Lgpos::default(), at, 0);
+        assert_eq!(recordable_at("gap", logs, &db, &[]), [false]);
+    }
+
+    #[test]
+    fn a_database_that_only_lists_must_be_shown_to_be_closed_there() {
+        // Not shut down cleanly, and requiring no log: nothing is replayed onto it.
+        let dirty = || {
+            database_with(5, |bytes| {
+                bytes[52..56].copy_from_slice(&2u32.to_le_bytes());
+                bytes[296..304].fill(0);
+            })
+        };
+        assert!(dirty().header().requires_log_replay());
+        let logs = files(&three_then_gone(), 8);
+        assert_eq!(recordable("listed", logs, &dirty(), &[]), [false]);
+    }
+
+    #[test]
+    fn a_database_closed_by_a_detach_gives_its_deletes() {
+        let mut detach = vec![0u8; 8];
+        detach[0] = 16;
+        detach[3] = DBID;
+        let mut records = three_then_gone();
+        records.push(detach);
+        let logs = files(&records, 8);
+        let dir = std::env::temp_dir().join(format!("esedb-detach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log00001.log"), &logs[0]).unwrap();
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let at = RecordStream::new(vec![set.open_log(1).unwrap()])
+            .map(Result::unwrap)
+            .find(|record| record.bytes.first() == Some(&16))
+            .unwrap()
+            .at;
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = closed(Lgpos::default(), at, 0);
+        assert_eq!(recordable("detached", logs, &db, &[]), [true]);
     }
 }

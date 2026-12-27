@@ -140,7 +140,10 @@ impl<'a, 'e> Replay<'a, 'e> {
                 self.forget_transactions();
                 if !(same && stopped.is_some_and(|stopped| names(bytes, stopped))) {
                     self.forget_pages();
-                    self.broke(at);
+                    // The detach the file was closed with is the end, not a break.
+                    if !(bytes.first() == Some(&16) && at == detached) {
+                        self.broke(at);
+                    }
                 }
             }
             _ => {}

@@ -24,6 +24,8 @@ use forensic_rs::prelude::*;
 use forensic_rs::traits::db::IncompleteScan;
 
 use crate::ese::db::EseDb;
+use crate::ese::log::replay::ChangeKind;
+use crate::ese::log::replay::history::{Entry, Fate, Version};
 use crate::ese::log::replay::{
     self, Logged, held_deletes, lost_deletes, mark_record, recover, removed,
 };
@@ -359,20 +361,17 @@ fn deleted_rows(
     let mut index = db.index.clone();
     let (mut ids, mut with_values, mut without, mut unread, mut held) =
         (0usize, 0u64, 0u64, 0u64, 0u64);
+    // Set once an entry of the map went that the logs do not say the meaning of: an id written
+    // after it may be that one again.
+    let mut unsaid = false;
     logs.changes(db.database(), &mut |entry| {
         let Some(table) = entry.change.table.as_deref() else {
             return;
         };
-        if table.eq_ignore_ascii_case(ID_MAP_TABLE) {
-            let versions = [&entry.before, &entry.after, &entry.overwritten];
-            for row in versions
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.row.as_ref())
-            {
-                index.add_logged(row, ids < DELETED_IDS);
-                ids += 1;
-            }
+        if table.eq_ignore_ascii_case(ID_MAP_TABLE) && !entry.change.long_value {
+            let room = ids < DELETED_IDS;
+            ids += 1;
+            name_ids(&mut index, &entry, room, &mut unsaid);
         } else if removed(&entry) && is_read(table) {
             let row = entry.before.as_ref().and_then(|v| v.row.as_ref());
             match row.and_then(|row| event_of(table, row)) {
@@ -416,6 +415,36 @@ fn deleted_rows(
         stopped = out.emit(Err(e)).is_stop();
     }
     stopped
+}
+
+/// Takes into `index` what a change of the id map says ids meant.
+fn name_ids(index: &mut SrumIdIndex, entry: &Entry<'_>, room: bool, unsaid: &mut bool) {
+    let said = |version: &Option<Version>| {
+        version
+            .as_ref()
+            .filter(|v| !v.not_read.iter().any(|column| column == "IdBlob"))
+            .and_then(|v| v.row.clone())
+    };
+    let (before, after) = (said(&entry.before), said(&entry.after));
+    let overwritten = said(&entry.overwritten);
+    // Whether the change took a meaning away, and the logs do not say which.
+    let lost = match entry.change.kind {
+        ChangeKind::Inserted => after.is_none() || (entry.change.reused && overwritten.is_none()),
+        _ => before.is_none(),
+    };
+    *unsaid |= lost;
+    // A mapping that was never committed may make an id doubtful, but never names it.
+    let names = matches!(entry.fate, Fate::Committed | Fate::NoTransaction);
+    for row in [&before, &overwritten].into_iter().flatten() {
+        index.add_logged(row, room && names);
+    }
+    if let Some(row) = &after {
+        if *unsaid && entry.change.kind != ChangeKind::Deleted {
+            index.forget_logged(row, room);
+        } else {
+            index.add_logged(row, room && names);
+        }
+    }
 }
 
 /// Whether the parser makes records of the table `table`.

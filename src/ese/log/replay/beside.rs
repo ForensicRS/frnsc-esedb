@@ -33,8 +33,6 @@ pub fn logs_beside(
 pub(crate) struct Logged {
     pub set: EseLogSet,
     followed: Followed,
-    /// The database needed no log to be read.
-    clean: bool,
     /// The database as the file has it, when the rows are read from the recovered one.
     file: Option<EseDb>,
     /// Pages the replay changed, in order.
@@ -55,7 +53,7 @@ impl Logged {
     /// Whether the row `entry` removed is a record, not only part of the history: see
     /// [`Followed::recordable`].
     pub fn is_record(&self, entry: &Entry<'_>) -> bool {
-        self.followed.recordable(self.clean, entry)
+        self.followed.recordable(entry)
     }
 }
 
@@ -173,9 +171,8 @@ pub(crate) fn lost_deletes(artifact: &str, path: &str, count: u64) -> ForensicEr
     ForensicError::missing_data(
         "rows deleted in the logs",
         format!(
-            "{artifact}: {path}: {count} deleted row(s) have no values in the logs, since the file \
-             already held the delete; those still flagged in the database are recovered with \
-             --recover-deleted"
+            "{artifact}: {path}: {count} deleted row(s) have no values in the logs; those still \
+             flagged in the database are recovered with --recover-deleted"
         )
         .into(),
     )
@@ -214,7 +211,6 @@ pub(crate) fn recover(
     let mut logged = Logged {
         set,
         followed: read.followed,
-        clean,
         file: None,
         changed: Vec::new(),
         refused: None,
@@ -226,7 +222,8 @@ pub(crate) fn recover(
             logged.stopped_at.extend(report.cut_off);
             (file, Ok(Some(logged)))
         }
-        Err(_) if clean => (file, Ok(None)),
+        // Logs that attach no such database, or a file of another name, are not its own.
+        Err(ReplayError::NotAttached | ReplayError::AttachedAs(_)) if clean => (file, Ok(None)),
         Ok((recovered, report)) => {
             logged.changed = report.pages_changed;
             logged.stopped_at.extend(report.cut_off);

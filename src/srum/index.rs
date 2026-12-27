@@ -185,6 +185,25 @@ impl SrumIdIndex {
         }
     }
 
+    /// Names `row`'s id no longer: it may have meant something else that the logs do not say.
+    /// Without `room`, no id is added later, so only the name is removed.
+    pub(crate) fn forget_logged(&mut self, row: &Row, room: bool) {
+        let mut one = SrumIdIndex::default();
+        one.add(row);
+        for id in one.app.into_keys() {
+            self.app.remove(&id);
+            if room {
+                self.two_apps.insert(id);
+            }
+        }
+        for id in one.user.into_keys() {
+            self.user.remove(&id);
+            if room {
+                self.two_users.insert(id);
+            }
+        }
+    }
+
     /// What loading lost: ids that resolve to nothing may be among it.
     pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
         self.incomplete

@@ -7,7 +7,7 @@ use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
 use crate::ese::log::replay::tst::*;
 use crate::ese::log::stream::RecordStream;
-use crate::fixtures::srum::{APP_ID_PATH, ID_MAP_TABLE, USER_ID_A, id_map_table};
+use crate::fixtures::srum::{APP_ID_PATH, APP_ID_UNMAPPED, ID_MAP_TABLE, USER_ID_A, id_map_table};
 use crate::fixtures::{EseDbBuilder, FIRST_TABLE_ID, PAGE_SIZE, Record, TableBuilder};
 use crate::srum::tables::network_usage::TABLE_GUID as NETWORK;
 use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
@@ -119,6 +119,64 @@ fn insert_app(line: u16, before: u64) -> Vec<u8> {
     record[36..40].copy_from_slice(&def.fdp_page.to_le_bytes());
     record[40..44].copy_from_slice(&(FIRST_TABLE_ID + 1).to_le_bytes());
     record
+}
+
+/// An insert into the id map saying app `id` is `path`.
+fn map_app(line: u16, before: u64, id: i32, path: &str) -> Vec<u8> {
+    let db = EseDb::from_bytes(builder().build().unwrap()).unwrap();
+    let def = db.catalog().table(ID_MAP_TABLE).unwrap();
+    let blob: Vec<u8> = format!("{path}\0")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let data = Record::new()
+        .long(1, 0)
+        .long(2, id)
+        .tagged_with_flags(256, 1, blob)
+        .encode(&def.columns)
+        .unwrap();
+    let key = [0x7F, 9];
+    let mut body = words(&[key.len(), 0, data.len()]);
+    body.extend_from_slice(&key);
+    body.extend(data);
+    let mut record = row(Rec {
+        before,
+        after: before + 1,
+        line,
+        body,
+        ..Rec::default()
+    });
+    record[4..8].copy_from_slice(&def.fdp_page.to_le_bytes());
+    record[36..40].copy_from_slice(&def.fdp_page.to_le_bytes());
+    record[40..44].copy_from_slice(&(FIRST_TABLE_ID + 1).to_le_bytes());
+    record
+}
+
+/// An insert of network row 3, of app `app`, both before what the file holds.
+fn insert_network_of(app: i32) -> Vec<u8> {
+    let columns = EseDb::from_bytes(builder().build().unwrap())
+        .unwrap()
+        .catalog()
+        .table(NETWORK)
+        .unwrap()
+        .columns
+        .clone();
+    let row3 = Record::new()
+        .long(1, 3)
+        .datetime(2, 45_003.0)
+        .long(3, app)
+        .long(4, USER_ID_A);
+    let (key, data) = ([0x7F, 3u8], row3.encode(&columns).unwrap());
+    let mut body = words(&[key.len(), 0, data.len()]);
+    body.extend_from_slice(&key);
+    body.extend(data);
+    row(Rec {
+        before: 1,
+        after: 2,
+        line: 2,
+        body,
+        ..Rec::default()
+    })
 }
 
 /// Row 3 inserted and deleted again, both before what the file holds.
@@ -424,6 +482,72 @@ fn a_deleted_row_that_makes_no_event_is_counted() {
         errors
             .iter()
             .any(|e| e.contains("1 deleted row(s) could not be read")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_id_reused_after_a_meaning_the_logs_do_not_say_is_not_named() {
+    // The map entry goes before the logs say what it was, and one like the file's is written
+    // after: the deleted row may be of the first.
+    let records = [
+        begin(),
+        delete(ID_MAP_TABLE, 0, 2, 4),
+        map_app(4, 5, APP_ID_PATH, crate::fixtures::srum::APP_PATH),
+        delete(NETWORK, 0, 5, 3),
+        commit(),
+    ];
+    let (records, _) = parse("reused-unknown", &records, false);
+    assert_eq!(rows(&records), [(2, false), (1, true)]);
+    assert!(records[1].field("srum.app.identity").is_none());
+}
+
+#[test]
+fn a_mapping_that_was_rolled_back_names_nothing() {
+    let records = [
+        begin(),
+        map_app(4, 1, APP_ID_UNMAPPED, "never.exe"),
+        rollback(),
+        begin(),
+        insert_network_of(APP_ID_UNMAPPED),
+        commit(),
+        begin(),
+        delete(NETWORK, 2, 2, 5),
+        commit(),
+    ];
+    let (records, _) = parse("rolled-mapping", &records, false);
+    assert_eq!(rows(&records), [(1, false), (2, false), (3, true)]);
+    assert!(records[2].field("srum.app.identity").is_none());
+}
+
+#[test]
+fn a_delete_without_values_is_not_blamed_on_the_file() {
+    let records = [begin(), delete(NETWORK, 0, 5, 3), commit()];
+    let (_, errors) = parse("no-blame", &records, true);
+    assert!(
+        errors.iter().any(|e| e.contains("1 deleted row")),
+        "{errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("already held")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_clean_database_whose_own_logs_cannot_be_read_through_says_so() {
+    // A well framed record that says it takes back an operation there is none of.
+    let mut records = come_and_gone();
+    records.extend([
+        begin(),
+        crate::ese::log::replay::tst::undo(0, 3, 9, 7, &[0x7F, 1]),
+        commit(),
+        mark(),
+    ]);
+    let (rows_, errors) = parse("clean-bad", &records, true);
+    assert_eq!(rows(&rows_), [(1, false), (2, false)]);
+    assert!(
+        errors.iter().any(|e| e.contains("could not be replayed")),
         "{errors:?}"
     );
 }
