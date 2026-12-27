@@ -4,7 +4,7 @@
 use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
-use crate::RowIter;
+use crate::{Row, RowIter};
 
 pub const TABLE_GUID: &str = "{FEE4E14F-02A9-4550-B5CE-5FA2DA202E37}";
 
@@ -40,6 +40,34 @@ impl<'a> EnergyUsageIter<'a> {
     pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
         self.rows.incomplete_scan()
     }
+
+    /// The page the event just returned is on.
+    pub(crate) fn page(&self) -> Option<u32> {
+        self.rows.current_page()
+    }
+}
+
+impl EnergyUsage {
+    /// `None` for a row without the columns every event has.
+    pub(crate) fn from_row(row: &Row) -> Option<Self> {
+        let auto_inc_id = row.get_i64("AutoIncId")?;
+        let timestamp = row.get_datetime("TimeStamp")?;
+        let app_id = row.get_i64("AppId")?;
+        let user_id = row.get_i64("UserId")?;
+        Some(EnergyUsage {
+            auto_inc_id,
+            timestamp,
+            app_id,
+            user_id,
+            event_timestamp: row.get_datetime("EventTimestamp"),
+            state_transition: row.get_i64("StateTransition"),
+            designed_capacity: row.get_i64("DesignedCapacity"),
+            full_charged_capacity: row.get_i64("FullChargedCapacity"),
+            charge_level: row.get_i64("ChargeLevel"),
+            cycle_count: row.get_i64("CycleCount"),
+            configuration_hash: row.get_i64("ConfigurationHash"),
+        })
+    }
 }
 
 impl<'a> Iterator for EnergyUsageIter<'a> {
@@ -48,35 +76,10 @@ impl<'a> Iterator for EnergyUsageIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let row = self.rows.next()?;
-            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(timestamp) = row.get_datetime("TimeStamp") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(app_id) = row.get_i64("AppId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(user_id) = row.get_i64("UserId") else {
-                self.rows.reject();
-                continue;
-            };
-            return Some(EnergyUsage {
-                auto_inc_id,
-                timestamp,
-                app_id,
-                user_id,
-                event_timestamp: row.get_datetime("EventTimestamp"),
-                state_transition: row.get_i64("StateTransition"),
-                designed_capacity: row.get_i64("DesignedCapacity"),
-                full_charged_capacity: row.get_i64("FullChargedCapacity"),
-                charge_level: row.get_i64("ChargeLevel"),
-                cycle_count: row.get_i64("CycleCount"),
-                configuration_hash: row.get_i64("ConfigurationHash"),
-            });
-        } // loop
+            match EnergyUsage::from_row(&row) {
+                Some(event) => return Some(event),
+                None => self.rows.reject(),
+            }
+        }
     }
 }

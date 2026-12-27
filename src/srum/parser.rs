@@ -18,14 +18,21 @@
 //! reported once per database, before its records.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use forensic_rs::prelude::*;
 use forensic_rs::traits::db::IncompleteScan;
 
 use crate::ese::db::EseDb;
+use crate::ese::log::replay::history::{Entry, Fate};
+use crate::ese::log::replay::{ChangeKind, Logged, recover};
 use crate::srum::SrumDatabase;
 use crate::srum::index::{AppEntry, SrumIdIndex};
-use crate::srum::timeline::{TableFlags, TimelineEvent};
+use crate::srum::timeline::{TableFlags, TimelineEvent, event_of};
+use crate::srum::{
+    APP_RESOURCE_GUID, APP_TIMELINE_GUID, ENERGY_ESTIMATOR_GUID, ENERGY_LT_GUID, ENERGY_USAGE_GUID,
+    ID_MAP_TABLE, NET_CONNECTIVITY_GUID, NET_USAGE_GUID, PUSH_NOTIFICATION_GUID,
+};
 
 /// Registration id of [`SrumParserFactory`], in the `ParserRegistry`/`AccessRequirements`
 /// namespace.
@@ -215,8 +222,8 @@ impl ArtifactParserFactory for SrumParserFactory {
                 }
                 // Plain locals: `db` owns the open database and the timeline iterators below
                 // borrow it, so the whole chain lives and dies in this frame.
-                let db = match open_srum(fs.as_ref(), path.as_path()) {
-                    Ok(db) => db,
+                let (db, logs) = match open_srum(&fs, path.as_path()) {
+                    Ok(opened) => opened,
                     Err(e) => {
                         if out.emit(Err(e)).is_stop() {
                             return Ok(());
@@ -228,11 +235,47 @@ impl ArtifactParserFactory for SrumParserFactory {
                 let lost = |note: IncompleteScan, what: &str| {
                     note.into_error("SRUM", &format!("{path}: {what}"))
                 };
-                if let Some(e) = db.unreplayed_logs(path.as_str()) {
+                let mut said = Vec::new();
+                match &logs {
+                    Ok(Some(logs)) => {
+                        if let Some(why) = &logs.refused {
+                            said.push(ForensicError::invalid_format(
+                                "SRUM",
+                                format!(
+                                    "{path}: its transaction logs could not be replayed ({why}): \
+                                     the records are the file's"
+                                ),
+                            ));
+                        }
+                        if let Some(at) = logs.stopped_at.first() {
+                            said.push(ForensicError::invalid_format(
+                                "SRUM",
+                                format!("{path}: reading its transaction logs stopped at {at:?}"),
+                            ));
+                        }
+                    }
+                    Ok(None) => said.extend(db.unreplayed_logs(path.as_str())),
+                    Err(e) => {
+                        said.extend(db.unreplayed_logs(path.as_str()));
+                        said.push(ForensicError::other(
+                            "SRUM",
+                            format!("{path}: looking for its transaction logs: {e}"),
+                        ));
+                    }
+                }
+                for e in said {
                     if out.emit(Err(e)).is_stop() {
                         return Ok(());
                     }
                 }
+                let logs = logs.ok().flatten();
+                let record = Record {
+                    host: &host,
+                    path: path.as_path(),
+                    source: &source,
+                    acquisition,
+                    found_by,
+                };
                 let notes = [
                     (db.catalog_incomplete(), "catalog"),
                     (db.index.incomplete_scan(), "SruDbIdMapTable"),
@@ -252,7 +295,7 @@ impl ArtifactParserFactory for SrumParserFactory {
                     // `with_all().iter()` shortcut is not used.
                     let note = Cell::new(None);
                     let report = |_, found| note.set(Some(found));
-                    let events = match db.timeline().with_flags(flag).iter_reporting(&report) {
+                    let events = match db.timeline().with_flags(flag).iter_located(&report) {
                         Ok(events) => events,
                         Err(e) => {
                             // Defensive: a table accessor only fails with `DataAccess(Missing)`
@@ -267,19 +310,19 @@ impl ArtifactParserFactory for SrumParserFactory {
                             continue;
                         }
                     };
-                    for event in events {
+                    for (event, page) in events {
                         if cancellation.is_cancelled() {
                             return Ok(());
                         }
-                        let mut data = to_forensic_data(
-                            &host,
-                            path.as_path(),
-                            &db.index,
-                            &source,
-                            acquisition,
-                            event,
-                        );
-                        data.set(ARTIFACT_LOCATED_BY, found_by.as_str());
+                        let replayed = logs
+                            .as_ref()
+                            .zip(page)
+                            .is_some_and(|(logs, page)| logs.changed.binary_search(&page).is_ok());
+                        let recovery = match replayed {
+                            true => Recovery::LogReplayed,
+                            false => Recovery::Allocated,
+                        };
+                        let data = record.data(&db.index, recovery, event);
                         if out.emit(Ok(data)).is_stop() {
                             return Ok(());
                         }
@@ -290,10 +333,131 @@ impl ArtifactParserFactory for SrumParserFactory {
                         }
                     }
                 }
+                // Deletes are only taken from logs that could be replayed.
+                if let Some(logs) = logs.as_ref().filter(|l| l.refused.is_none()) {
+                    if deleted_rows(&db, logs, &record, out) {
+                        return Ok(());
+                    }
+                }
             }
             Ok(())
         }))
     }
+}
+
+/// What every record of one database shares.
+struct Record<'a> {
+    host: &'a str,
+    path: &'a FPath,
+    source: &'a SourceHandle,
+    acquisition: Acquisition,
+    found_by: FoundBy,
+}
+
+impl Record<'_> {
+    fn data(&self, index: &SrumIdIndex, recovery: Recovery, event: TimelineEvent) -> ForensicData {
+        let mut data = to_forensic_data(
+            self.host,
+            self.path,
+            index,
+            self.source,
+            self.acquisition,
+            recovery,
+            event,
+        );
+        data.set(ARTIFACT_LOCATED_BY, self.found_by.as_str());
+        data
+    }
+}
+
+/// The most ids deleted from the map that are kept to name deleted rows.
+const DELETED_IDS: usize = 1 << 16;
+
+/// Emits a record for each row a committed delete in the logs removed, and counts the deletes
+/// the logs give no values for. `true` once the run wants no more.
+fn deleted_rows(
+    db: &SrumDatabase,
+    logs: &Logged,
+    record: &Record<'_>,
+    out: &mut dyn ParserOutput,
+) -> bool {
+    let removed = |entry: &Entry<'_>| {
+        entry.change.kind == ChangeKind::Deleted
+            && !entry.change.long_value
+            && matches!(entry.fate, Fate::Committed | Fate::NoTransaction)
+    };
+    // A row's ids may be deleted after it in the logs, so they are gathered first.
+    let mut index = db.index.clone();
+    let (mut ids, mut with_values, mut without) = (0usize, 0u64, 0u64);
+    logs.changes(db.database(), &mut |entry| {
+        let Some(table) = entry.change.table.as_deref().filter(|_| removed(&entry)) else {
+            return;
+        };
+        let row = entry.before.as_ref().and_then(|v| v.row.as_ref());
+        if table.eq_ignore_ascii_case(ID_MAP_TABLE) {
+            if let Some(row) = row.filter(|_| ids < DELETED_IDS) {
+                ids += 1;
+                index.add(row);
+            }
+        } else if is_read(table) {
+            match row {
+                Some(_) => with_values += 1,
+                None => without += 1,
+            }
+        }
+    });
+    let mut stopped = false;
+    if with_values > 0 {
+        logs.changes(db.database(), &mut |entry| {
+            if stopped || !removed(&entry) {
+                return;
+            }
+            let Some(table) = entry.change.table.as_deref() else {
+                return;
+            };
+            let row = entry.before.as_ref().and_then(|v| v.row.as_ref());
+            let Some(event) = row.and_then(|row| event_of(table, row)) else {
+                return;
+            };
+            let mut data = record.data(&index, Recovery::LogReplayed, event);
+            let at = entry.change.at;
+            data.set("ese.log.deleted", "true");
+            data.set("ese.log.generation", u64::from(at.generation));
+            data.set("ese.log.sector", u64::from(at.sector));
+            data.set("ese.log.byte", u64::from(at.byte));
+            stopped = out.emit(Ok(data)).is_stop();
+        });
+    }
+    if without > 0 && !stopped {
+        let e = ForensicError::missing_data(
+            "SRUM deleted rows",
+            format!(
+                "{}: {without} deleted row(s) have no values in the logs, since the file already \
+                 held the delete; those still flagged in the database are recovered with \
+                 --recover-deleted",
+                record.path
+            )
+            .into(),
+        );
+        stopped = out.emit(Err(e)).is_stop();
+    }
+    stopped
+}
+
+/// Whether the parser makes records of the table `table`.
+fn is_read(table: &str) -> bool {
+    [
+        APP_RESOURCE_GUID,
+        APP_TIMELINE_GUID,
+        NET_USAGE_GUID,
+        NET_CONNECTIVITY_GUID,
+        ENERGY_USAGE_GUID,
+        ENERGY_LT_GUID,
+        ENERGY_ESTIMATOR_GUID,
+        PUSH_NOTIFICATION_GUID,
+    ]
+    .iter()
+    .any(|guid| table.eq_ignore_ascii_case(guid))
 }
 
 /// Opens the SRUM database at `path`. Every failure carries the path, so an `Err` item names the
@@ -303,11 +467,16 @@ impl ArtifactParserFactory for SrumParserFactory {
 /// owns the format, so the parser is self-sufficient and works on a run that configured no
 /// resolver. A caller that already has a mounted [`EseDb`] should use
 /// [`SrumDatabase::from_db`] directly.
-fn open_srum(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<SrumDatabase> {
+fn open_srum(
+    fs: &Arc<dyn FileSystem>,
+    path: &FPath,
+) -> ForensicResult<(SrumDatabase, ForensicResult<Option<Logged>>)> {
     let owned = FPathBuf::from(path.as_str());
     let file = fs.open(path).map_err(|e| e.with_path(owned.clone()))?;
     let db = EseDb::from_virtual_file(file).map_err(|e| e.with_path(owned.clone()))?;
-    SrumDatabase::from_db(db).map_err(|e| e.with_path(owned))
+    let (db, logs) = recover(db, fs, path);
+    let db = SrumDatabase::from_db(db).map_err(|e| e.with_path(owned))?;
+    Ok((db, logs))
 }
 
 /// Which SRUM table an event came from, derived from the event itself so the field can never
@@ -357,9 +526,10 @@ pub(crate) fn to_forensic_data(
     index: &SrumIdIndex,
     source: &SourceHandle,
     acquisition: Acquisition,
+    recovery: Recovery,
     event: TimelineEvent,
 ) -> ForensicData {
-    let provenance = source.mint(acquisition, Recovery::Allocated);
+    let provenance = source.mint(acquisition, recovery);
     let mut data = ForensicData::new(host, Artifact::from(WindowsArtifacts::SRU), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, DEFINITION);
@@ -707,6 +877,10 @@ pub(crate) fn to_forensic_data(
 }
 
 #[cfg(test)]
+#[path = "parser_log_tests.rs"]
+mod log_tests;
+
+#[cfg(test)]
 mod tests {
     use std::borrow::Cow;
     use std::sync::Arc;
@@ -720,7 +894,7 @@ mod tests {
     use crate::srum::tables::{NetworkUsage, PushNotification};
 
     const NT: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-    const SRU_DIR: &str = "Windows/System32/sru";
+    pub(super) const SRU_DIR: &str = "Windows/System32/sru";
     const FIXTURE: &str = "./artifacts/sru/SRUDB.dat";
 
     /// The real `WindowsSystemResourceUsageMonitorDatabaseFile` source, restated as an in-test
@@ -755,7 +929,7 @@ mod tests {
         Arc::new(reg)
     }
 
-    fn sources(vfs: InMemoryVirtualFileSystem, with_catalog: bool) -> TriageSources {
+    pub(super) fn sources(vfs: InMemoryVirtualFileSystem, with_catalog: bool) -> TriageSources {
         let mut builder = TriageSources::builder()
             .vfs(Arc::new(vfs))
             .registry(registry())
@@ -766,7 +940,7 @@ mod tests {
         builder.build()
     }
 
-    fn run(sources: &TriageSources) -> Vec<ForensicResult<ForensicData>> {
+    pub(super) fn run(sources: &TriageSources) -> Vec<ForensicResult<ForensicData>> {
         let triage = TriageContext::new("TEST-HOST", "default");
         let cancellation = CancellationToken::new();
         let ctx = ParseContext::new(sources, &triage, &cancellation);
@@ -920,6 +1094,7 @@ mod tests {
             &index,
             &source,
             Acquisition::ImageRead,
+            Recovery::Allocated,
             event,
         );
 
@@ -978,6 +1153,7 @@ mod tests {
             &SrumIdIndex::default(),
             &source,
             Acquisition::ImageRead,
+            Recovery::Allocated,
             event,
         );
         assert_eq!(data.field_as_i64("srum.app_id"), Some(999));
@@ -1015,6 +1191,7 @@ mod tests {
                 &index,
                 &source,
                 Acquisition::ImageRead,
+                Recovery::Allocated,
                 event,
             );
             sids.push(field(&data, USER_ID).map(str::to_string));
@@ -1046,6 +1223,7 @@ mod tests {
             &index(),
             &source,
             Acquisition::ImageRead,
+            Recovery::Allocated,
             event,
         );
         assert_eq!(field(&data, "srum.app.kind"), Some("temporal"));

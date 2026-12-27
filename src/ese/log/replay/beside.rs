@@ -5,7 +5,10 @@ use std::sync::Arc;
 use forensic_rs::err::ForensicResult;
 use forensic_rs::prelude::*;
 
+use super::history::{Entry, Followed, read_logs};
+use super::{Options, ReplayError};
 use crate::EseDb;
+use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
 
 /// The log set in the folder of the database at `path` whose logs are `db`'s, by signature and
@@ -22,6 +25,66 @@ pub fn logs_beside(
     Ok(sets
         .into_iter()
         .find(|set| set.log_signature == db.header().log_signature.raw))
+}
+
+/// A dirty database read through its logs, for the parsers.
+pub(crate) struct Logged {
+    set: EseLogSet,
+    followed: Followed,
+    /// The database as the file has it, when the rows are read from the recovered one.
+    file: Option<EseDb>,
+    /// Pages the replay changed, in order.
+    pub changed: Vec<u32>,
+    /// Why the logs could not be replayed: the rows are then the file's.
+    pub refused: Option<ReplayError>,
+    /// Where reading the logs stopped short of their end.
+    pub stopped_at: Vec<Lgpos>,
+}
+
+impl Logged {
+    /// The changes the logs hold. `rows` is the database [`recover`] gave.
+    pub fn changes(&self, rows: &EseDb, visit: &mut dyn FnMut(Entry<'_>)) {
+        let file = self.file.as_ref().unwrap_or(rows);
+        self.followed.changes(rows, file, &self.set, visit);
+    }
+}
+
+/// The database to read rows from: `file` as its logs leave it when it needs them and they are
+/// beside it, and `file` otherwise.
+pub(crate) fn recover(
+    file: EseDb,
+    fs: &Arc<dyn FileSystem>,
+    path: &FPath,
+) -> (EseDb, ForensicResult<Option<Logged>>) {
+    if !file.header().requires_log_replay() {
+        return (file, Ok(None));
+    }
+    let set = match logs_beside(&file, fs, path) {
+        Ok(Some(set)) => set,
+        Ok(None) => return (file, Ok(None)),
+        Err(e) => return (file, Err(e)),
+    };
+    let read = read_logs(&file, &set, Options::default());
+    let mut logged = Logged {
+        set,
+        followed: read.followed,
+        file: None,
+        changed: Vec::new(),
+        refused: None,
+        stopped_at: read.stopped_at,
+    };
+    match read.replayed {
+        Ok((recovered, report)) => {
+            logged.changed = report.pages_changed;
+            logged.stopped_at.extend(report.cut_off);
+            logged.file = Some(file);
+            (recovered, Ok(Some(logged)))
+        }
+        Err(e) => {
+            logged.refused = Some(e);
+            (file, Ok(Some(logged)))
+        }
+    }
 }
 
 #[cfg(test)]

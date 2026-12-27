@@ -437,6 +437,11 @@ impl<'db> RowIter<'db> {
         self.rejected += 1;
     }
 
+    /// The page of the row most recently returned.
+    pub(crate) fn current_page(&self) -> Option<u32> {
+        self.current_locus.map(|(page, _)| page)
+    }
+
     /// `(page, tag)` the row most recently returned by `next()` was decoded
     /// from — the address a `Locus::Record` needs. `None` before the first
     /// `next()`.

@@ -4,7 +4,7 @@
 use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
-use crate::RowIter;
+use crate::{Row, RowIter};
 
 pub const TABLE_GUID: &str = "{D10CA2FE-6FCF-4F6D-848E-B2E99266FA86}";
 
@@ -33,6 +33,30 @@ impl<'a> PushNotificationIter<'a> {
     pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
         self.rows.incomplete_scan()
     }
+
+    /// The page the event just returned is on.
+    pub(crate) fn page(&self) -> Option<u32> {
+        self.rows.current_page()
+    }
+}
+
+impl PushNotification {
+    /// `None` for a row without the columns every event has.
+    pub(crate) fn from_row(row: &Row) -> Option<Self> {
+        let auto_inc_id = row.get_i64("AutoIncId")?;
+        let timestamp = row.get_datetime("TimeStamp")?;
+        let app_id = row.get_i64("AppId")?;
+        let user_id = row.get_i64("UserId")?;
+        Some(PushNotification {
+            auto_inc_id,
+            timestamp,
+            app_id,
+            user_id,
+            notification_type: row.get_i64("NotificationType"),
+            payload_size: row.get_i64("PayloadSize"),
+            network_type: row.get_i64("NetworkType"),
+        })
+    }
 }
 
 impl<'a> Iterator for PushNotificationIter<'a> {
@@ -41,31 +65,10 @@ impl<'a> Iterator for PushNotificationIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let row = self.rows.next()?;
-            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(timestamp) = row.get_datetime("TimeStamp") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(app_id) = row.get_i64("AppId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(user_id) = row.get_i64("UserId") else {
-                self.rows.reject();
-                continue;
-            };
-            return Some(PushNotification {
-                auto_inc_id,
-                timestamp,
-                app_id,
-                user_id,
-                notification_type: row.get_i64("NotificationType"),
-                payload_size: row.get_i64("PayloadSize"),
-                network_type: row.get_i64("NetworkType"),
-            });
-        } // loop
+            match PushNotification::from_row(&row) {
+                Some(event) => return Some(event),
+                None => self.rows.reject(),
+            }
+        }
     }
 }

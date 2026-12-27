@@ -1,3 +1,4 @@
+use crate::Row;
 use forensic_rs::err::{DataAccessError, ForensicError, ForensicResult};
 use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
@@ -104,6 +105,8 @@ impl TableFlags {
 /// A table cursor that can say what it lost.
 trait Lossy {
     fn note(&self) -> Option<IncompleteScan>;
+    /// The page of the row just returned.
+    fn row_page(&self) -> Option<u32>;
 }
 
 macro_rules! lossy {
@@ -111,6 +114,9 @@ macro_rules! lossy {
         impl Lossy for $iter<'_> {
             fn note(&self) -> Option<IncompleteScan> {
                 self.incomplete_scan()
+            }
+            fn row_page(&self) -> Option<u32> {
+                self.page()
             }
         }
     )*};
@@ -132,7 +138,7 @@ fn reporting<'a, I>(
     mut it: I,
     table: &'static str,
     report: &'a dyn Fn(&'static str, IncompleteScan),
-) -> impl Iterator<Item = I::Item> + 'a
+) -> impl Iterator<Item = (I::Item, Option<u32>)> + 'a
 where
     I: Iterator + Lossy + 'a,
 {
@@ -145,8 +151,44 @@ where
                 report(table, note);
             }
         }
-        item
+        item.map(|item| (item, it.row_page()))
     })
+}
+
+/// The event a row of the table `table` holds, for a row that did not come from a scan.
+pub(crate) fn event_of(table: &str, row: &Row) -> Option<TimelineEvent> {
+    macro_rules! of {
+        ($guid:ident, $record:ident, $wrap:expr) => {
+            if table.eq_ignore_ascii_case(super::$guid) {
+                return super::tables::$record::from_row(row).map($wrap);
+            }
+        };
+    }
+    of!(APP_RESOURCE_GUID, AppResourceUsage, |r| {
+        TimelineEvent::AppResource(Box::new(r))
+    });
+    of!(APP_TIMELINE_GUID, AppTimelineRecord, |r| {
+        TimelineEvent::AppTimeline(Box::new(r))
+    });
+    of!(NET_USAGE_GUID, NetworkUsage, TimelineEvent::NetworkUsage);
+    of!(
+        NET_CONNECTIVITY_GUID,
+        NetworkConnectivity,
+        TimelineEvent::NetworkConnectivity
+    );
+    of!(ENERGY_USAGE_GUID, EnergyUsage, TimelineEvent::EnergyUsage);
+    of!(ENERGY_LT_GUID, EnergyUsageLt, TimelineEvent::EnergyUsageLt);
+    of!(
+        ENERGY_ESTIMATOR_GUID,
+        EnergyEstimator,
+        TimelineEvent::EnergyEstimator
+    );
+    of!(
+        PUSH_NOTIFICATION_GUID,
+        PushNotification,
+        TimelineEvent::PushNotification
+    );
+    None
 }
 
 fn tolerate_missing<T>(result: ForensicResult<T>) -> ForensicResult<Option<T>> {
@@ -255,6 +297,14 @@ impl<'a> TimelineBuilder<'a> {
         self,
         report: &'a dyn Fn(&'static str, IncompleteScan),
     ) -> ForensicResult<impl Iterator<Item = TimelineEvent> + 'a> {
+        Ok(self.iter_located(report)?.map(|(event, _)| event))
+    }
+
+    /// [`Self::iter_reporting`], each event with the page its row is on.
+    pub(crate) fn iter_located(
+        self,
+        report: &'a dyn Fn(&'static str, IncompleteScan),
+    ) -> ForensicResult<impl Iterator<Item = (TimelineEvent, Option<u32>)> + 'a> {
         let db = self.db;
         let flags = self.flags;
 
@@ -299,53 +349,53 @@ impl<'a> TimelineBuilder<'a> {
             None
         };
 
-        Ok(std::iter::empty::<TimelineEvent>()
+        Ok(std::iter::empty::<(TimelineEvent, Option<u32>)>()
             .chain(
                 app_res
                     .into_iter()
                     .flat_map(move |it| reporting(it, "AppResourceUsage", report))
-                    .map(|r| TimelineEvent::AppResource(Box::new(r))),
+                    .map(|(r, page)| (TimelineEvent::AppResource(Box::new(r)), page)),
             )
             .chain(
                 app_tl
                     .into_iter()
                     .flat_map(move |it| reporting(it, "AppTimeline", report))
-                    .map(|r| TimelineEvent::AppTimeline(Box::new(r))),
+                    .map(|(r, page)| (TimelineEvent::AppTimeline(Box::new(r)), page)),
             )
             .chain(
                 net_use
                     .into_iter()
                     .flat_map(move |it| reporting(it, "NetworkUsage", report))
-                    .map(TimelineEvent::NetworkUsage),
+                    .map(|(r, page)| (TimelineEvent::NetworkUsage(r), page)),
             )
             .chain(
                 net_con
                     .into_iter()
                     .flat_map(move |it| reporting(it, "NetworkConnectivity", report))
-                    .map(TimelineEvent::NetworkConnectivity),
+                    .map(|(r, page)| (TimelineEvent::NetworkConnectivity(r), page)),
             )
             .chain(
                 en_use
                     .into_iter()
                     .flat_map(move |it| reporting(it, "EnergyUsage", report))
-                    .map(TimelineEvent::EnergyUsage),
+                    .map(|(r, page)| (TimelineEvent::EnergyUsage(r), page)),
             )
             .chain(
                 en_lt
                     .into_iter()
                     .flat_map(move |it| reporting(it, "EnergyUsageLongTerm", report))
-                    .map(TimelineEvent::EnergyUsageLt),
+                    .map(|(r, page)| (TimelineEvent::EnergyUsageLt(r), page)),
             )
             .chain(
                 en_est
                     .into_iter()
                     .flat_map(move |it| reporting(it, "EnergyEstimator", report))
-                    .map(TimelineEvent::EnergyEstimator),
+                    .map(|(r, page)| (TimelineEvent::EnergyEstimator(r), page)),
             )
             .chain(
                 push.into_iter()
                     .flat_map(move |it| reporting(it, "PushNotification", report))
-                    .map(TimelineEvent::PushNotification),
+                    .map(|(r, page)| (TimelineEvent::PushNotification(r), page)),
             ))
     }
 

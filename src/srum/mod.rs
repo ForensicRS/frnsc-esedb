@@ -97,6 +97,10 @@ impl SrumDatabase {
     }
 
     /// See [`EseDb::unreplayed_logs`].
+    pub(crate) fn database(&self) -> &EseDb {
+        &self.db
+    }
+
     pub(crate) fn unreplayed_logs(&self, path: &str) -> Option<forensic_rs::err::ForensicError> {
         self.db.unreplayed_logs("SRUM", path)
     }

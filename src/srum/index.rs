@@ -1,4 +1,4 @@
-use crate::RowIter;
+use crate::{Row, RowIter};
 use forensic_rs::traits::db::IncompleteScan;
 use std::collections::HashMap;
 
@@ -115,32 +115,40 @@ impl SrumIdIndex {
         let mut index = SrumIdIndex::default();
         // Not a `for` loop: a row that cannot be filed is reported back to the cursor.
         while let Some(row) = rows.next() {
-            let (Some(typ), Some(id)) = (row.get_i64("IdType"), row.get_i64("IdIndex")) else {
+            if !index.add(&row) {
                 rows.reject();
-                continue;
-            };
-            // The blob itself: the reader has already removed the tagged-data flags byte this
-            // used to check for (and drop the blob without), which also cost every identity
-            // stored as a long value, since that has no such byte.
-            let data = match row.get_bytes("IdBlob") {
-                Some(v) if !v.is_empty() => v,
-                _ => continue,
-            };
-
-            match IdType::from_i64(typ) {
-                IdType::App => {
-                    let s = decode_utf16_blob(data);
-                    index.app.insert(id, AppEntry::parse(s));
-                }
-                IdType::User => {
-                    let sid = parse_sid(data).unwrap_or_else(|| format!("<invalid SID: {data:?}>"));
-                    index.user.insert(id, sid);
-                }
-                IdType::Unknown(_) => {} // forward-compat: ignore gracefully
             }
         }
         index.incomplete = rows.incomplete_scan();
         index
+    }
+
+    /// Files one row of the map, keeping what an id already names. `false` for a row that
+    /// cannot be filed.
+    pub(crate) fn add(&mut self, row: &Row) -> bool {
+        let (Some(typ), Some(id)) = (row.get_i64("IdType"), row.get_i64("IdIndex")) else {
+            return false;
+        };
+        // The blob itself: the reader has already removed the tagged-data flags byte this
+        // used to check for (and drop the blob without), which also cost every identity
+        // stored as a long value, since that has no such byte.
+        let data = match row.get_bytes("IdBlob") {
+            Some(v) if !v.is_empty() => v,
+            _ => return true,
+        };
+
+        match IdType::from_i64(typ) {
+            IdType::App => {
+                let s = decode_utf16_blob(data);
+                self.app.entry(id).or_insert_with(|| AppEntry::parse(s));
+            }
+            IdType::User => {
+                let sid = parse_sid(data).unwrap_or_else(|| format!("<invalid SID: {data:?}>"));
+                self.user.entry(id).or_insert(sid);
+            }
+            IdType::Unknown(_) => {} // forward-compat: ignore gracefully
+        }
+        true
     }
 
     /// What loading lost: ids that resolve to nothing may be among it.

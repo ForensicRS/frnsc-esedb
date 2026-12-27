@@ -4,7 +4,7 @@
 use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
-use crate::RowIter;
+use crate::{Row, RowIter};
 
 pub const TABLE_GUID: &str = "{7ACBBAA3-D029-4BE4-9A7A-0885927F1D8F}";
 
@@ -35,6 +35,31 @@ impl<'a> EnergyEstimatorIter<'a> {
     pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
         self.rows.incomplete_scan()
     }
+
+    /// The page the event just returned is on.
+    pub(crate) fn page(&self) -> Option<u32> {
+        self.rows.current_page()
+    }
+}
+
+impl EnergyEstimator {
+    /// `None` for a row without the columns every event has.
+    pub(crate) fn from_row(row: &Row) -> Option<Self> {
+        let auto_inc_id = row.get_i64("AutoIncId")?;
+        let timestamp = row.get_datetime("TimeStamp")?;
+        let app_id = row.get_i64("AppId")?;
+        let user_id = row.get_i64("UserId")?;
+        Some(EnergyEstimator {
+            auto_inc_id,
+            timestamp,
+            app_id,
+            user_id,
+            flags: row.get_i64("Flags"),
+            start_time: row.get_datetime("StartTime"),
+            end_time: row.get_datetime("EndTime"),
+            usage: row.get_i64("Usage"),
+        })
+    }
 }
 
 impl<'a> Iterator for EnergyEstimatorIter<'a> {
@@ -43,32 +68,10 @@ impl<'a> Iterator for EnergyEstimatorIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let row = self.rows.next()?;
-            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(timestamp) = row.get_datetime("TimeStamp") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(app_id) = row.get_i64("AppId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(user_id) = row.get_i64("UserId") else {
-                self.rows.reject();
-                continue;
-            };
-            return Some(EnergyEstimator {
-                auto_inc_id,
-                timestamp,
-                app_id,
-                user_id,
-                flags: row.get_i64("Flags"),
-                start_time: row.get_datetime("StartTime"),
-                end_time: row.get_datetime("EndTime"),
-                usage: row.get_i64("Usage"),
-            });
-        } // loop
+            match EnergyEstimator::from_row(&row) {
+                Some(event) => return Some(event),
+                None => self.rows.reject(),
+            }
+        }
     }
 }

@@ -123,7 +123,7 @@ pub fn sid_blob(authority: u64, sub_authorities: &[u32]) -> ForensicResult<Vec<u
 // Tables
 // ---------------------------------------------------------------------------
 
-fn id_map_table() -> TableBuilder {
+pub(crate) fn id_map_table() -> TableBuilder {
     TableBuilder::new(
         ID_MAP_TABLE,
         &[

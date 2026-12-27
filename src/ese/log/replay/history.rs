@@ -127,6 +127,11 @@ pub struct LogRead {
     pub replayed: Result<(EseDb, Report), ReplayError>,
     /// Where reading stopped: what a damaged or missing part holds is not listed.
     pub stopped_at: Vec<Lgpos>,
+    pub(crate) followed: Followed,
+}
+
+/// What a first reading keeps to say what became of each change.
+pub(crate) struct Followed {
     outcomes: HashMap<Transaction, Outcome>,
     /// The changes a rollback inside a transaction took back, by the versions they made.
     taken_back: HashSet<(Transaction, u32)>,
@@ -160,9 +165,11 @@ pub fn read_logs(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
     LogRead {
         replayed,
         stopped_at,
-        outcomes,
-        taken_back,
-        options,
+        followed: Followed {
+            outcomes,
+            taken_back,
+            options,
+        },
     }
 }
 
@@ -178,8 +185,22 @@ impl LogRead {
         set: &EseLogSet,
         visit: &mut dyn FnMut(Entry<'_>),
     ) -> Uncommitted {
+        let recovered = self.replayed.as_ref().map_or(db, |(db, _)| db);
+        self.followed.changes(recovered, db, set, visit)
+    }
+}
+
+impl Followed {
+    /// [`LogRead::changes`] for a caller that holds the recovered database itself.
+    pub(crate) fn changes(
+        &self,
+        recovered: &EseDb,
+        db: &EseDb,
+        set: &EseLogSet,
+        visit: &mut dyn FnMut(Entry<'_>),
+    ) -> Uncommitted {
         let options = self.options;
-        let catalog = self.replayed.as_ref().map_or(db, |(db, _)| db).catalog();
+        let catalog = recovered.catalog();
         let header = db.header();
         let large = large_page_tags(header.file_format_revision, header.page_size);
         let mut schemas: HashMap<String, Option<(TableSchema, Arc<Columns>)>> = HashMap::new();

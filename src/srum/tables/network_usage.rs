@@ -4,7 +4,7 @@
 use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
-use crate::RowIter;
+use crate::{Row, RowIter};
 
 pub const TABLE_GUID: &str = "{973F5D5C-1D90-4944-BE8E-24B94231A174}";
 
@@ -36,6 +36,32 @@ impl<'a> NetworkUsageIter<'a> {
     pub fn incomplete_scan(&self) -> Option<IncompleteScan> {
         self.rows.incomplete_scan()
     }
+
+    /// The page the event just returned is on.
+    pub(crate) fn page(&self) -> Option<u32> {
+        self.rows.current_page()
+    }
+}
+
+impl NetworkUsage {
+    /// `None` for a row without the columns every event has.
+    pub(crate) fn from_row(row: &Row) -> Option<Self> {
+        let auto_inc_id = row.get_i64("AutoIncId")?;
+        let timestamp = row.get_datetime("TimeStamp")?;
+        let app_id = row.get_i64("AppId")?;
+        let user_id = row.get_i64("UserId")?;
+        Some(NetworkUsage {
+            auto_inc_id,
+            timestamp,
+            app_id,
+            user_id,
+            interface_luid: row.get_i64("InterfaceLuid"),
+            l2_profile_id: row.get_i64("L2ProfileId"),
+            l2_profile_flags: row.get_i64("L2ProfileFlags"),
+            bytes_sent: row.get_i64("BytesSent"),
+            bytes_received: row.get_i64("BytesRecvd"),
+        })
+    }
 }
 
 impl<'a> Iterator for NetworkUsageIter<'a> {
@@ -44,33 +70,10 @@ impl<'a> Iterator for NetworkUsageIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let row = self.rows.next()?;
-            let Some(auto_inc_id) = row.get_i64("AutoIncId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(timestamp) = row.get_datetime("TimeStamp") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(app_id) = row.get_i64("AppId") else {
-                self.rows.reject();
-                continue;
-            };
-            let Some(user_id) = row.get_i64("UserId") else {
-                self.rows.reject();
-                continue;
-            };
-            return Some(NetworkUsage {
-                auto_inc_id,
-                timestamp,
-                app_id,
-                user_id,
-                interface_luid: row.get_i64("InterfaceLuid"),
-                l2_profile_id: row.get_i64("L2ProfileId"),
-                l2_profile_flags: row.get_i64("L2ProfileFlags"),
-                bytes_sent: row.get_i64("BytesSent"),
-                bytes_received: row.get_i64("BytesRecvd"),
-            });
-        } // loop
+            match NetworkUsage::from_row(&row) {
+                Some(event) => return Some(event),
+                None => self.rows.reject(),
+            }
+        }
     }
 }
