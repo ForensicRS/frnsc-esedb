@@ -41,10 +41,18 @@ fn database(signature: u8, log_signature: [u8; 28], clean: bool) -> Vec<u8> {
 
 /// The `ual.total_accesses` and deleted mark of each record of each database, and the errors.
 fn parse(test: &str, records: &[Vec<u8>]) -> (Vec<(String, i64, bool)>, Vec<String>) {
-    let mut other = SIGNATURE;
-    other[0] ^= 0xFF;
+    parse_named(test, records, true)
+}
+
+/// [`parse`] with `Other.mdb` a copy of `Current.mdb`, shut down cleanly or not.
+fn parse_named(
+    test: &str,
+    records: &[Vec<u8>],
+    other_clean: bool,
+) -> (Vec<(String, i64, bool)>, Vec<String>) {
     let mut log = crate::fixtures::logs::LogBuilder::new(1, 8);
-    log.attach(DBID, SIGNATURE);
+    log.attach(DBID, SIGNATURE)
+        .attached_from("C:\\Windows\\system32\\LogFiles\\Sum\\Current.mdb");
     for r in records {
         log.record(r);
     }
@@ -61,7 +69,7 @@ fn parse(test: &str, records: &[Vec<u8>]) -> (Vec<(String, i64, bool)>, Vec<Stri
         )
         .with_file(
             format!("{SUM}/Other.mdb"),
-            database(other[0], signature, true),
+            database(SIGNATURE[0], signature, other_clean),
         )
         .with_file(format!("{SUM}/SVC00001.log"), log);
     let sources = TriageSources::builder()
@@ -109,6 +117,29 @@ fn a_committed_delete_is_a_record_of_its_own_database_only() {
         ]
     );
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// UAL copies Current.mdb into the yearly files, signature and all.
+#[test]
+fn a_yearly_copy_of_current_gets_none_of_its_changes() {
+    let records = [begin(), versioned(32, 0, 5, 3), commit()];
+    let (rows, errors) = parse_named("copy", &records, false);
+    assert_eq!(
+        rows,
+        [
+            record("Current.mdb", 20, false),
+            record("Current.mdb", 10, true),
+            record("Other.mdb", 10, false),
+            record("Other.mdb", 20, false),
+        ]
+    );
+    // Dirty and not the file the logs attach: said, and read as it is.
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("Other.mdb") && e.contains("AttachedAs")),
+        "{errors:?}"
+    );
 }
 
 #[test]

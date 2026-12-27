@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Log replay gave a copy of a database (UAL's yearly files are copies of `Current.mdb`) the
+  original's changes, since copies keep its signature: the attached file name must now match
+  (`EseDb::with_file_name`, `ReplayError::AttachedAs`).
 - The archived logs of a log set called `edb` (`edb00001.log`, …) were not found, since the
   whole name reads as hex digits: only the current log was seen.
 - Only the first database of a log's attachment list was found.

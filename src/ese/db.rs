@@ -52,6 +52,8 @@ pub struct EseDb {
     /// `iter_rows()` call on a table with long text/binary columns re-walked
     /// the entire LV B-tree from scratch.
     lv_cache: RwLock<HashMap<u32, Arc<LongValueStore>>>,
+    /// The name of the file it was read from, when known.
+    file_name: Option<String>,
 }
 
 impl EseDb {
@@ -61,7 +63,22 @@ impl EseDb {
     pub fn open(path: impl AsRef<Path>) -> ForensicResult<Self> {
         let reader = FileReader::open(path.as_ref())
             .map_err(|e| ForensicError::io_error_with_source(e, "Cannot open ESE file"))?;
-        Self::from_reader(Box::new(reader))
+        let db = Self::from_reader(Box::new(reader))?;
+        Ok(match path.as_ref().file_name() {
+            Some(name) => db.with_file_name(name.to_string_lossy()),
+            None => db,
+        })
+    }
+
+    /// Says which file the database was read from. Log replay then asks the logs to attach that
+    /// name, since copies of a database keep its signature. [`Self::open`] says it itself.
+    pub fn with_file_name(mut self, name: impl Into<String>) -> Self {
+        self.file_name = Some(name.into());
+        self
+    }
+
+    pub fn file_name(&self) -> Option<&str> {
+        self.file_name.as_deref()
     }
 
     /// Parse an ESE database from an in-memory byte vector.
@@ -93,6 +110,7 @@ impl EseDb {
         };
         let catalog = Catalog::from_db(reader.as_ref(), &header)?;
         Ok(Self {
+            file_name: None,
             reader,
             header,
             catalog,

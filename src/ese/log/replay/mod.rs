@@ -19,7 +19,7 @@ use crate::ese::catalog::{self, CATALOG_ROOT_PAGE, Defined};
 use crate::ese::lgpos::Lgpos;
 use crate::ese::log::record::{le_u16, le_u32, le_u64, type_name};
 use crate::ese::log::stream::{RecordStream, StreamError, StreamErrorKind};
-use crate::ese::log::survey::{follow_attachment, moved_pages};
+use crate::ese::log::survey::{follow_attachment, moved_pages, same_file};
 use crate::ese::reader::PageReader;
 
 use self::page::EditPage;
@@ -146,6 +146,9 @@ pub enum Event {
 pub enum ReplayError {
     /// The logs never attach the database.
     NotAttached,
+    /// The logs attach a database with this signature, but from a file of another name: this
+    /// one is a copy, or was renamed.
+    AttachedAs(String),
     /// A record that changes this database in a way not replayed yet.
     Unsupported {
         kind: u8,
@@ -701,8 +704,19 @@ impl<'a, 'e> Replay<'a, 'e> {
             .and_then(|log| log.params())
             .into_iter()
             .flat_map(|params| &params.attachments)
-            .find(|a| a.database_signature.raw == signature)
+            .find(|a| {
+                a.database_signature.raw == signature
+                    && same_file(&a.database_path, self.db.file_name())
+            })
             .map(|a| a.dbid);
+        // Where the signature was attached from, when not from a file of this name.
+        let elsewhere = logs
+            .first()
+            .and_then(|log| log.params())
+            .into_iter()
+            .flat_map(|params| &params.attachments)
+            .find(|a| a.database_signature.raw == signature)
+            .map(|a| a.database_path.clone());
         let mut attached = current.is_some();
         let mut logs = logs;
         loop {
@@ -728,7 +742,7 @@ impl<'a, 'e> Replay<'a, 'e> {
                         break;
                     }
                 };
-                follow_attachment(&record.bytes, &signature, &mut current);
+                follow_attachment(&record.bytes, &signature, self.db.file_name(), &mut current);
                 attached |= current.is_some();
                 self.record(&record.bytes, record.at, current);
             }
@@ -764,7 +778,10 @@ impl<'a, 'e> Replay<'a, 'e> {
             self.close_macro(records, false);
         }
         if !attached {
-            self.fail(ReplayError::NotAttached);
+            self.fail(match elsewhere {
+                Some(path) => ReplayError::AttachedAs(path),
+                None => ReplayError::NotAttached,
+            });
         }
     }
 
@@ -3594,6 +3611,24 @@ pub(crate) mod tst {
         dropped[36..40].copy_from_slice(&CATALOG_PAGE.to_le_bytes());
         let records = vec![begin(), replace(0, 5, 2, 1, "uno"), dropped, commit()];
         (db, records)
+    }
+
+    /// A database that knows its file name is only replayed by logs that attach that name:
+    /// copies of a database keep its signature.
+    #[test]
+    fn a_copy_under_another_name_gets_none_of_the_originals_changes() {
+        let records = [begin(), insert(2, 5, 3, "three"), commit()];
+        let copy = database(5).with_file_name("copy.edb");
+        let (result, events) = run_files("copy", files(&records, 4), &copy, 1 << 20);
+        assert_eq!(
+            result.err(),
+            Some(ReplayError::AttachedAs("C:\\db.edb".to_string()))
+        );
+        assert!(changes(&events).is_empty());
+        let own = database(5).with_file_name("DB.EDB");
+        let (result, events) = run_files("own", files(&records, 4), &own, 1 << 20);
+        assert_eq!(names(&result.unwrap().0), ["one", "two", "three"]);
+        assert_eq!(changes(&events).len(), 1);
     }
 
     /// [`files`] starting at generation `first`.

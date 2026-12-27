@@ -97,7 +97,13 @@ fn delete(table: &str, line: u16, before: u64, version: u32) -> Vec<u8> {
 
 /// The records and the errors of a run over the database and the log of `records`.
 fn parse(test: &str, records: &[Vec<u8>], clean: bool) -> (Vec<ForensicData>, Vec<String>) {
-    let log = files(records, 8).remove(0);
+    let mut log = crate::fixtures::logs::LogBuilder::new(1, 8);
+    log.attach(DBID, SIGNATURE)
+        .attached_from("C:\\Windows\\System32\\sru\\SRUDB.dat");
+    for r in records {
+        log.record(r);
+    }
+    let log = log.build().remove(0);
     let dir = std::env::temp_dir().join(format!("esedb-srum-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("SRU00001.log"), &log).unwrap();

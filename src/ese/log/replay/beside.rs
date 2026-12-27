@@ -122,6 +122,10 @@ pub(crate) fn recover(
     fs: &Arc<dyn FileSystem>,
     path: &FPath,
 ) -> (EseDb, ForensicResult<Option<Logged>>) {
+    let file = match path.file_name() {
+        Some(name) => file.with_file_name(name),
+        None => file,
+    };
     if !file.header().requires_log_replay() {
         return (file, Ok(None));
     }

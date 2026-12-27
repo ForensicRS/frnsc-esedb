@@ -119,9 +119,37 @@ pub(super) fn moved_pages(record: &[u8]) -> Option<(u8, Vec<u32>)> {
     Some((dbid, pages))
 }
 
+/// Whether the database attached from `path` can be the file called `name`.
+pub(super) fn same_file(path: &str, name: Option<&str>) -> bool {
+    let attached = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    name.is_none_or(|name| attached.eq_ignore_ascii_case(name))
+}
+
+/// Whether `record` names a file called `name`: a path in it ends in that, in UTF-16.
+fn names_file(record: &[u8], name: &str) -> bool {
+    let units: Vec<u16> = std::iter::once(u16::from(b'\\'))
+        .chain(name.encode_utf16())
+        .collect();
+    let fold = |unit: u16| match u8::try_from(unit) {
+        Ok(byte) => u16::from(byte.to_ascii_lowercase()),
+        Err(_) => unit,
+    };
+    record.windows(units.len() * 2).any(|window| {
+        window
+            .chunks_exact(2)
+            .zip(&units)
+            .all(|(pair, &unit)| fold(u16::from_le_bytes([pair[0], pair[1]])) == fold(unit))
+    })
+}
+
 /// Keeps `current`, the id of the database with `signature`, up to date with a record that
-/// attaches or detaches one.
-pub(super) fn follow_attachment(record: &[u8], signature: &[u8; 28], current: &mut Option<u8>) {
+/// attaches or detaches one. A record that names a file not called `name` is another database's.
+pub(super) fn follow_attachment(
+    record: &[u8],
+    signature: &[u8; 28],
+    name: Option<&str>,
+    current: &mut Option<u8>,
+) {
     let signature_at = match record.first() {
         // CreateDB, AttachDB
         Some(14) => Some(12),
@@ -133,7 +161,10 @@ pub(super) fn follow_attachment(record: &[u8], signature: &[u8; 28], current: &m
     let Some(&dbid) = record.get(3) else {
         return;
     };
-    if signature_at.is_some_and(|at| record.get(at..at + 28) == Some(&signature[..])) {
+    if signature_at.is_some_and(|at| {
+        record.get(at..at + 28) == Some(&signature[..])
+            && name.is_none_or(|name| names_file(record.get(at + 28..).unwrap_or_default(), name))
+    }) {
         *current = Some(dbid);
     } else if *current == Some(dbid) {
         // The id is free or names another database now.
@@ -163,7 +194,9 @@ pub fn survey(db: &EseDb, set: &EseLogSet) -> ForensicResult<Survey> {
         .and_then(|log| log.params())
         .into_iter()
         .flat_map(|params| &params.attachments)
-        .find(|a| a.database_signature.raw == signature)
+        .find(|a| {
+            a.database_signature.raw == signature && same_file(&a.database_path, db.file_name())
+        })
         .map(|a| a.dbid);
 
     let mut survey = Survey {
@@ -191,7 +224,7 @@ pub fn survey(db: &EseDb, set: &EseLogSet) -> ForensicResult<Survey> {
             continue;
         };
         *survey.records.entry(kind).or_default() += 1;
-        follow_attachment(&record, &signature, &mut current);
+        follow_attachment(&record, &signature, db.file_name(), &mut current);
         survey.attached_as = current.or(survey.attached_as);
         if let Some(page) = page_ref(&record) {
             if Some(page.dbid) != current {
