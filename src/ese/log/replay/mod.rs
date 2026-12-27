@@ -22,7 +22,7 @@ use crate::ese::log::stream::{RecordStream, StreamError, StreamErrorKind};
 use crate::ese::log::survey::{follow_attachment, moved_pages, same_file};
 use crate::ese::reader::PageReader;
 
-use self::page::EditPage;
+use self::page::{EditPage, UNKNOWN};
 use self::record::{Op, RowRecord, Undone, after_image};
 use super::{EseLogSet, LogFile};
 
@@ -33,6 +33,7 @@ pub(crate) use beside::{
 pub mod history;
 
 pub use beside::logs_beside;
+mod memory;
 mod merge;
 mod page;
 mod record;
@@ -313,6 +314,8 @@ struct Replay<'a, 'e> {
     trees: HashMap<u32, (u32, bool)>,
     /// The names those rows give tables, by object id.
     named: HashMap<u32, String>,
+    /// Set in a replay that only remembers what the lines held: see [`memory`].
+    memory: Option<memory::Memory>,
 }
 
 /// The page `number` of `db`'s file.
@@ -376,6 +379,21 @@ struct Applied {
     after: Option<Vec<u8>>,
     /// The deleted data an insert over its key wrote over: needed to undo it, not a change.
     replaced: Option<Vec<u8>>,
+    /// The record that put the data there, as far as the logs read say.
+    before_from: Option<Lgpos>,
+}
+
+/// Whether the operation leaves a line with data the record itself gives.
+fn writes_data(op: &Op<'_>) -> bool {
+    matches!(
+        op,
+        Op::Insert { .. }
+            | Op::FlagInsertReplace { .. }
+            | Op::Replace { .. }
+            | Op::ReplaceDiff { .. }
+            | Op::Delta { .. }
+            | Op::Undo { .. }
+    )
 }
 
 /// Applies `record` to `page`, taking what an undo needs from `saved`.
@@ -394,6 +412,18 @@ fn apply(
             .unwrap_or_default()
     };
     let mut change = Applied::default();
+    // A line nothing was told about: only a remembering replay has them.
+    let unknown = !matches!(record.op, Op::Insert { .. })
+        && page.line(line).is_some_and(|(f, _)| f & UNKNOWN != 0);
+    let from = page.from(line);
+    if unknown
+        && matches!(
+            record.op,
+            Op::ReplaceDiff { .. } | Op::Delta { .. } | Op::Undo { .. }
+        )
+    {
+        return Ok(change);
+    }
     match record.op {
         Op::Insert {
             prefix,
@@ -425,6 +455,9 @@ fn apply(
             let old = value.get(at..).ok_or(Page)?.to_vec();
             change.key = key_of(page);
             let mut flags = flags | version;
+            if matches!(record.op, Op::Replace { .. } | Op::FlagInsertReplace { .. }) {
+                flags &= !UNKNOWN;
+            }
             match record.op {
                 Op::FlagInsert { .. } => {
                     flags &= !DELETED;
@@ -522,6 +555,10 @@ fn apply(
         }
         Op::UndoInfo { .. } => return Err(Record),
     }
+    if unknown {
+        (change.before, change.replaced) = (None, None);
+    }
+    change.before_from = from;
     Ok(change)
 }
 
@@ -664,10 +701,18 @@ impl<'a, 'e> Replay<'a, 'e> {
             listing,
             trees: HashMap::new(),
             named: HashMap::new(),
+            memory: None,
         }
     }
 
     fn fail(&mut self, error: ReplayError) {
+        // A remembering replay never refuses: it forgets what it can no longer follow.
+        if self.memory.is_some() {
+            if let ReplayError::Mismatch { page, .. } | ReplayError::BadPage { page, .. } = error {
+                self.forget_page(page);
+            }
+            return;
+        }
         // Nothing is applied while only listing, so what can't be applied doesn't matter.
         if self.listing && matches!(error, ReplayError::Unsupported { .. }) {
             return;
@@ -900,7 +945,8 @@ impl<'a, 'e> Replay<'a, 'e> {
     /// Whether records at `at` are applied to pages: recovery skips what was logged before
     /// the database was attached.
     fn applies(&self, at: Lgpos) -> bool {
-        self.failed.is_none() && !self.listing && at > self.db.header().attach_position
+        self.memory.is_some()
+            || (self.failed.is_none() && !self.listing && at > self.db.header().attach_position)
     }
 
     /// The furthest page the database may grow to: the budget bounds what it gains.
@@ -914,7 +960,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         self.pages
             .get(&number)
             .map(EditPage::dbtime)
-            .or_else(|| file_dbtime(self.db, number))
+            .or_else(|| file_dbtime(self.db, number).filter(|_| self.memory.is_none()))
     }
 
     /// A split or merge record of no macro: nothing to do if every page it touches is past it.
@@ -931,6 +977,12 @@ impl<'a, 'e> Replay<'a, 'e> {
         let Some((pages, after)) = parsed else {
             return self.fail(ReplayError::BadRecord { kind, at });
         };
+        if self.memory.is_some() {
+            for page in pages {
+                self.forget_page(page);
+            }
+            return;
+        }
         let behind = pages
             .into_iter()
             .find(|&page| self.dbtime_of(page).is_none_or(|dbtime| dbtime < after));
@@ -986,6 +1038,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             return;
         };
         let number = root.page;
+        self.ensure(number, 0, root.dbtime_before, 0);
         let Some((mut page, held)) = self.page(number) else {
             return self.fail(ReplayError::BadPage { page: number, at });
         };
@@ -1052,6 +1105,12 @@ impl<'a, 'e> Replay<'a, 'e> {
             return self.fail(ReplayError::BadRecord { kind: 48, at });
         };
         let (root, dbtime, before) = (le_u32(bytes, 4), le_u64(bytes, 8), le_u64(bytes, 16));
+        if self.memory.is_some() {
+            for entry in list.chunks_exact(16) {
+                self.forget_page(le_u32(entry, 8));
+            }
+            return self.forget_page(root);
+        }
         let result = list
             .chunks_exact(16)
             .try_for_each(|entry| {
@@ -1220,6 +1279,9 @@ impl<'a, 'e> Replay<'a, 'e> {
         if self.held <= self.options.max_bytes {
             return;
         }
+        if self.memory.is_some() {
+            return self.drop_oldest();
+        }
         self.fail(ReplayError::Budget);
         for state in self.sessions.values_mut() {
             let freed = state.undo.clear();
@@ -1272,8 +1334,11 @@ impl<'a, 'e> Replay<'a, 'e> {
         });
         let (mut change, mut verified, mut in_file) = (None, false, false);
         let mut rows = true;
-        let apply_it = happened && self.failed.is_none() && !self.listing && !before_attach;
+        let remembering = self.memory.is_some();
+        let apply_it =
+            happened && (remembering || (self.failed.is_none() && !self.listing && !before_attach));
         if apply_it {
+            self.ensure_for(&record);
             match self.page(record.page) {
                 // Unreadable and yet past the record: there is nothing to redo.
                 None => match file_dbtime(self.db, record.page) {
@@ -1317,6 +1382,9 @@ impl<'a, 'e> Replay<'a, 'e> {
                         match apply(&mut page, &record, saved, size) {
                             Ok(applied) if page.to_bytes().is_some() => {
                                 page.set_dbtime(record.dbtime);
+                                if writes_data(&record.op) && page.known(record.line) {
+                                    page.stamp(record.line, at);
+                                }
                                 self.remember(&record, Some(&applied));
                                 self.report.applied += 1;
                                 self.keep(record.page, page);
@@ -1378,6 +1446,9 @@ impl<'a, 'e> Replay<'a, 'e> {
             return;
         }
         let change = change.unwrap_or_else(|| unverified(record));
+        if self.memory.is_some() {
+            return self.note(record.page, at, &change);
+        }
         // A row of a change that was given up names nothing.
         if record.tree == CATALOG_ROOT_PAGE && !abandoned {
             self.learn(change.after.as_deref());
@@ -1465,6 +1536,9 @@ impl<'a, 'e> Replay<'a, 'e> {
             self.held = self.held.saturating_sub(page.weight());
             return Some((page, true));
         }
+        if self.memory.is_some() {
+            return None;
+        }
         load(self.db, number).map(|page| (page, false))
     }
 
@@ -1473,6 +1547,7 @@ impl<'a, 'e> Replay<'a, 'e> {
             self.last_dbtime = self.last_dbtime.max(page.dbtime());
             self.held += page.weight();
             self.pages.insert(number, page);
+            self.check(number);
             self.check_budget();
         }
     }

@@ -7,7 +7,7 @@
 
 use crate::ese::log::record::{le_u16, le_u32, le_u64};
 
-use super::page::EditPage;
+use super::page::{EditPage, UNKNOWN};
 use super::record::{Op, RowRecord};
 use super::{Applied, COMPRESSED, DELETED, LEAF, Replay, ReplayError, VERSION, node_parts};
 use crate::ese::lgpos::Lgpos;
@@ -179,7 +179,7 @@ pub(super) struct Operation<'a> {
 
 impl Operation<'_> {
     /// Puts the operation into the lines of the leaf, giving what it did to its node.
-    fn apply(&self, lines: &mut Vec<Line>, split: &Split<'_>) -> Option<Applied> {
+    fn apply(&self, lines: &mut Vec<Line>, split: &Split<'_>, logged: Lgpos) -> Option<Applied> {
         let at = split.line_oper;
         let version = if self.record.versioned { VERSION } else { 0 };
         let mut applied = Applied::default();
@@ -203,7 +203,7 @@ impl Operation<'_> {
                         flags: version,
                         key: applied.key.clone(),
                         data: data.to_vec(),
-                        from: None,
+                        from: Some(logged),
                     },
                 );
             }
@@ -211,17 +211,24 @@ impl Operation<'_> {
                 let left = at < split.line_split;
                 let line = lines.get_mut(at)?;
                 applied.key = line.key.clone();
-                applied.before = Some(std::mem::replace(&mut line.data, data.to_vec()));
+                let known = line.flags & UNKNOWN == 0;
+                let before = std::mem::replace(&mut line.data, data.to_vec());
+                applied.before = Some(before).filter(|_| known);
+                applied.before_from = line.from.replace(logged);
                 applied.after = Some(data.to_vec());
+                line.flags &= !UNKNOWN;
                 // The page that keeps the line writes it anew, without its old flags.
                 line.flags = if left { version } else { line.flags | version };
             }
             (OPER_FLAG_INSERT_REPLACE, &Op::FlagInsertReplace { data, .. }) => {
                 let line = lines.get_mut(at)?;
                 applied.key = line.key.clone();
-                applied.replaced = Some(std::mem::replace(&mut line.data, data.to_vec()));
+                let known = line.flags & UNKNOWN == 0;
+                let replaced = std::mem::replace(&mut line.data, data.to_vec());
+                applied.replaced = Some(replaced).filter(|_| known);
+                applied.before_from = line.from.replace(logged);
                 applied.after = Some(data.to_vec());
-                line.flags = (line.flags & !DELETED) | version;
+                line.flags = (line.flags & !(DELETED | UNKNOWN)) | version;
             }
             _ => return None,
         }
@@ -239,13 +246,30 @@ impl Replay<'_, '_> {
         at: Lgpos,
     ) -> Result<Option<Applied>, ReplayError> {
         let mut applied = None;
+        for split in levels {
+            let adds = split.new_flags & LEAF != 0 && split.oper == OPER_INSERT;
+            let lines = split.lines.saturating_sub(usize::from(adds));
+            self.ensure(split.page, split.object, split.dbtime_before, lines);
+            if split.new != 0 {
+                self.ensure(split.right, split.object, split.right_before, 0);
+            }
+        }
         for (level, split) in levels.iter().enumerate() {
             let child = levels.get(level + 1).filter(|child| child.new != 0);
-            if split.new == 0 {
-                self.add_separator(split, child, at)?;
+            let done = if split.new == 0 {
+                self.add_separator(split, child, at).map(|()| None)
             } else {
-                let done = self.split_page(split, child, operation, at)?;
-                applied = applied.or(done);
+                self.split_page(split, child, operation, at)
+            };
+            match done {
+                Ok(done) => applied = applied.or(done),
+                // What is only remembered forgets a level it cannot follow, and goes on.
+                Err(_) if self.memory.is_some() => {
+                    for page in split.pages() {
+                        self.forget_page(page);
+                    }
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(applied)
@@ -377,7 +401,7 @@ impl Replay<'_, '_> {
         let mut applied = None;
         if split.new_flags & LEAF != 0 && split.oper != OPER_NONE {
             let operation = operation.ok_or_else(bad)?;
-            applied = Some(operation.apply(&mut lines, split).ok_or_else(bad)?);
+            applied = Some(operation.apply(&mut lines, split, at).ok_or_else(bad)?);
         } else if let Some(child) = child {
             if split.oper == OPER_INSERT {
                 if split.line_oper > lines.len() {
@@ -419,6 +443,7 @@ impl Replay<'_, '_> {
                 self.held = self.held.saturating_sub(old.weight());
             }
             self.done(split.new, page, split.dbtime, at)?;
+            self.counted(split.new);
         }
 
         if let Some(mut page) = source {
@@ -451,6 +476,7 @@ impl Replay<'_, '_> {
                 page.set_next(split.new);
             }
             self.done(number, page, split.dbtime, at)?;
+            self.counted(number);
         }
 
         self.relink(split, at)?;

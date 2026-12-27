@@ -8,7 +8,7 @@
 use crate::ese::lgpos::Lgpos;
 use crate::ese::log::record::{le_u16, le_u32, le_u64};
 
-use super::page::EditPage;
+use super::page::{EditPage, UNKNOWN};
 use super::split::{Line, lines_of, unpack};
 use super::{DELETED, Replay, ReplayError};
 
@@ -102,10 +102,30 @@ impl Replay<'_, '_> {
         if neighbour_twice || destination == Some(0) {
             return Err(bad);
         }
+        self.ensure(leaf.page, 0, leaf.dbtime_before, leaf.lines_from);
+        self.ensure(left, 0, leaf.left_before, 0);
+        self.ensure(right, 0, leaf.right_before, 0);
         for (level, child) in above.iter().zip(&path[1..]) {
-            self.merge_above(level, child, leaf, at)?;
+            self.ensure(
+                level.page,
+                0,
+                child.parent_before,
+                level.line.saturating_add(1),
+            );
+            match self.merge_above(level, child, leaf, at) {
+                Err(_) if self.memory.is_some() => self.forget_page(level.page),
+                done => done?,
+            }
         }
-        self.merge_leaf(leaf, destination, at)
+        match self.merge_leaf(leaf, destination, at) {
+            Err(_) if self.memory.is_some() => {
+                for page in leaf.pages() {
+                    self.forget_page(page);
+                }
+                Ok(())
+            }
+            done => done,
+        }
     }
 
     /// A level above the leaf: its node for the level below goes, or gets another key.
@@ -212,6 +232,14 @@ impl Replay<'_, '_> {
                 }
                 let prefix = page.external().to_vec();
                 let first = if rightward { 0 } else { page.len() };
+                // Which lines go over, and past how many, must both be known to say where
+                // each of them lands.
+                let guessed = lines.iter().any(|l| l.flags & UNKNOWN != 0)
+                    || (!rightward && !self.counts(neighbour));
+                if self.memory.is_some() && guessed {
+                    self.forget_page(neighbour);
+                    continue;
+                }
                 // A line flagged deleted is not carried over.
                 for (to, line) in (first..).zip(lines.iter().filter(|l| l.flags & DELETED == 0)) {
                     let (flags, value) = line.encode(&prefix);
