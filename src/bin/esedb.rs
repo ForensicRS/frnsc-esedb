@@ -114,6 +114,7 @@ impl Totals {
         self.scan.flagged_deleted += scan.flagged_deleted;
         self.scan.carved += scan.carved;
         self.scan.never_committed += scan.never_committed;
+        self.scan.file_only += scan.file_only;
         self.scan.rejected += scan.rejected;
         self.incomplete.extend(incomplete(table, scan.incomplete));
     }
@@ -132,7 +133,9 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
         .map_err(|e| format!("{dir}: {e}"))?
         .ok_or_else(|| format!("{dir} holds no log set of this database"))?;
     let needed = db.header().requires_log_replay();
-    Ok(match history(db, &set, Replaying::default(), visit) {
+    let read = history(db, &set, Replaying::default(), visit);
+    let stopped_at: Vec<String> = read.stopped_at.iter().map(|at| format!("{at:?}")).collect();
+    Ok(match read.replayed {
         Ok(replayed) => {
             let report = &replayed.report;
             let said = json!({
@@ -142,6 +145,7 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
                 "undone": report.undone.len(),
                 "pages_changed": report.pages_changed.len(),
                 "cut_off": report.cut_off.map(|at| format!("{at:?}")),
+                "stopped_at": stopped_at,
                 "uncommitted_partial": replayed.uncommitted.partial,
             });
             Recovery {
@@ -151,7 +155,11 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
         }
         Err(error) => Recovery {
             replayed: None,
-            said: json!({"needed": needed, "refused": error.to_string()}),
+            said: json!({
+                "needed": needed,
+                "refused": error.to_string(),
+                "stopped_at": stopped_at,
+            }),
         },
     })
 }
@@ -198,6 +206,8 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
     // those of its row.
     let mut listed = 0u64;
     let mut open = true;
+    // Whether any change names the table, and `row`'s changes with no columns to compare.
+    let (mut named, mut uncompared) = (false, 0u64);
     let recovery = match &args.logs {
         None => None,
         Some(dir) => Some(recover(&db, dir, &mut |entry| {
@@ -206,6 +216,17 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                 .table
                 .as_ref()
                 .is_some_and(|t| t.eq_ignore_ascii_case(&args.table));
+            named |= of_table;
+            let no_row = [&entry.before, &entry.after, &entry.overwritten]
+                .iter()
+                .all(|v| v.as_ref().is_none_or(|v| v.row.is_none()));
+            if matches!(args.command, Command::Row { .. })
+                && of_table
+                && !entry.change.long_value
+                && no_row
+            {
+                uncompared += 1;
+            }
             let wanted = match &args.command {
                 Command::History => args.table.is_empty() || of_table,
                 Command::Row { wanted } => of_table && holds(&entry, wanted),
@@ -223,6 +244,14 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
     if matches!(args.command, Command::History) {
         if let Some(e) = failed {
             return written(e);
+        }
+        // A mistyped name would read as a table nothing happened to.
+        if !args.table.is_empty()
+            && !named
+            && db.table(&args.table).is_err()
+            && current.table(&args.table).is_err()
+        {
+            return Err(format!("no table {}", args.table));
         }
         let mut summary = json!({"database": args.database, "changes": listed});
         if let Some(recovery) = &recovery {
@@ -262,6 +291,7 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                 });
                 if recovered.is_some() {
                     entry["remnants"]["never_committed"] = json!(scan.never_committed);
+                    entry["file_only_rows"] = json!(scan.file_only);
                 }
                 if put(out, &entry).is_break() {
                     break;
@@ -305,7 +335,8 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                         .map(|(c, _)| record.row.get(c).filter(|v| !v.is_null()))
                         .collect();
                     // A remnant whose column was not read may be this row: counted, not dropped.
-                    if record.state != State::Current && values.iter().any(Option::is_none) {
+                    let is_row = matches!(record.state, State::Current | State::FileOnly);
+                    if !is_row && values.iter().any(Option::is_none) {
                         unread += 1;
                     }
                     let hit = values
@@ -354,6 +385,10 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
     if let Some(recovery) = &recovery {
         summary["replay"] = recovery.said.clone();
         summary["never_committed"] = json!(counted(totals.scan.never_committed));
+        summary["file_only"] = json!(totals.scan.file_only);
+        if matches!(args.command, Command::Row { .. }) {
+            summary["changes_not_compared"] = json!(uncompared);
+        }
     }
     for (name, count) in totals.extra {
         summary[name] = json!(count);

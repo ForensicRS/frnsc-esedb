@@ -112,6 +112,8 @@ pub struct Change {
     pub abandoned: bool,
     /// The file's page already held this change.
     pub in_file: bool,
+    /// The number of the version the change made in its transaction; a rollback names it.
+    pub version: Option<u32>,
     /// The deleted data an insert wrote over, when the page was there to read it from.
     pub overwritten: Option<Vec<u8>>,
     /// The insert took a node already in the page flagged deleted.
@@ -128,6 +130,11 @@ pub enum Event {
     End {
         transaction: Transaction,
         outcome: Outcome,
+    },
+    /// Reading the logs stopped at `at`: a damaged or missing part. Where there are later logs
+    /// and nothing is applied any more, listing goes on with them.
+    Gap {
+        at: Lgpos,
     },
 }
 
@@ -693,29 +700,58 @@ impl<'a, 'e> Replay<'a, 'e> {
             .find(|a| a.database_signature.raw == signature)
             .map(|a| a.dbid);
         let mut attached = current.is_some();
-        for item in RecordStream::new(logs) {
-            let record = match item {
-                Ok(record) => record,
-                Err(error) => {
-                    // A record left unfinished ends the logs. So does a damaged segment in
-                    // the newest one, past what the database requires: with later logs
-                    // unread it would leave a hole.
-                    let torn = (error.kind == StreamErrorKind::Unfinished
-                        && error.at.generation >= last)
-                        || (error.kind == StreamErrorKind::BadChecksum
-                            && error.at.generation > last
-                            && error.at.generation == newest);
-                    if torn || self.listing {
-                        self.report.cut_off = Some(error.at);
-                    } else {
-                        self.fail(ReplayError::Stream(error));
+        let mut logs = logs;
+        loop {
+            let mut stopped = None;
+            for item in RecordStream::new(logs) {
+                let record = match item {
+                    Ok(record) => record,
+                    Err(error) => {
+                        // A record left unfinished ends the logs. So does a damaged segment
+                        // in the newest one, past what the database requires: with later
+                        // logs unread it would leave a hole.
+                        let torn = (error.kind == StreamErrorKind::Unfinished
+                            && error.at.generation >= last)
+                            || (error.kind == StreamErrorKind::BadChecksum
+                                && error.at.generation > last
+                                && error.at.generation == newest);
+                        if torn || self.listing {
+                            self.report.cut_off.get_or_insert(error.at);
+                        } else {
+                            self.fail(ReplayError::Stream(error));
+                        }
+                        stopped = Some(error);
+                        break;
                     }
-                    break;
-                }
+                };
+                follow_attachment(&record.bytes, &signature, &mut current);
+                attached |= current.is_some();
+                self.record(&record.bytes, record.at, current);
+            }
+            let Some(error) = stopped else {
+                break;
             };
-            follow_attachment(&record.bytes, &signature, &mut current);
-            attached |= current.is_some();
-            self.record(&record.bytes, record.at, current);
+            (self.events)(Event::Gap { at: error.at });
+            // With nothing applied any more, what later logs hold is still listed.
+            if !self.listing && self.failed.is_none() {
+                break;
+            }
+            // A missing generation is found on entering the log after it.
+            let from = match error.kind {
+                StreamErrorKind::MissingGeneration(_) => error.at.generation,
+                _ => error.at.generation.saturating_add(1),
+            };
+            let later = set
+                .generations()
+                .iter()
+                .filter(|&&g| g >= from)
+                .map(|&g| set.open_log(g))
+                .collect::<ForensicResult<Vec<LogFile>>>();
+            match later {
+                Ok(later) if !later.is_empty() => logs = later,
+                _ => break,
+            }
+            self.forget_transactions();
         }
         // Macros the logs end inside of never happened.
         let mut open: Vec<Vec<Held>> = std::mem::take(&mut self.macros).into_values().collect();
@@ -725,6 +761,22 @@ impl<'a, 'e> Replay<'a, 'e> {
         }
         if !attached {
             self.fail(ReplayError::NotAttached);
+        }
+    }
+
+    /// What is open across a gap can't be told how it ended: its changes get no outcome.
+    fn forget_transactions(&mut self) {
+        let mut open: Vec<Vec<Held>> = std::mem::take(&mut self.macros).into_values().collect();
+        open.sort_unstable_by_key(|records| records.first().map(|held| held.at));
+        for records in open {
+            self.close_macro(records, true);
+        }
+        for state in self.sessions.values_mut() {
+            let freed = state.undo.clear();
+            self.held = self.held.saturating_sub(freed);
+            state.changed = false;
+            state.level = 0;
+            state.number = state.number.wrapping_add(1);
         }
     }
 
@@ -1319,6 +1371,8 @@ impl<'a, 'e> Replay<'a, 'e> {
             key: change.key,
             before: change.before,
             after: change.after,
+            version: (record.versioned || matches!(record.op, Op::Undo { .. }))
+                .then_some(record.version),
             overwritten: change.replaced,
             reused: matches!(
                 record.op,
@@ -1676,7 +1730,7 @@ pub(crate) mod tst {
             .iter()
             .filter_map(|e| match e {
                 Event::Change(c) => Some(c.as_ref()),
-                Event::End { .. } => None,
+                Event::End { .. } | Event::Gap { .. } => None,
             })
             .collect()
     }
@@ -1686,7 +1740,7 @@ pub(crate) mod tst {
             .iter()
             .filter_map(|e| match e {
                 Event::End { outcome, .. } => Some(*outcome),
-                Event::Change(_) => None,
+                Event::Change(_) | Event::Gap { .. } => None,
             })
             .collect()
     }
@@ -3536,5 +3590,15 @@ pub(crate) mod tst {
         dropped[36..40].copy_from_slice(&CATALOG_PAGE.to_le_bytes());
         let records = vec![begin(), replace(0, 5, 2, 1, "uno"), dropped, commit()];
         (db, records)
+    }
+
+    /// [`files`] starting at generation `first`.
+    pub(crate) fn files_from(first: u32, records: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut log = LogBuilder::new(first, 8);
+        log.attach(DBID, SIGNATURE);
+        for r in records {
+            log.record(r);
+        }
+        log.build()
     }
 }

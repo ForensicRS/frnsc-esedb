@@ -1,7 +1,7 @@
 //! Every change a log set holds for a database, with its values as columns and what became of
 //! the transaction that made it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
@@ -10,6 +10,7 @@ use super::{
 use crate::EseDb;
 use crate::ese::column::{OwnedColumnValue, TableSchema, Tally};
 use crate::ese::db::{Columns, Row};
+use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
 use crate::ese::page::entries::table_value::TableValueEntry;
 use crate::ese::remnants::{State, not_read};
@@ -18,9 +19,9 @@ use crate::ese::tag::large_page_tags;
 /// What became of a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fate {
-    /// Its transaction committed. What a rollback inside it took back is listed as
-    /// [`ChangeKind::Undone`].
+    /// Its transaction committed.
     Committed,
+    /// Its transaction rolled back, or one inside the transaction took the change back.
     RolledBack,
     /// The logs end with its transaction open: recovery undoes it.
     Unfinished,
@@ -53,70 +54,51 @@ pub struct Entry<'a> {
     pub overwritten: Option<Version>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Insert {
-    /// A node no deleted record had, whose insert committed.
-    Fresh,
-    /// The same, taken back.
-    Never,
-}
-
 /// The nodes, by key and data, that an insert which never committed left flagged deleted: they
 /// are not deleted records.
 #[derive(Debug, Default)]
 pub struct Uncommitted {
-    nodes: HashMap<(String, Vec<u8>, Vec<u8>), Insert>,
+    nodes: HashSet<(String, Vec<u8>, Vec<u8>)>,
     held: usize,
-    /// Every insert was followed. If not, a flagged node may be one of these unknown to it.
+    /// Not every insert could be followed: a flagged node may be one of these unknown to it.
     pub partial: bool,
 }
 
 impl Uncommitted {
     pub fn contains(&self, table: &str, key: &[u8], data: &[u8]) -> bool {
-        let node = (table.to_string(), key.to_vec(), data.to_vec());
-        self.nodes.get(&node) == Some(&Insert::Never)
+        self.nodes
+            .contains(&(table.to_string(), key.to_vec(), data.to_vec()))
     }
 
     fn follow(&mut self, change: &Change, fate: Fate, max: usize) {
         let Some(table) = change.table.as_ref().filter(|_| !change.long_value) else {
             return;
         };
-        let committed = !matches!(fate, Fate::RolledBack | Fate::Unfinished);
-        // The data the node held: what was inserted, or what was there to take back.
-        let data = match change.kind {
-            ChangeKind::Inserted => change.after.as_ref(),
-            ChangeKind::Undone if change.takes_back == Some(ChangeKind::Inserted) => {
-                change.before.as_ref()
-            }
-            _ => return,
-        };
-        let Some(data) = data.filter(|_| fate != Fate::GivenUp) else {
+        let Some(data) = change.after.as_ref() else {
             return;
         };
         let node = (table.clone(), change.key.clone(), data.clone());
-        let insert = match change.kind {
-            // Over a deleted node the data there may well be a record's. A real insert of
-            // the same data makes it one.
-            ChangeKind::Inserted if change.reused => {
-                if committed {
-                    self.nodes.remove(&node);
+        // An insert over a deleted node leaves a record's place, not a node of its own.
+        let made = change.kind == ChangeKind::Inserted && !change.reused;
+        match fate {
+            Fate::RolledBack | Fate::Unfinished if made && !self.nodes.contains(&node) => {
+                let weight = 96 + node.0.len() + node.1.len() + node.2.len();
+                if self.held.saturating_add(weight) > max {
+                    self.partial = true;
+                    return;
                 }
-                return;
+                self.held += weight;
+                self.nodes.insert(node);
             }
-            ChangeKind::Inserted if committed => Insert::Fresh,
-            ChangeKind::Inserted => Insert::Never,
-            _ if self.nodes.contains_key(&node) => Insert::Never,
-            _ => return,
-        };
-        if !self.nodes.contains_key(&node) {
-            let weight = 96 + node.0.len() + node.1.len() + node.2.len();
-            if self.held.saturating_add(weight) > max {
-                self.partial = true;
-                return;
+            // The same bytes committed there later: flagged, they are a record's.
+            Fate::Committed | Fate::NoTransaction
+                if matches!(change.kind, ChangeKind::Inserted | ChangeKind::Updated) =>
+            {
+                self.nodes.remove(&node);
             }
-            self.held += weight;
+            Fate::Unknown if made => self.partial = true,
+            _ => {}
         }
-        self.nodes.insert(node, insert);
     }
 }
 
@@ -127,30 +109,49 @@ pub struct Replayed {
     pub uncommitted: Uncommitted,
 }
 
-/// What an outcome costs while kept.
+/// What an outcome, or a version a rollback took back, costs while kept.
 const OUTCOME_WEIGHT: usize = 32;
+
+/// What reading a log set for its history gave.
+pub struct History {
+    /// The recovered database, or why there is none.
+    pub replayed: Result<Replayed, ReplayError>,
+    /// Where reading stopped: what a damaged or missing part holds is not listed.
+    pub stopped_at: Vec<Lgpos>,
+}
 
 /// Replays `set` over `db` and gives `visit` every change the logs hold, in log order, also when
 /// the replay is refused.
 ///
 /// The logs are read twice: how a transaction ended comes after its changes. Rows are decoded
 /// with the recovered catalog, or the file's when there is none, and long values are not
-/// followed.
+/// followed. Both readings hold pages, so up to about three times `options.max_bytes` is held.
 pub fn history(
     db: &EseDb,
     set: &EseLogSet,
     options: Options,
     visit: &mut dyn FnMut(Entry<'_>),
-) -> Result<Replayed, ReplayError> {
+) -> History {
     let mut outcomes: HashMap<Transaction, Outcome> = HashMap::new();
+    // The changes a rollback inside a transaction took back, by the versions they made.
+    let mut taken_back: HashSet<(Transaction, u32)> = HashSet::new();
+    let mut stopped_at = Vec::new();
     let first = replay(db, set, options, &mut |event| {
-        if let Event::End {
-            transaction,
-            outcome,
-        } = event
-            && (outcomes.len() + 1) * OUTCOME_WEIGHT <= options.max_bytes
-        {
-            outcomes.insert(transaction, outcome);
+        let room = (outcomes.len() + taken_back.len() + 1) * OUTCOME_WEIGHT <= options.max_bytes;
+        match event {
+            Event::End {
+                transaction,
+                outcome,
+            } if room => {
+                outcomes.insert(transaction, outcome);
+            }
+            Event::Change(change) if room && change.kind == ChangeKind::Undone => {
+                if let (Some(t), Some(version)) = (change.transaction, change.version) {
+                    taken_back.insert((t, version));
+                }
+            }
+            Event::Gap { at } => stopped_at.push(at),
+            _ => {}
         }
     });
     let catalog = first
@@ -169,6 +170,12 @@ pub fn history(
         let fate = match change.transaction {
             _ if change.abandoned => Fate::GivenUp,
             None => Fate::NoTransaction,
+            Some(t)
+                if change.kind != ChangeKind::Undone
+                    && change.version.is_some_and(|v| taken_back.contains(&(t, v))) =>
+            {
+                Fate::RolledBack
+            }
             Some(t) => match outcomes.get(&t) {
                 Some(Outcome::Committed) => Fate::Committed,
                 Some(Outcome::RolledBack) => Fate::RolledBack,
@@ -205,11 +212,14 @@ pub fn history(
             change: &change,
         });
     });
-    first.map(|(db, report)| Replayed {
-        db,
-        report,
-        uncommitted,
-    })
+    History {
+        replayed: first.map(|(db, report)| Replayed {
+            db,
+            report,
+            uncommitted,
+        }),
+        stopped_at,
+    }
 }
 
 fn decode(schema: Option<&(TableSchema, Arc<Columns>)>, data: &[u8], large: bool) -> Version {
@@ -280,12 +290,7 @@ mod tst {
         }
     }
 
-    fn read(
-        test: &str,
-        records: &[Vec<u8>],
-        db: &EseDb,
-        max_bytes: usize,
-    ) -> (Result<Replayed, ReplayError>, Vec<Seen>) {
+    fn read(test: &str, records: &[Vec<u8>], db: &EseDb, max_bytes: usize) -> (History, Vec<Seen>) {
         let dir = std::env::temp_dir().join(format!("esedb-history-{}-{test}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (generation, bytes) in (1u32..).zip(files(records, 8)) {
@@ -305,7 +310,7 @@ mod tst {
         (result, entries)
     }
 
-    fn run(test: &str, records: &[Vec<u8>]) -> (Result<Replayed, ReplayError>, Vec<Seen>) {
+    fn run(test: &str, records: &[Vec<u8>]) -> (History, Vec<Seen>) {
         read(test, records, &database(5), 1 << 20)
     }
 
@@ -321,7 +326,7 @@ mod tst {
             entries,
             [seen(UPDATED, Fate::Committed, Some("one"), Some("uno"))]
         );
-        let replayed = result.unwrap().db;
+        let replayed = result.replayed.unwrap().db;
         assert_eq!(names(&replayed), ["uno", "two"]);
     }
 
@@ -332,7 +337,7 @@ mod tst {
             entries,
             [seen(INSERTED, Fate::Unfinished, None, Some("three"))]
         );
-        let uncommitted = result.unwrap().uncommitted;
+        let uncommitted = result.replayed.unwrap().uncommitted;
         assert!(uncommitted.contains("T", &THREE, &data(3, "three")));
         // A deleted record of the same key that held something else is a deleted record.
         assert!(!uncommitted.contains("T", &THREE, &data(3, "older")));
@@ -349,7 +354,7 @@ mod tst {
         let (result, entries) = run("rolled", &records);
         assert_eq!(entries[0].fate, Fate::RolledBack);
         assert_eq!(entries[1].kind, ChangeKind::Undone);
-        let uncommitted = result.unwrap().uncommitted;
+        let uncommitted = result.replayed.unwrap().uncommitted;
         assert!(uncommitted.contains("T", &THREE, &data(3, "three")));
     }
 
@@ -366,6 +371,7 @@ mod tst {
         assert_eq!(entries[0].fate, Fate::GivenUp);
         assert!(
             !result
+                .replayed
                 .unwrap()
                 .uncommitted
                 .contains("T", &THREE, &data(3, "three"))
@@ -385,7 +391,10 @@ mod tst {
             commit(),
         ];
         let (result, entries) = run("refused", &records);
-        assert!(matches!(result, Err(ReplayError::Unsupported { .. })));
+        assert!(matches!(
+            result.replayed,
+            Err(ReplayError::Unsupported { .. })
+        ));
         assert_eq!(entries.len(), 2);
         assert_eq!(
             entries[1],
@@ -398,8 +407,10 @@ mod tst {
         let records = [begin(), insert(2, 5, 3, "three"), commit()];
         // Listing a clean database applies nothing, so a tiny budget still reads.
         let db = database_with(9, |bytes| bytes[296..304].fill(0));
-        let (_, entries) = read("budget", &records, &db, 16);
+        let (result, entries) = read("budget", &records, &db, 16);
         assert_eq!(entries[0].fate, Fate::Unknown);
+        // Whether the insert committed is not known, so the labels are not whole.
+        assert!(result.replayed.unwrap().uncommitted.partial);
     }
 
     #[test]
@@ -416,6 +427,7 @@ mod tst {
         let (result, _) = run("remade", &records);
         assert!(
             !result
+                .replayed
                 .unwrap()
                 .uncommitted
                 .contains("T", &THREE, &data(3, "again"))
@@ -445,11 +457,105 @@ mod tst {
     fn a_table_the_logs_drop_is_decoded_with_the_file_s_catalog() {
         let (db, records) = dropped_table();
         let (result, entries) = read("dropped", &records, &db, 1 << 20);
-        assert!(result.unwrap().db.table("T").is_err());
+        assert!(result.replayed.unwrap().db.table("T").is_err());
         assert_eq!(
             entries.first(),
             Some(&seen(UPDATED, Fate::Committed, Some("one"), Some("uno")))
         );
+    }
+
+    #[test]
+    fn a_deleted_record_reinserted_and_rolled_back_is_still_a_record() {
+        let records = [
+            begin(),
+            insert(2, 5, 3, "three"),
+            commit(),
+            begin(),
+            versioned(32, 2, 6, 2),
+            commit(),
+            begin(),
+            insert_over(2, 7, 3, 3, "three"),
+            undo(2, 8, 3, 1, &THREE),
+            rollback(),
+        ];
+        let (result, _) = run("reinserted", &records);
+        let uncommitted = result.replayed.unwrap().uncommitted;
+        assert!(!uncommitted.contains("T", &THREE, &data(3, "three")));
+    }
+
+    #[test]
+    fn what_a_rollback_inside_a_committed_transaction_took_back_is_rolled_back() {
+        let records = [
+            begin(),
+            insert(2, 5, 3, "three"),
+            undo(2, 6, 1, 1, &THREE),
+            commit(),
+        ];
+        // Also when the file already has it all, so nothing is read from the page.
+        for dbtime in [5, 9] {
+            let (result, entries) = read("partial", &records, &database(dbtime), 1 << 20);
+            assert_eq!(entries[0].fate, Fate::RolledBack, "{dbtime}");
+            assert!(
+                result
+                    .replayed
+                    .unwrap()
+                    .uncommitted
+                    .contains("T", &THREE, &data(3, "three"))
+            );
+        }
+    }
+
+    /// The history of the logs of `parts`, each with its first generation.
+    fn parted(test: &str, parts: &[(u32, Vec<Vec<u8>>)]) -> (History, Vec<Seen>) {
+        let dir = std::env::temp_dir().join(format!("esedb-history-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (first, records) in parts {
+            for (generation, bytes) in (*first..).zip(files_from(*first, records)) {
+                std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+            }
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let mut entries = Vec::new();
+        let result = history(&database(5), &set, Options::default(), &mut |e| {
+            entries.push(seen(
+                e.change.kind,
+                e.fate,
+                name(&e.before).as_deref(),
+                name(&e.after).as_deref(),
+            ));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, entries)
+    }
+
+    #[test]
+    fn changes_past_a_missing_generation_are_still_listed() {
+        let whole = |id, name, before| vec![begin(), insert(2, before, id, name), commit()];
+        let (result, entries) = parted(
+            "gap",
+            &[(1, whole(3, "three", 5)), (3, whole(4, "four", 6))],
+        );
+        assert_eq!(
+            entries,
+            [
+                seen(INSERTED, Fate::Committed, None, Some("three")),
+                seen(INSERTED, Fate::Committed, None, Some("four")),
+            ]
+        );
+        assert!(result.replayed.is_err());
+        assert_eq!(result.stopped_at.len(), 1);
+    }
+
+    #[test]
+    fn a_transaction_a_gap_cuts_has_no_known_fate() {
+        let (_, entries) = parted(
+            "cut",
+            &[
+                (1, vec![begin(), insert(2, 5, 3, "three")]),
+                (3, vec![commit()]),
+            ],
+        );
+        assert_eq!(entries[0].fate, Fate::Unknown);
     }
 
     #[test]
@@ -462,12 +568,12 @@ mod tst {
         }
         let set = EseLogSet::discover(&dir).unwrap().remove(0);
         let mut extra = None;
-        history(&db, &set, Options::default(), &mut |e| {
+        let result = history(&db, &set, Options::default(), &mut |e| {
             if e.change.table.as_deref() == Some("T") {
                 extra = e.after.and_then(|v| v.row?.get_i64("Extra"));
             }
-        })
-        .unwrap();
+        });
+        assert!(result.replayed.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(extra, Some(42));
     }

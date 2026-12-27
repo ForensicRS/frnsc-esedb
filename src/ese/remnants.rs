@@ -8,7 +8,7 @@
 #[cfg(feature = "json")]
 pub mod json;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use forensic_rs::err::{ForensicError, ForensicResult};
@@ -34,6 +34,8 @@ pub enum State {
     /// An entry flagged deleted that only an insert which never committed left: it was never
     /// a record of the table.
     NeverCommitted,
+    /// A row the file holds in a table the recovered database does not have: the logs drop it.
+    FileOnly,
 }
 
 /// Which state of the database a record was read from.
@@ -119,6 +121,7 @@ pub struct TableScan {
     pub flagged_deleted: u64,
     pub carved: u64,
     pub never_committed: u64,
+    pub file_only: u64,
     /// Candidates the admission checks dropped.
     pub rejected: u64,
     /// What could not be read of the table.
@@ -238,7 +241,9 @@ pub(crate) fn not_read(columns: &[ColumnDef], row: &Row, state: State) -> Vec<St
             State::Carved => c.is_tagged(),
             // A long value is not followed: its id may have been reused.
             State::FlaggedDeleted => is_long(c) && has_null(row.get(&c.name)),
-            State::Current | State::NeverCommitted => is_long(c) && has_null(row.get(&c.name)),
+            State::Current | State::NeverCommitted | State::FileOnly => {
+                is_long(c) && has_null(row.get(&c.name))
+            }
         })
         .map(|c| c.name.clone())
         .collect()
@@ -320,7 +325,12 @@ fn scan(
     let mut counts = TableScan::default();
     let index_wanted = options.remnants && !options.key.is_empty();
     let mut index = Index::default();
-    if current && (options.current || index_wanted) {
+    // A table only the file holds has its rows there, and they are given as such.
+    let (row_state, row_image) = match current {
+        true => (State::Current, Image::Replayed),
+        false => (State::FileOnly, Image::File),
+    };
+    if options.current || (index_wanted && current) {
         let mut rows = handle.iter_rows();
         let mut lost = rows.lost();
         while let Some(row) = rows.next() {
@@ -331,16 +341,22 @@ fn scan(
             };
             lost = rows.lost();
             let at = rows.current_locus();
-            counts.current += 1;
-            if index_wanted && let (Some(key), Some(at)) = (key_of(&row, options.key), at) {
+            match current {
+                true => counts.current += 1,
+                false => counts.file_only += 1,
+            }
+            if index_wanted
+                && current
+                && let (Some(key), Some(at)) = (key_of(&row, options.key), at)
+            {
                 index.add(key, at, options.max_index_bytes);
             }
             if options.current {
                 let locus = at.map(|(page, tag)| tagged_locus(page, tag));
                 let record = Labelled {
-                    source: source(Image::Replayed, locus),
+                    source: source(row_image, locus),
                     table,
-                    state: State::Current,
+                    state: row_state,
                     relation: None,
                     locus,
                     row: &row,
@@ -388,6 +404,10 @@ fn scan(
             }
         }
     }
+    // Flagged entries given from a changed page of the recovered state, so the file's equal
+    // ones are not given again. Past the index budget they are.
+    let mut given: HashSet<(u64, Vec<u8>, Vec<u8>)> = HashSet::new();
+    let mut given_bytes = 0usize;
     let mut stopped = false;
     for Pass {
         db: from,
@@ -410,17 +430,29 @@ fn scan(
             if changed_only && !at.is_some_and(|(page, _)| changed(page)) {
                 return ControlFlow::Continue(());
             }
-            let never = match (recovery, state, at) {
-                (Some((_, replayed)), State::FlaggedDeleted, Some((page, Some(tag)))) => {
-                    u32::try_from(page)
-                        .ok()
-                        .and_then(|page| node_at(from, page, tag))
-                        .is_some_and(|(key, data)| {
-                            replayed.uncommitted.contains(table, &key, &data)
-                        })
-                }
-                _ => false,
+            let node = match (recovery, state, at) {
+                (Some(_), State::FlaggedDeleted, Some((page, Some(tag)))) => u32::try_from(page)
+                    .ok()
+                    .and_then(|number| node_at(from, number, tag))
+                    .map(|(key, data)| (page, key, data)),
+                _ => None,
             };
+            let never = node.as_ref().is_some_and(|(_, key, data)| {
+                recovery.is_some_and(|(_, r)| r.uncommitted.contains(table, key, data))
+            });
+            if let Some(node) = node {
+                match image {
+                    Image::File if given.contains(&node) => return ControlFlow::Continue(()),
+                    Image::Replayed if changed(node.0) => {
+                        let weight = 96 + node.1.len() + node.2.len();
+                        if given_bytes.saturating_add(weight) <= options.max_index_bytes {
+                            given_bytes += weight;
+                            given.insert(node);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let row = found.value();
             let unread = not_read(columns, row, state);
             let relation = match key_of(row, options.key).filter(|_| index_wanted) {
@@ -780,7 +812,9 @@ mod replayed_tst {
             std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
         }
         let set = EseLogSet::discover(&dir).unwrap().remove(0);
-        let replayed = history(file, &set, Replaying::default(), &mut |_| {}).unwrap();
+        let replayed = history(file, &set, Replaying::default(), &mut |_| {})
+            .replayed
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let mut seen = Vec::new();
         scan_replayed(file, &replayed, "T", &Options::default(), &mut |r| {
@@ -857,7 +891,9 @@ mod replayed_tst {
             std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
         }
         let set = EseLogSet::discover(&dir).unwrap().remove(0);
-        let replayed = history(&file, &set, Replaying::default(), &mut |_| {}).unwrap();
+        let replayed = history(&file, &set, Replaying::default(), &mut |_| {})
+            .replayed
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let mut found = Vec::new();
         let counts = scan_replayed(&file, &replayed, "T", &Options::default(), &mut |r| {
@@ -869,6 +905,28 @@ mod replayed_tst {
         assert_eq!(
             found.last(),
             Some(&(State::Carved, Some((Image::File, true))))
+        );
+    }
+
+    #[test]
+    fn a_table_only_the_file_holds_gives_its_rows_as_such() {
+        let (file, records) = dropped_table();
+        assert_eq!(
+            scan("file-only", &file, &records),
+            [
+                seen(State::FileOnly, Image::File, true, "one"),
+                seen(State::FileOnly, Image::File, true, "two"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_flagged_entry_the_replay_left_alone_is_given_once() {
+        let file = dirty(two_rows().deleted_row(row(3, "gone")), 5);
+        let records = [begin(), replace(0, 5, 2, 1, "uno"), commit()];
+        assert_eq!(
+            scan("once", &file, &records)[2..],
+            [seen(State::FlaggedDeleted, NEW, true, "gone")]
         );
     }
 }

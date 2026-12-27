@@ -16,6 +16,7 @@ pub fn state_name(state: State) -> &'static str {
         State::FlaggedDeleted => "flagged_deleted",
         State::Carved => "carved",
         State::NeverCommitted => "never_committed",
+        State::FileOnly => "file_only",
     }
 }
 

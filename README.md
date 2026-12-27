@@ -26,7 +26,7 @@ esedb history <db> [<table>] --logs <dir>            # every logged change, befo
 esedb row <db> <table> <col>=<value> --logs <dir>    # every state of one row
 ```
 
-(`cargo install --features json`.) Each row says which image it is from (`file` or `replayed`) and whether the replay changed its page. A flagged entry that only an uncommitted insert left is `never_committed`, not a deleted row. Each history line carries a `fate`: `committed`, `rolled_back`, `unfinished`, `given_up`, `no_transaction` or `unknown`. From Rust: `replay::history::history` and `remnants::scan_replayed`. The `srum` and `ual` parsers do not replay yet.
+(`cargo install --features json`.) Each row says which image it is from (`file` or `replayed`) and whether the replay changed its page. A flagged entry that only an uncommitted insert left is `never_committed`, not a deleted row. A table the logs drop still gives the file's rows, as `file_only`. Where a log is damaged or missing the replay is refused, later logs are still listed, and `stopped_at` says where reading stopped. Reading for history holds up to about three times the replay budget (256 MiB). Each history line carries a `fate`: `committed`, `rolled_back`, `unfinished`, `given_up`, `no_transaction` or `unknown`. From Rust: `replay::history::history` and `remnants::scan_replayed`. The `srum` and `ual` parsers do not replay yet.
 
 ## Installation
 

@@ -38,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             unverified += u64::from(!change.verified);
         }
         Event::End { outcome, .. } => ends.push(outcome),
+        Event::Gap { at } => println!("reading stopped at {at:?}"),
     });
     println!(
         "changes: {changes} ({unverified} unverified), transactions: {}",

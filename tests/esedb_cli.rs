@@ -169,6 +169,12 @@ mod logs {
         change(29, line, before, version, &body)
     }
 
+    /// Row `line` is blanked to one byte, as the engine does before removing a node.
+    pub fn blank(line: u16, before: u64, version: u32) -> Vec<u8> {
+        let body = [words(&[1, 0, 1]), vec![0]].concat();
+        change(33, line, before, version, &body)
+    }
+
     /// A record type the replay does not know.
     pub fn unknown() -> Vec<u8> {
         let mut out = vec![0u8; 102];
@@ -261,9 +267,6 @@ fn history_gives_each_change_with_its_fate() {
     assert_eq!(out[0]["table"], "T");
     assert_eq!(out[0]["log"]["generation"], 1);
     assert_eq!(out.last().unwrap()["summary"]["changes"], 2);
-    // A table the logs do not touch.
-    let none = lines(&["history", &case.db, "Other", "--logs", &case.log]);
-    assert_eq!(none.len(), 1);
 }
 
 #[test]
@@ -293,6 +296,10 @@ fn a_refused_replay_falls_back_to_the_file_and_says_why() {
         .unwrap()
         .to_string();
     assert!(refused.contains("not replayed"), "{refused}");
+    assert_eq!(
+        out.last().unwrap()["summary"]["replay"]["stopped_at"],
+        json!([])
+    );
     let history = lines(&["history", &case.db, "--logs", &case.log]);
     assert_eq!(history[0]["change"], "updated");
 }
@@ -323,6 +330,30 @@ fn tables_with_logs_counts_what_was_never_committed() {
     let out = lines(&["tables", &case.db, "--logs", &case.log]);
     assert_eq!(out[0]["rows"], 2);
     assert_eq!(out[0]["remnants"]["never_committed"], 1);
+}
+
+#[test]
+fn the_history_of_a_table_nobody_holds_is_an_error() {
+    let case = logs::case("no-table", &changes(), false, false);
+    assert_eq!(
+        run(&["history", &case.db, "Nope", "--logs", &case.log]).0,
+        Some(1)
+    );
+    let held = lines(&["history", &case.db, "T", "--logs", &case.log]);
+    assert_eq!(held.len(), 3);
+}
+
+#[test]
+fn row_counts_the_changes_it_cannot_compare() {
+    let records = [
+        logs::begin(),
+        logs::blank(0, 5, 1),
+        logs::blank(0, 6, 2),
+        logs::commit(),
+    ];
+    let case = logs::case("blank", &records, false, false);
+    let out = lines(&["row", &case.db, "T", "Id=1", "--logs", &case.log]);
+    assert_eq!(out.last().unwrap()["summary"]["changes_not_compared"], 1);
 }
 
 #[test]
