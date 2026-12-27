@@ -510,6 +510,36 @@ impl EseLogSet {
         )?)
     }
 
+    /// The files of the set's folder that are named as its logs, `tmp` log or reserves are,
+    /// whether or not they still parse: what carving reads.
+    pub(crate) fn scraps(&self) -> ForensicResult<Vec<String>> {
+        let base = self.base_name.to_ascii_lowercase();
+        let ours = |name: &String| {
+            let name = name.to_ascii_lowercase();
+            let Some((stem, extension)) = name.rsplit_once('.') else {
+                return false;
+            };
+            let Some(rest) = stem.strip_prefix(&base) else {
+                return false;
+            };
+            let digits = |s: &str| s.chars().all(|c| c.is_ascii_hexdigit());
+            match extension {
+                "log" => rest == "tmp" || (digits(rest) && matches!(rest.len(), 0 | 5 | 8)),
+                "jrs" => rest.strip_prefix("res").is_some_and(digits),
+                _ => false,
+            }
+        };
+        let mut names = list_dir_file_names(self.fs.as_ref(), self.dir.as_path())?;
+        names.retain(ours);
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// The bytes of the set's folder file `name`, a page at a time.
+    pub(crate) fn open_scrap(&self, name: &str) -> ForensicResult<Box<dyn PageReader>> {
+        open_member(self.fs.as_ref(), self.dir.as_path(), name)
+    }
+
     /// Every generation actually present in the set. Deliberately includes
     /// generations held only by a `Temp` slot: `SRUtmp.log` can be the sole
     /// surviving record of a generation, and excluding it here would

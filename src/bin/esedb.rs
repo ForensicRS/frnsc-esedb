@@ -169,6 +169,13 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
     if read.values_partial {
         recovery.said["values_partial"] = json!(true);
     }
+    if read.carved != Default::default() {
+        recovery.said["carved"] = json!({
+            "listed": read.carved.listed,
+            "split_records": read.carved.split,
+            "partial": read.carved.partial,
+        });
+    }
     // What an unread log holds is in neither the changes nor the rows.
     if !set.unread.is_empty() {
         recovery.said["unread_logs"] = json!(set.unread);

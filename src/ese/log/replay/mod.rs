@@ -29,6 +29,7 @@ use super::{EseLogSet, LogFile};
 #[cfg(test)]
 mod adversarial;
 mod beside;
+pub mod carve;
 pub(crate) use beside::{
     Logged, held_deletes, lost_deletes, mark_record, problems, recover, removed, unreadable_deletes,
 };
@@ -132,6 +133,9 @@ pub struct Change {
     pub overwritten: Option<Vec<u8>>,
     /// The insert took a node already in the page flagged deleted.
     pub reused: bool,
+    /// Read from a recycled segment: it is history only, and which database it is of rests on
+    /// an id and a tree that could since have been given to another.
+    pub carved: bool,
     /// Part of a structural change still open where the older logs end: how it ended is read by
     /// the recovery after them, so it is not known here.
     pub unsettled: bool,
@@ -1606,6 +1610,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         let (table, long_value) = self.table_of(record.tree, record.object);
         let unsettled = self.unsettled;
         (self.events)(Event::Change(Box::new(Change {
+            carved: false,
             unsettled,
             at,
             transaction,

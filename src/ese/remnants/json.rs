@@ -185,6 +185,11 @@ pub fn history_line(database: &str, entry: &Entry<'_>) -> Value {
             "byte": from.byte,
         });
     }
+    // Read from a recycled segment: which database it is of is not certain.
+    if change.carved {
+        out["carved"] = json!(true);
+        out["database_match"] = json!("unverified");
+    }
     if change.before_attach {
         out["before_attach"] = json!(true);
     }

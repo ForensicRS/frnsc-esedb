@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for every logged change with its values and fate, and `remnants::scan_replayed`.
 - `esedb --logs <dir>` on `tables`, `export` and `row`, and `esedb history`.
 - `remnants::State::NeverCommitted`, for a flagged entry only an uncommitted insert left.
+- `esedb history` also lists, as `carved`, the changes only recycled log segments, the `tmp`
+  log and the reserve logs still hold. `LogRead::carved`, `Change::carved`, `History::carved`.
 - `esedb history` lists changes from the oldest log, and gives a delete or update the earlier
   value the logs recorded when the database no longer holds it (`before_from`). `Version::from`,
   `Change::before_attach`, `History::distrusted_pages` and `History::values_partial`.

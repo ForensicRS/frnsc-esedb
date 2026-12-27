@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::carve::Carved;
 use super::memory::Learned;
 use super::{
     Change, ChangeKind, Event, Options, Outcome, Replay, ReplayError, Report, Transaction,
@@ -132,6 +133,8 @@ pub struct History {
     pub distrusted_pages: u64,
     /// The budget made the memory forget pages: some values it could have given are missing.
     pub values_partial: bool,
+    /// What recycled segments gave.
+    pub carved: Carved,
 }
 
 /// A first reading of a log set: the recovered database, and what is needed to say what became
@@ -231,11 +234,17 @@ impl LogRead {
 }
 
 impl Followed {
+    /// The bytes a reading may hold.
+    pub(super) fn budget(&self) -> usize {
+        self.options.max_bytes
+    }
+
     /// Whether the delete `entry` may be a record of its own, not only part of the history:
     /// it happened, to a database these logs are shown to have left as it is. Where nothing is
     /// replayed onto the database, they must also mark where its header says it was closed.
     pub(crate) fn recordable(&self, entry: &Entry<'_>) -> bool {
-        if !matches!(entry.fate, Fate::Committed | Fate::NoTransaction) {
+        // A carved change is of no database for certain.
+        if entry.change.carved || !matches!(entry.fate, Fate::Committed | Fate::NoTransaction) {
             return false;
         }
         let Some(value) = entry.before.as_ref() else {
@@ -339,7 +348,7 @@ impl Followed {
     }
 }
 
-/// [`read_logs`] and [`LogRead::changes`] in one. The readings and the memory beside them hold
+/// [`read_logs`], [`LogRead::changes`] and [`LogRead::carved`] in one, the carved changes last. The readings and the memory beside them hold
 /// pages, so up to about four times `options.max_bytes` is held.
 pub fn history(
     db: &EseDb,
@@ -349,7 +358,9 @@ pub fn history(
 ) -> History {
     let logs = read_logs(db, set, options);
     let uncommitted = logs.changes(db, set, visit);
+    let carved = logs.carved(db, set, visit);
     History {
+        carved,
         replayed: logs.replayed.map(|(db, report)| Replayed {
             db,
             report,
@@ -361,7 +372,11 @@ pub fn history(
     }
 }
 
-fn decode(schema: Option<&(TableSchema, Arc<Columns>)>, data: &[u8], large: bool) -> Version {
+pub(super) fn decode(
+    schema: Option<&(TableSchema, Arc<Columns>)>,
+    data: &[u8],
+    large: bool,
+) -> Version {
     let mut version = Version {
         row: None,
         not_read: Vec::new(),
