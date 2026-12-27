@@ -804,4 +804,22 @@ mod tst {
         let (_, told, _) = detail("attach", files(&three_then_gone(), 8), &db);
         assert!(told.iter().all(|t| t.3), "{told:?}");
     }
+    #[test]
+    fn a_transaction_that_spans_into_the_required_logs_keeps_its_outcome() {
+        let mut logs = files(&[begin(), insert(2, 100, 3, "three")], 8);
+        logs.extend(files_from(2, &[on_line(32, 0, 5), commit()]));
+        let dir = std::env::temp_dir().join(format!("esedb-remember-{}-span", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in (1u32..).zip(logs) {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let db = requiring(2, 2);
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let mut fates = Vec::new();
+        history(&db, &set, Options { max_bytes: 1 << 20 }, &mut |e| {
+            fates.push(e.fate);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fates, [Fate::Committed, Fate::Committed]);
+    }
 }

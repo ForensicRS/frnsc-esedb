@@ -612,6 +612,8 @@ pub fn fuzz_records(db: &EseDb, mut data: &[u8]) {
     let mut ignore = |_: Event| {};
     let options = Options { max_bytes: 1 << 20 };
     let mut replay = Replay::new(db, options, &mut ignore, false);
+    let mut unheard = |_: Event| {};
+    let mut memory = Replay::memory(db, options, &mut unheard, Default::default());
     let at = Lgpos {
         generation: u32::MAX,
         sector: 0,
@@ -623,6 +625,7 @@ pub fn fuzz_records(db: &EseDb, mut data: &[u8]) {
             break;
         };
         data = tail;
+        let _ = memory.feed(record, at, Some(1));
         replay.record(record, at, Some(1));
     }
     if let Ok((replayed, _)) = replay.finish() {
@@ -887,17 +890,13 @@ impl<'a, 'e> Replay<'a, 'e> {
                 self.forget_transactions();
             }
         }
-        // The logs go on past what was to be read: what is open is not known to have been
-        // given up.
+        // The logs go on past what was to be read: a macro still open is not known to have
+        // been given up, and its transaction goes on.
         if until != u32::MAX {
-            self.forget_transactions();
+            self.close_open_macros(true);
         }
         // Macros the logs end inside of never happened.
-        let mut open: Vec<Vec<Held>> = std::mem::take(&mut self.macros).into_values().collect();
-        open.sort_unstable_by_key(|records| records.first().map(|held| held.at));
-        for records in open {
-            self.close_macro(records, false);
-        }
+        self.close_open_macros(false);
         if !attached {
             self.fail(match elsewhere {
                 Some(path) => ReplayError::AttachedAs(path),
@@ -906,13 +905,18 @@ impl<'a, 'e> Replay<'a, 'e> {
         }
     }
 
-    /// What is open across a gap can't be told how it ended: its changes get no outcome.
-    fn forget_transactions(&mut self) {
+    /// Closes the macros still open, in the order they began.
+    fn close_open_macros(&mut self, committed: bool) {
         let mut open: Vec<Vec<Held>> = std::mem::take(&mut self.macros).into_values().collect();
         open.sort_unstable_by_key(|records| records.first().map(|held| held.at));
         for records in open {
-            self.close_macro(records, true);
+            self.close_macro(records, committed);
         }
+    }
+
+    /// What is open across a gap can't be told how it ended: its changes get no outcome.
+    fn forget_transactions(&mut self) {
+        self.close_open_macros(true);
         for state in self.sessions.values_mut() {
             let freed = state.undo.clear();
             self.held = self.held.saturating_sub(freed);
