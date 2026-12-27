@@ -120,23 +120,26 @@ pub struct History {
     pub stopped_at: Vec<Lgpos>,
 }
 
-/// Replays `set` over `db` and gives `visit` every change the logs hold, in log order, also when
-/// the replay is refused.
-///
-/// The logs are read twice: how a transaction ended comes after its changes. Rows are decoded
-/// with the recovered catalog, or the file's when there is none, and long values are not
-/// followed. Both readings hold pages, so up to about three times `options.max_bytes` is held.
-pub fn history(
-    db: &EseDb,
-    set: &EseLogSet,
+/// A first reading of a log set: the recovered database, and what is needed to say what became
+/// of each change.
+pub struct LogRead {
+    /// The recovered database and what recovering it did, or why there is none.
+    pub replayed: Result<(EseDb, Report), ReplayError>,
+    /// Where reading stopped: what a damaged or missing part holds is not listed.
+    pub stopped_at: Vec<Lgpos>,
+    outcomes: HashMap<Transaction, Outcome>,
+    /// The changes a rollback inside a transaction took back, by the versions they made.
+    taken_back: HashSet<(Transaction, u32)>,
     options: Options,
-    visit: &mut dyn FnMut(Entry<'_>),
-) -> History {
+}
+
+/// Replays `set` over `db`. [`LogRead::changes`] then gives the changes the logs hold, which
+/// takes a second reading: how a transaction ended comes after its changes.
+pub fn read_logs(db: &EseDb, set: &EseLogSet, options: Options) -> LogRead {
     let mut outcomes: HashMap<Transaction, Outcome> = HashMap::new();
-    // The changes a rollback inside a transaction took back, by the versions they made.
     let mut taken_back: HashSet<(Transaction, u32)> = HashSet::new();
     let mut stopped_at = Vec::new();
-    let first = replay(db, set, options, &mut |event| {
+    let replayed = replay(db, set, options, &mut |event| {
         let room = (outcomes.len() + taken_back.len() + 1) * OUTCOME_WEIGHT <= options.max_bytes;
         match event {
             Event::End {
@@ -154,71 +157,106 @@ pub fn history(
             _ => {}
         }
     });
-    let catalog = first
-        .as_ref()
-        .map_or(db, |(replayed, _)| replayed)
-        .catalog();
-    let header = db.header();
-    let large = large_page_tags(header.file_format_revision, header.page_size);
-    let mut schemas: HashMap<String, Option<(TableSchema, Arc<Columns>)>> = HashMap::new();
-    let mut uncommitted = Uncommitted::default();
-    // The same reading again gives the same events; what it returns is already held.
-    let _ = replay(db, set, options, &mut |event| {
-        let Event::Change(change) = event else {
-            return;
-        };
-        let fate = match change.transaction {
-            _ if change.abandoned => Fate::GivenUp,
-            None => Fate::NoTransaction,
-            Some(t)
-                if change.kind != ChangeKind::Undone
-                    && change.version.is_some_and(|v| taken_back.contains(&(t, v))) =>
-            {
-                Fate::RolledBack
-            }
-            Some(t) => match outcomes.get(&t) {
-                Some(Outcome::Committed) => Fate::Committed,
-                Some(Outcome::RolledBack) => Fate::RolledBack,
-                Some(Outcome::Unfinished) => Fate::Unfinished,
-                None => Fate::Unknown,
-            },
-        };
-        uncommitted.follow(&change, fate, options.max_bytes);
-        let schema = change
-            .table
-            .as_ref()
-            .filter(|_| !change.long_value)
-            .and_then(|name| {
-                schemas
-                    .entry(name.clone())
-                    .or_insert_with(|| {
-                        // A table the logs dropped is still in the file's catalog.
-                        let def = catalog.table(name).or_else(|| db.catalog().table(name));
-                        def.map(|def| {
-                            let schema = def.schema();
-                            let columns = Columns::of(&schema);
-                            (schema, columns)
+    LogRead {
+        replayed,
+        stopped_at,
+        outcomes,
+        taken_back,
+        options,
+    }
+}
+
+impl LogRead {
+    /// Gives `visit` every change the logs hold, in log order, also when the replay is refused.
+    /// `db` and `set` are those [`read_logs`] was given.
+    ///
+    /// Rows are decoded with the recovered catalog, or the file's when there is none, and long
+    /// values are not followed. Returns what an insert that never committed left behind.
+    pub fn changes(
+        &self,
+        db: &EseDb,
+        set: &EseLogSet,
+        visit: &mut dyn FnMut(Entry<'_>),
+    ) -> Uncommitted {
+        let options = self.options;
+        let catalog = self.replayed.as_ref().map_or(db, |(db, _)| db).catalog();
+        let header = db.header();
+        let large = large_page_tags(header.file_format_revision, header.page_size);
+        let mut schemas: HashMap<String, Option<(TableSchema, Arc<Columns>)>> = HashMap::new();
+        let mut uncommitted = Uncommitted::default();
+        // The same reading again gives the same events; what it returns is already held.
+        let _ = replay(db, set, options, &mut |event| {
+            let Event::Change(change) = event else {
+                return;
+            };
+            let fate = match change.transaction {
+                _ if change.abandoned => Fate::GivenUp,
+                None => Fate::NoTransaction,
+                Some(t)
+                    if change.kind != ChangeKind::Undone
+                        && change
+                            .version
+                            .is_some_and(|v| self.taken_back.contains(&(t, v))) =>
+                {
+                    Fate::RolledBack
+                }
+                Some(t) => match self.outcomes.get(&t) {
+                    Some(Outcome::Committed) => Fate::Committed,
+                    Some(Outcome::RolledBack) => Fate::RolledBack,
+                    Some(Outcome::Unfinished) => Fate::Unfinished,
+                    None => Fate::Unknown,
+                },
+            };
+            uncommitted.follow(&change, fate, options.max_bytes);
+            let schema = change
+                .table
+                .as_ref()
+                .filter(|_| !change.long_value)
+                .and_then(|name| {
+                    schemas
+                        .entry(name.clone())
+                        .or_insert_with(|| {
+                            // A table the logs dropped is still in the file's catalog.
+                            let def = catalog.table(name).or_else(|| db.catalog().table(name));
+                            def.map(|def| {
+                                let schema = def.schema();
+                                let columns = Columns::of(&schema);
+                                (schema, columns)
+                            })
                         })
-                    })
-                    .as_ref()
+                        .as_ref()
+                });
+            let version =
+                |data: &Option<Vec<u8>>| data.as_ref().map(|data| decode(schema, data, large));
+            visit(Entry {
+                fate,
+                before: version(&change.before),
+                after: version(&change.after),
+                overwritten: version(&change.overwritten),
+                change: &change,
             });
-        let version =
-            |data: &Option<Vec<u8>>| data.as_ref().map(|data| decode(schema, data, large));
-        visit(Entry {
-            fate,
-            before: version(&change.before),
-            after: version(&change.after),
-            overwritten: version(&change.overwritten),
-            change: &change,
         });
-    });
+        uncommitted
+    }
+}
+
+/// [`read_logs`] and [`LogRead::changes`] in one. Both readings hold pages, so up to about
+/// three times `options.max_bytes` is held.
+pub fn history(
+    db: &EseDb,
+    set: &EseLogSet,
+    options: Options,
+    visit: &mut dyn FnMut(Entry<'_>),
+) -> History {
+    let logs = read_logs(db, set, options);
+    let uncommitted = logs.changes(db, set, visit);
     History {
-        replayed: first.map(|(db, report)| Replayed {
+        replayed: logs.replayed.map(|(db, report)| Replayed {
             db,
             report,
             uncommitted,
         }),
-        stopped_at,
+        stopped_at: logs.stopped_at,
     }
 }
 
@@ -376,6 +414,27 @@ mod tst {
                 .uncommitted
                 .contains("T", &THREE, &data(3, "three"))
         );
+    }
+
+    #[test]
+    fn the_recovered_database_is_there_before_the_changes_which_can_be_read_again() {
+        let records = [begin(), insert(2, 5, 3, "three"), commit()];
+        let dir = std::env::temp_dir().join(format!("esedb-history-{}-read", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log00001.log"), &files(&records, 8)[0]).unwrap();
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let db = database(5);
+        let logs = read_logs(&db, &set, Options::default());
+        assert_eq!(
+            names(&logs.replayed.as_ref().unwrap().0),
+            ["one", "two", "three"]
+        );
+        for _ in 0..2 {
+            let mut fates = Vec::new();
+            logs.changes(&db, &set, &mut |e| fates.push((e.fate, name(&e.after))));
+            assert_eq!(fates, [(Fate::Committed, Some("three".to_string()))]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

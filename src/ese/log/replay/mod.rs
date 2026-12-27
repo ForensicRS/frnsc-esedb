@@ -26,7 +26,10 @@ use self::page::EditPage;
 use self::record::{Op, RowRecord, Undone, after_image};
 use super::{EseLogSet, LogFile};
 
+mod beside;
 pub mod history;
+
+pub use beside::logs_beside;
 mod merge;
 mod page;
 mod record;
