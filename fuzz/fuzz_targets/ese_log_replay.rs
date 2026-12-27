@@ -36,7 +36,8 @@ fuzz_target!(|data: &[u8]| {
                 (256, ColumnType::LongText, "Text"),
                 (257, ColumnType::Binary, "Bytes"),
             ],
-        );
+        )
+        .with_rows([Record::new().long(1, 1)]);
         let file = EseDbBuilder::new().with_table(table).build().expect("fixture");
         EseDb::from_bytes(file).ok()
     });
