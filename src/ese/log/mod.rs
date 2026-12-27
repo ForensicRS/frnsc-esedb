@@ -36,7 +36,6 @@ pub mod flushmap;
 pub mod header;
 pub mod params;
 pub mod record;
-#[doc(hidden)]
 pub mod replay;
 pub mod report;
 pub mod sector;

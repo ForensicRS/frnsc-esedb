@@ -1,5 +1,5 @@
 //! Applies the changes of a log set to pages held in memory. The database file and the logs
-//! are only read. Hidden from docs, not part of the stable API yet.
+//! are only read.
 //!
 //! Row operations are redone, and the records that make databases, pages and trees, split and
 //! merge pages and empty trees. What transactions the logs end inside of had changed is then
@@ -111,6 +111,12 @@ pub struct Change {
     pub abandoned: bool,
     /// The file's page already held this change.
     pub in_file: bool,
+    /// The deleted data an insert wrote over, when the page was there to read it from.
+    pub overwritten: Option<Vec<u8>>,
+    /// The insert took a node already in the page flagged deleted.
+    pub reused: bool,
+    /// For [`ChangeKind::Undone`], the kind of change taken back.
+    pub takes_back: Option<ChangeKind>,
     /// The log record as written, so nothing it carries is lost when the page can't be used.
     pub record: Vec<u8>,
 }
@@ -1303,6 +1309,19 @@ impl<'a, 'e> Replay<'a, 'e> {
             key: change.key,
             before: change.before,
             after: change.after,
+            overwritten: change.replaced,
+            reused: matches!(
+                record.op,
+                Op::FlagInsert { .. } | Op::FlagInsertReplace { .. }
+            ),
+            takes_back: match record.op {
+                Op::Undo { of, .. } => Some(match of {
+                    Undone::Insert => ChangeKind::Inserted,
+                    Undone::FlagDelete => ChangeKind::Deleted,
+                    Undone::Replace | Undone::Delta => ChangeKind::Updated,
+                }),
+                _ => None,
+            },
             verified,
             in_file,
             abandoned,
@@ -3323,5 +3342,66 @@ pub(crate) mod tst {
             body: vec![0; 6],
             ..Rec::default()
         })
+    }
+
+    /// An insert over the flagged node on `line`, whose data becomes row `id`.
+    pub(crate) fn insert_over(
+        line: u16,
+        before: u64,
+        version: u32,
+        id: i32,
+        name: &str,
+    ) -> Vec<u8> {
+        let (key, data) = ([0x7F, id as u8], data(id, name));
+        let mut body = words(&[key.len(), data.len()]);
+        body.extend_from_slice(&7u32.to_le_bytes());
+        body.extend_from_slice(&key);
+        body.extend(data);
+        row(Rec {
+            kind: 31,
+            before,
+            after: before + 1,
+            line,
+            version,
+            body,
+            ..Rec::default()
+        })
+    }
+
+    #[test]
+    fn an_insert_over_a_deleted_node_gives_the_data_it_wrote_over() {
+        let records = [
+            begin(),
+            versioned(32, 0, 5, 3),
+            commit(),
+            begin(),
+            insert_over(0, 6, 4, 1, "again"),
+            commit(),
+        ];
+        let (_, events) = run("overwritten", &records);
+        let inserted = changes(&events)[1];
+        assert!(inserted.reused);
+        assert_eq!(inserted.overwritten.as_deref(), Some(&data(1, "one")[..]));
+        assert_eq!(inserted.before, None);
+    }
+
+    #[test]
+    fn a_plain_insert_reuses_nothing() {
+        let (_, events) = run("plain", &[begin(), insert(2, 5, 3, "three"), commit()]);
+        let inserted = changes(&events)[0];
+        assert!(!inserted.reused);
+        assert_eq!((&inserted.overwritten, inserted.takes_back), (&None, None));
+    }
+
+    #[test]
+    fn an_undone_change_says_what_it_took_back() {
+        let records = [
+            begin(),
+            replace(0, 5, 2, 1, "uno"),
+            insert(2, 6, 3, "three"),
+            undo(2, 7, 1, 1, &[0x7F, 3]),
+        ];
+        let (_, events) = run("takes-back", &records);
+        assert_eq!(changes(&events)[2].takes_back, Some(ChangeKind::Inserted));
     }
 }
