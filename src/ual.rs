@@ -18,11 +18,13 @@
 //! [`crate::ese::column::bytes_to_string`] handles.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::{dictionary, prelude::*};
 
 use crate::ese::db::{EseDb, Row};
+use crate::ese::log::replay::{Logged, lost_deletes, mark_deleted, problems, recover, removed};
 
 /// The ForensicArtifacts definition of the UAL databases, which this parser reads.
 pub const DEFINITION: &str = "WindowsUserAccessLogging";
@@ -171,30 +173,6 @@ fn set_int(data: &mut ForensicData, field: &'static str, row: &Row, column: &str
     }
 }
 
-/// One record per row of `table`, built by `fill`.
-fn table_records(
-    db: &EseDb,
-    table: &'static str,
-    context: &Context<'_>,
-    mint: &mut dyn FnMut() -> ProvenanceId,
-    fill: &dyn Fn(&Context<'_>, &mut ForensicData, &Row),
-    out: &mut Vec<ForensicResult<ForensicData>>,
-) {
-    let Ok(handle) = db.table(table) else {
-        // A UAL database holds only some of the tables: absence is not an error.
-        return;
-    };
-    let mut rows = handle.iter_rows();
-    for row in rows.by_ref() {
-        let mut data = context.record(mint(), table);
-        fill(context, &mut data, &row);
-        out.push(Ok(data));
-    }
-    if let Some(note) = rows.incomplete_scan() {
-        out.push(Err(context.lost(note, table)));
-    }
-}
-
 fn fill_clients(context: &Context<'_>, data: &mut ForensicData, row: &Row) {
     data.set(dictionary::EVENT_ACTION, "ual-client-access");
     context.set_role(data, row);
@@ -300,33 +278,113 @@ fn fill_chained(_: &Context<'_>, data: &mut ForensicData, row: &Row) {
     set_text(data, "ual.file_name", row, "FileName");
 }
 
-/// Every record of one UAL database.
+type Fill = fn(&Context<'_>, &mut ForensicData, &Row);
+
+/// How each table of [`TABLES`] is read, in the order it is emitted.
+const FILLS: [(&str, Fill); 7] = [
+    ("SYSTEM_IDENTITY", fill_system_identity),
+    ("ROLE_IDS", fill_role_ids),
+    ("CHAINED_DATABASES", fill_chained),
+    ("ROLE_ACCESS", fill_role_access),
+    ("CLIENTS", fill_clients),
+    ("DNS", fill_dns),
+    ("VIRTUALMACHINES", fill_virtual_machines),
+];
+
+/// Emits every record of one UAL database: its rows, then the rows a committed delete in its
+/// logs removed. `true` once the run wants no more.
 fn database_records(
     db: &EseDb,
+    logs: &ForensicResult<Option<Logged>>,
     context: &Context<'_>,
-    mint: &mut dyn FnMut() -> ProvenanceId,
-) -> Vec<ForensicResult<ForensicData>> {
-    type Fill = fn(&Context<'_>, &mut ForensicData, &Row);
-    let fills: [(&'static str, Fill); 7] = [
-        ("SYSTEM_IDENTITY", fill_system_identity),
-        ("ROLE_IDS", fill_role_ids),
-        ("CHAINED_DATABASES", fill_chained),
-        ("ROLE_ACCESS", fill_role_access),
-        ("CLIENTS", fill_clients),
-        ("DNS", fill_dns),
-        ("VIRTUALMACHINES", fill_virtual_machines),
-    ];
-    let mut out = Vec::new();
-    if let Some(e) = db.unreplayed_logs("UAL", context.path) {
-        out.push(Err(e));
+    mint: &mut dyn FnMut(Recovery) -> ProvenanceId,
+    out: &mut dyn ParserOutput,
+) -> bool {
+    for e in problems(logs, db, "UAL", context.path) {
+        if out.emit(Err(e)).is_stop() {
+            return true;
+        }
     }
     if let Some(note) = db.catalog_incomplete() {
-        out.push(Err(context.lost(note, "catalog")));
+        if out.emit(Err(context.lost(note, "catalog"))).is_stop() {
+            return true;
+        }
     }
-    for (table, fill) in fills {
-        table_records(db, table, context, mint, &fill, &mut out);
+    let logs = logs.as_ref().ok().and_then(Option::as_ref);
+    for (table, fill) in FILLS {
+        // A UAL database holds only some of the tables: absence is not an error.
+        let Ok(handle) = db.table(table) else {
+            continue;
+        };
+        let mut rows = handle.iter_rows();
+        while let Some(row) = rows.next() {
+            let replayed = logs
+                .zip(rows.current_page())
+                .is_some_and(|(logs, page)| logs.changed.binary_search(&page).is_ok());
+            let recovery = match replayed {
+                true => Recovery::LogReplayed,
+                false => Recovery::Allocated,
+            };
+            let mut data = context.record(mint(recovery), table);
+            fill(context, &mut data, &row);
+            if out.emit(Ok(data)).is_stop() {
+                return true;
+            }
+        }
+        if let Some(note) = rows.incomplete_scan() {
+            if out.emit(Err(context.lost(note, table))).is_stop() {
+                return true;
+            }
+        }
     }
-    out
+    // Deletes are only taken from logs that could be replayed.
+    let Some(logs) = logs.filter(|l| l.refused.is_none()) else {
+        return false;
+    };
+    let (mut stopped, mut without) = (false, 0u64);
+    logs.changes(db, &mut |entry| {
+        let Some(name) = entry.change.table.as_deref().filter(|_| removed(&entry)) else {
+            return;
+        };
+        let Some(&(table, fill)) = FILLS.iter().find(|(t, _)| name.eq_ignore_ascii_case(t)) else {
+            return;
+        };
+        let Some(row) = entry.before.as_ref().and_then(|v| v.row.as_ref()) else {
+            without += 1;
+            return;
+        };
+        if !stopped {
+            let mut data = context.record(mint(Recovery::LogReplayed), table);
+            fill(context, &mut data, row);
+            mark_deleted(&mut data, entry.change.at);
+            stopped = out.emit(Ok(data)).is_stop();
+        }
+    });
+    if without > 0 && !stopped {
+        stopped = out
+            .emit(Err(lost_deletes("UAL", context.path, without)))
+            .is_stop();
+    }
+    stopped
+}
+
+/// The database at `path` as its logs leave it.
+fn open_ual(
+    fs: &Arc<dyn FileSystem>,
+    path: &FPath,
+) -> ForensicResult<(EseDb, ForensicResult<Option<Logged>>)> {
+    let db = fs
+        .open(path)
+        .and_then(EseDb::from_virtual_file)
+        .map_err(|e| e.with_path(FPathBuf::from(path.as_str())))?;
+    Ok(recover(db, fs, path))
+}
+
+fn folder_of(path: &FPathBuf) -> String {
+    path.as_path()
+        .parent()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_default()
 }
 
 /// Whether the file at `path` carries the ESE file-header signature (`0x89ABCDEF` at offset 4).
@@ -459,58 +517,77 @@ impl ArtifactParserFactory for UalParserFactory {
                 CompactString::const_new("UalParserFactory"),
             )
         })?;
-        let mut out: Vec<ForensicResult<ForensicData>> = Vec::new();
         let has_definition = has_definition(ctx);
         let (files, problems) = located(ctx, fs.as_ref())?;
-        out.extend(problems.into_iter().map(Err));
         let definition = has_definition.then_some(DEFINITION);
 
-        // Open every database first, so each folder's SystemIdentity.mdb names its roles.
-        let mut databases: Vec<(FPathBuf, FoundBy, EseDb)> = Vec::new();
-        for (path, found_by) in files {
-            let opened = fs
+        // Each folder's SystemIdentity.mdb names its roles, so those are read first. One
+        // database is held at a time.
+        let mut roles: BTreeMap<String, BTreeMap<String, RoleName>> = BTreeMap::new();
+        for (path, _) in &files {
+            let named = fs
                 .open(path.as_path())
                 .and_then(EseDb::from_virtual_file)
-                .map_err(|e| e.with_path(path.clone()));
-            match opened {
-                Ok(db) => databases.push((path, found_by, db)),
-                Err(e) => out.push(Err(e)),
+                .is_ok_and(|db| db.table("ROLE_IDS").is_ok());
+            // A database that does not open is said so when its turn comes.
+            if let Ok((db, _)) = open_ual(&fs, path.as_path())
+                && named
+            {
+                roles
+                    .entry(folder_of(path))
+                    .or_default()
+                    .extend(role_names(&db));
             }
-        }
-        let mut roles: BTreeMap<String, BTreeMap<String, RoleName>> = BTreeMap::new();
-        for (path, _, db) in &databases {
-            let folder = path
-                .as_path()
-                .parent()
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default();
-            roles.entry(folder).or_default().extend(role_names(db));
         }
 
         let host = ctx.host().to_string();
         let acquisition = ctx.acquisition();
-        let empty = BTreeMap::new();
-        for (path, found_by, db) in &databases {
-            if ctx.is_cancelled() {
-                break;
+        let cancellation = ctx.cancellation().clone();
+        let targets: Vec<(FPathBuf, FoundBy, SourceHandle)> = files
+            .into_iter()
+            .map(|(path, found_by)| {
+                let source = ctx.register_source(SourceKey::Path(path.to_string()));
+                (path, found_by, source)
+            })
+            .collect();
+        Ok(ParserRun::push(move |out| {
+            for problem in problems {
+                if out.emit(Err(problem)).is_stop() {
+                    return Ok(());
+                }
             }
-            let path_str = path.to_string();
-            let folder = path
-                .as_path()
-                .parent()
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default();
-            let source = ctx.register_source(SourceKey::Path(path_str.clone()));
-            let context = Context {
-                host: &host,
-                path: &path_str,
-                found_by: *found_by,
-                definition,
-                roles: roles.get(&folder).unwrap_or(&empty),
-            };
-            let mut mint = || source.mint(acquisition, Recovery::Allocated);
-            out.extend(database_records(db, &context, &mut mint));
-        }
-        Ok(ParserRun::pull(out.into_iter()))
+            let empty = BTreeMap::new();
+            for (path, found_by, source) in targets {
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                let (db, logs) = match open_ual(&fs, path.as_path()) {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        if out.emit(Err(e)).is_stop() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let path_str = path.to_string();
+                let context = Context {
+                    host: &host,
+                    path: &path_str,
+                    found_by,
+                    definition,
+                    roles: roles.get(&folder_of(&path)).unwrap_or(&empty),
+                };
+                let mut mint = |recovery| source.mint(acquisition, recovery);
+                if database_records(&db, &logs, &context, &mut mint, out) {
+                    break;
+                }
+            }
+            Ok(())
+        }))
     }
 }
+
+#[cfg(test)]
+#[path = "ual_log_tests.rs"]
+mod log_tests;

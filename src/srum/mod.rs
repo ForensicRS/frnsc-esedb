@@ -101,10 +101,6 @@ impl SrumDatabase {
         &self.db
     }
 
-    pub(crate) fn unreplayed_logs(&self, path: &str) -> Option<forensic_rs::err::ForensicError> {
-        self.db.unreplayed_logs("SRUM", path)
-    }
-
     /// CPU + disk I/O usage per app — table `{D10CA2FE-…FA89}`.
     pub fn app_resource_usage(&self) -> ForensicResult<AppResourceUsageIter<'_>> {
         Ok(AppResourceUsageIter::new(self.db.rows(APP_RESOURCE_GUID)?))

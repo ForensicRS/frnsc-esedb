@@ -27,7 +27,7 @@ use self::record::{Op, RowRecord, Undone, after_image};
 use super::{EseLogSet, LogFile};
 
 mod beside;
-pub(crate) use beside::{Logged, recover};
+pub(crate) use beside::{Logged, lost_deletes, mark_deleted, problems, recover, removed};
 pub mod history;
 
 pub use beside::logs_beside;

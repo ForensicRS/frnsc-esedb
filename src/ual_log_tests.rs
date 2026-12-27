@@ -1,0 +1,123 @@
+//! UAL read through its transaction logs.
+
+use forensic_rs::prelude::testing::{InMemoryVirtualFileSystem, collect_run};
+
+use super::*;
+use crate::ese::column::ColumnType;
+use crate::ese::log::EseLogSet;
+use crate::ese::log::replay::tst::*;
+use crate::fixtures::{EseDbBuilder, PAGE_SIZE, Record as Row_, TableBuilder};
+
+const SUM: &str = "Windows/System32/LogFiles/Sum";
+
+fn clients() -> EseDbBuilder {
+    EseDbBuilder::new().with_table(
+        TableBuilder::new("CLIENTS", &[(1, ColumnType::Long, "TotalAccesses")])
+            .with_rows([10, 20].map(|n| Row_::new().long(1, n))),
+    )
+}
+
+/// The database's bytes: dirty unless `clean`, its page at dbtime 5, signed `signature` for the log.
+fn database(signature: u8, log_signature: [u8; 28], clean: bool) -> Vec<u8> {
+    let mut bytes = clients().build().unwrap();
+    let page = EseDb::from_bytes(bytes.clone())
+        .unwrap()
+        .catalog()
+        .table("CLIENTS")
+        .unwrap()
+        .fdp_page;
+    let mut own = SIGNATURE;
+    own[0] = signature;
+    bytes[24..52].copy_from_slice(&own);
+    bytes[108..136].copy_from_slice(&log_signature);
+    if !clean {
+        bytes[296..300].copy_from_slice(&1u32.to_le_bytes());
+        bytes[300..304].copy_from_slice(&1u32.to_le_bytes());
+    }
+    let at = (page as usize + 1) * PAGE_SIZE + 8;
+    bytes[at..at + 8].copy_from_slice(&5u64.to_le_bytes());
+    bytes
+}
+
+/// The `ual.total_accesses` and deleted mark of each record of each database, and the errors.
+fn parse(test: &str, records: &[Vec<u8>]) -> (Vec<(String, i64, bool)>, Vec<String>) {
+    let mut other = SIGNATURE;
+    other[0] ^= 0xFF;
+    let mut log = crate::fixtures::logs::LogBuilder::new(1, 8);
+    log.attach(DBID, SIGNATURE);
+    for r in records {
+        log.record(r);
+    }
+    let log = log.build().remove(0);
+    let dir = std::env::temp_dir().join(format!("esedb-ual-{}-{test}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SVC00001.log"), &log).unwrap();
+    let signature = EseLogSet::discover(&dir).unwrap()[0].log_signature;
+    let _ = std::fs::remove_dir_all(&dir);
+    let fs = InMemoryVirtualFileSystem::new()
+        .with_file(
+            format!("{SUM}/Current.mdb"),
+            database(SIGNATURE[0], signature, false),
+        )
+        .with_file(
+            format!("{SUM}/Other.mdb"),
+            database(other[0], signature, true),
+        )
+        .with_file(format!("{SUM}/SVC00001.log"), log);
+    let sources = TriageSources::builder()
+        .vfs(std::sync::Arc::new(fs))
+        .acquisition(Acquisition::ImageRead)
+        .build();
+    let triage = TriageContext::new("TEST-HOST", "default");
+    let cancellation = CancellationToken::new();
+    let ctx = ParseContext::new(&sources, &triage, &cancellation);
+    let run = UalParserFactory::new().open(&ctx).unwrap();
+    let (mut rows, mut errors) = (Vec::new(), Vec::new());
+    for item in collect_run(run).unwrap() {
+        match item {
+            Ok(data) => rows.push((
+                data.field_as_str("ual.database")
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string(),
+                data.field_as_i64("ual.total_accesses").unwrap(),
+                data.field("ese.log.deleted").is_some(),
+            )),
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    (rows, errors)
+}
+
+fn record(database: &str, total: i64, deleted: bool) -> (String, i64, bool) {
+    (database.to_string(), total, deleted)
+}
+
+#[test]
+fn a_committed_delete_is_a_record_of_its_own_database_only() {
+    let records = [begin(), versioned(32, 0, 5, 3), commit()];
+    let (rows, errors) = parse("delete", &records);
+    assert_eq!(
+        rows,
+        [
+            record("Current.mdb", 20, false),
+            record("Current.mdb", 10, true),
+            record("Other.mdb", 10, false),
+            record("Other.mdb", 20, false),
+        ]
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_delete_the_file_already_held_is_counted() {
+    let records = [begin(), versioned(32, 0, 2, 3), commit()];
+    let (rows, errors) = parse("flushed", &records);
+    assert_eq!(rows.len(), 4);
+    assert!(
+        errors.iter().any(|e| e.contains("1 deleted row")),
+        "{errors:?}"
+    );
+}

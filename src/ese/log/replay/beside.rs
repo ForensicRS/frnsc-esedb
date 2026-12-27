@@ -5,8 +5,8 @@ use std::sync::Arc;
 use forensic_rs::err::ForensicResult;
 use forensic_rs::prelude::*;
 
-use super::history::{Entry, Followed, read_logs};
-use super::{Options, ReplayError};
+use super::history::{Entry, Fate, Followed, read_logs};
+use super::{ChangeKind, Options, ReplayError};
 use crate::EseDb;
 use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
@@ -47,6 +47,72 @@ impl Logged {
         let file = self.file.as_ref().unwrap_or(rows);
         self.followed.changes(rows, file, &self.set, visit);
     }
+}
+
+/// What a parser has to say about reading `path`, whose rows are `rows`, through its logs.
+pub(crate) fn problems(
+    logs: &ForensicResult<Option<Logged>>,
+    rows: &EseDb,
+    artifact: &'static str,
+    path: &str,
+) -> Vec<ForensicError> {
+    let mut said = Vec::new();
+    match logs {
+        Ok(Some(logs)) => {
+            if let Some(why) = &logs.refused {
+                said.push(ForensicError::invalid_format(
+                    artifact,
+                    format!(
+                        "{path}: its transaction logs could not be replayed ({why}): the records \
+                         are the file's"
+                    ),
+                ));
+            }
+            if let Some(at) = logs.stopped_at.first() {
+                said.push(ForensicError::invalid_format(
+                    artifact,
+                    format!("{path}: reading its transaction logs stopped at {at:?}"),
+                ));
+            }
+        }
+        Ok(None) => said.extend(rows.unreplayed_logs(artifact, path)),
+        Err(e) => {
+            said.extend(rows.unreplayed_logs(artifact, path));
+            said.push(ForensicError::other(
+                artifact,
+                format!("{path}: looking for its transaction logs: {e}"),
+            ));
+        }
+    }
+    said
+}
+
+/// Whether `entry` is a row a committed delete removed.
+pub(crate) fn removed(entry: &Entry<'_>) -> bool {
+    entry.change.kind == ChangeKind::Deleted
+        && !entry.change.long_value
+        && matches!(entry.fate, Fate::Committed | Fate::NoTransaction)
+}
+
+/// Marks the record of a row the logs deleted, with where they say so.
+pub(crate) fn mark_deleted(data: &mut ForensicData, at: Lgpos) {
+    data.set("ese.log.deleted", "true");
+    data.set("ese.log.generation", u64::from(at.generation));
+    data.set("ese.log.sector", u64::from(at.sector));
+    data.set("ese.log.byte", u64::from(at.byte));
+}
+
+/// The note for the deletes of `path` the logs give no values for.
+pub(crate) fn lost_deletes(artifact: &str, path: &str, count: u64) -> ForensicError {
+    ForensicError::missing_data(
+        "rows deleted in the logs",
+        format!(
+            "{artifact}: {path}: {count} deleted row(s) have no values in the logs, since the file \
+             already held the delete; those still flagged in the database are recovered with \
+             --recover-deleted"
+        )
+        .into(),
+    )
 }
 
 /// The database to read rows from: `file` as its logs leave it when it needs them and they are

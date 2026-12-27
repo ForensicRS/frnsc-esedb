@@ -24,8 +24,7 @@ use forensic_rs::prelude::*;
 use forensic_rs::traits::db::IncompleteScan;
 
 use crate::ese::db::EseDb;
-use crate::ese::log::replay::history::{Entry, Fate};
-use crate::ese::log::replay::{ChangeKind, Logged, recover};
+use crate::ese::log::replay::{self, Logged, lost_deletes, mark_deleted, recover, removed};
 use crate::srum::SrumDatabase;
 use crate::srum::index::{AppEntry, SrumIdIndex};
 use crate::srum::timeline::{TableFlags, TimelineEvent, event_of};
@@ -235,34 +234,7 @@ impl ArtifactParserFactory for SrumParserFactory {
                 let lost = |note: IncompleteScan, what: &str| {
                     note.into_error("SRUM", &format!("{path}: {what}"))
                 };
-                let mut said = Vec::new();
-                match &logs {
-                    Ok(Some(logs)) => {
-                        if let Some(why) = &logs.refused {
-                            said.push(ForensicError::invalid_format(
-                                "SRUM",
-                                format!(
-                                    "{path}: its transaction logs could not be replayed ({why}): \
-                                     the records are the file's"
-                                ),
-                            ));
-                        }
-                        if let Some(at) = logs.stopped_at.first() {
-                            said.push(ForensicError::invalid_format(
-                                "SRUM",
-                                format!("{path}: reading its transaction logs stopped at {at:?}"),
-                            ));
-                        }
-                    }
-                    Ok(None) => said.extend(db.unreplayed_logs(path.as_str())),
-                    Err(e) => {
-                        said.extend(db.unreplayed_logs(path.as_str()));
-                        said.push(ForensicError::other(
-                            "SRUM",
-                            format!("{path}: looking for its transaction logs: {e}"),
-                        ));
-                    }
-                }
+                let said = replay::problems(&logs, db.database(), "SRUM", path.as_str());
                 for e in said {
                     if out.emit(Err(e)).is_stop() {
                         return Ok(());
@@ -381,11 +353,6 @@ fn deleted_rows(
     record: &Record<'_>,
     out: &mut dyn ParserOutput,
 ) -> bool {
-    let removed = |entry: &Entry<'_>| {
-        entry.change.kind == ChangeKind::Deleted
-            && !entry.change.long_value
-            && matches!(entry.fate, Fate::Committed | Fate::NoTransaction)
-    };
     // A row's ids may be deleted after it in the logs, so they are gathered first.
     let mut index = db.index.clone();
     let (mut ids, mut with_values, mut without) = (0usize, 0u64, 0u64);
@@ -420,25 +387,12 @@ fn deleted_rows(
                 return;
             };
             let mut data = record.data(&index, Recovery::LogReplayed, event);
-            let at = entry.change.at;
-            data.set("ese.log.deleted", "true");
-            data.set("ese.log.generation", u64::from(at.generation));
-            data.set("ese.log.sector", u64::from(at.sector));
-            data.set("ese.log.byte", u64::from(at.byte));
+            mark_deleted(&mut data, entry.change.at);
             stopped = out.emit(Ok(data)).is_stop();
         });
     }
     if without > 0 && !stopped {
-        let e = ForensicError::missing_data(
-            "SRUM deleted rows",
-            format!(
-                "{}: {without} deleted row(s) have no values in the logs, since the file already \
-                 held the delete; those still flagged in the database are recovered with \
-                 --recover-deleted",
-                record.path
-            )
-            .into(),
-        );
+        let e = lost_deletes("SRUM", record.path.as_str(), without);
         stopped = out.emit(Err(e)).is_stop();
     }
     stopped

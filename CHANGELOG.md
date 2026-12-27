@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for every logged change with its values and fate, and `remnants::scan_replayed`.
 - `esedb --logs <dir>` on `tables`, `export` and `row`, and `esedb history`.
 - `remnants::State::NeverCommitted`, for a flagged entry only an uncommitted insert left.
+- The `srum` and `ual` parsers read a dirty database through its transaction logs, and emit the
+  rows a committed delete removed. `replay::logs_beside` and `replay::history::read_logs`.
 - `ese::coverage` and `srum::locate_databases` / `ual::locate_databases`: which tables of a
   database no parser reads, and whether its transaction logs are needed.
 
