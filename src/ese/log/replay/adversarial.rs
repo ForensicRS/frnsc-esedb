@@ -139,6 +139,13 @@ fn from_names_the_record_that_holds_the_value() {
     assert_eq!(told.last().unwrap().1, Some(pos(1)));
 }
 
+/// The names `replay` and `history` leave in the table, and the fates `history` gave.
+type Both = (
+    Result<Vec<String>, ReplayError>,
+    Result<Vec<String>, ReplayError>,
+    Vec<Fate>,
+);
+
 fn needing(dbtime: u64) -> EseDb {
     database_with(dbtime, |b| {
         b[296..300].copy_from_slice(&2u32.to_le_bytes());
