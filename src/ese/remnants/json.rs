@@ -4,7 +4,7 @@ use forensic_rs::provenance::Locus;
 use forensic_rs::utils::time::ForensicTimestamp;
 use serde_json::{Map, Value, json};
 
-use super::{Labelled, Relation, State};
+use super::{Image, Labelled, Relation, State};
 use crate::ese::column::{EseDateTime, OwnedColumnValue};
 
 pub fn state_name(state: State) -> &'static str {
@@ -12,6 +12,7 @@ pub fn state_name(state: State) -> &'static str {
         State::Current => "current",
         State::FlaggedDeleted => "flagged_deleted",
         State::Carved => "carved",
+        State::NeverCommitted => "never_committed",
     }
 }
 
@@ -113,6 +114,13 @@ pub fn line(database: &str, record: &Labelled<'_>) -> Value {
         "not_read": record.not_read,
         "columns": columns,
     });
+    if let Some(source) = record.source {
+        out["image"] = json!(match source.image {
+            Image::File => "file",
+            Image::Replayed => "replayed",
+        });
+        out["replayed_page"] = json!(source.replayed_page);
+    }
     match record.locus {
         Some(Locus::Record { page, slot }) => {
             out["page"] = json!(page);

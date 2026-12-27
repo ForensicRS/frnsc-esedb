@@ -61,19 +61,20 @@ enum Insert {
     Never,
 }
 
-/// The keys under which only an insert that never committed left a flagged node: not deleted
-/// records.
+/// The nodes, by key and data, that an insert which never committed left flagged deleted: they
+/// are not deleted records.
 #[derive(Debug, Default)]
 pub struct Uncommitted {
-    keys: HashMap<(String, Vec<u8>), Insert>,
+    nodes: HashMap<(String, Vec<u8>, Vec<u8>), Insert>,
     held: usize,
     /// Every insert was followed. If not, a flagged node may be one of these unknown to it.
     pub partial: bool,
 }
 
 impl Uncommitted {
-    pub fn contains(&self, table: &str, key: &[u8]) -> bool {
-        self.keys.get(&(table.to_string(), key.to_vec())) == Some(&Insert::Never)
+    pub fn contains(&self, table: &str, key: &[u8], data: &[u8]) -> bool {
+        let node = (table.to_string(), key.to_vec(), data.to_vec());
+        self.nodes.get(&node) == Some(&Insert::Never)
     }
 
     fn follow(&mut self, change: &Change, fate: Fate, max: usize) {
@@ -81,35 +82,41 @@ impl Uncommitted {
             return;
         };
         let committed = !matches!(fate, Fate::RolledBack | Fate::Unfinished);
-        let at = (table.clone(), change.key.clone());
+        // The data the node held: what was inserted, or what was there to take back.
+        let data = match change.kind {
+            ChangeKind::Inserted => change.after.as_ref(),
+            ChangeKind::Undone if change.takes_back == Some(ChangeKind::Inserted) => {
+                change.before.as_ref()
+            }
+            _ => return,
+        };
+        let Some(data) = data.filter(|_| fate != Fate::GivenUp) else {
+            return;
+        };
+        let node = (table.clone(), change.key.clone(), data.clone());
         let insert = match change.kind {
-            _ if fate == Fate::GivenUp => return,
+            // Over a deleted node the data there may well be a record's. A real insert of
+            // the same data makes it one.
             ChangeKind::Inserted if change.reused => {
-                // A real insert took the node: whatever is deleted there now was a record.
                 if committed {
-                    self.keys.remove(&at);
+                    self.nodes.remove(&node);
                 }
                 return;
             }
             ChangeKind::Inserted if committed => Insert::Fresh,
             ChangeKind::Inserted => Insert::Never,
-            ChangeKind::Undone
-                if change.takes_back == Some(ChangeKind::Inserted)
-                    && self.keys.contains_key(&at) =>
-            {
-                Insert::Never
-            }
+            _ if self.nodes.contains_key(&node) => Insert::Never,
             _ => return,
         };
-        if !self.keys.contains_key(&at) {
-            let weight = 64 + at.0.len() + at.1.len();
+        if !self.nodes.contains_key(&node) {
+            let weight = 96 + node.0.len() + node.1.len() + node.2.len();
             if self.held.saturating_add(weight) > max {
                 self.partial = true;
                 return;
             }
             self.held += weight;
         }
-        self.keys.insert(at, insert);
+        self.nodes.insert(node, insert);
     }
 }
 
@@ -323,7 +330,10 @@ mod tst {
             entries,
             [seen(INSERTED, Fate::Unfinished, None, Some("three"))]
         );
-        assert!(result.unwrap().uncommitted.contains("T", &THREE));
+        let uncommitted = result.unwrap().uncommitted;
+        assert!(uncommitted.contains("T", &THREE, &data(3, "three")));
+        // A deleted record of the same key that held something else is a deleted record.
+        assert!(!uncommitted.contains("T", &THREE, &data(3, "older")));
     }
 
     #[test]
@@ -337,7 +347,8 @@ mod tst {
         let (result, entries) = run("rolled", &records);
         assert_eq!(entries[0].fate, Fate::RolledBack);
         assert_eq!(entries[1].kind, ChangeKind::Undone);
-        assert!(result.unwrap().uncommitted.contains("T", &THREE));
+        let uncommitted = result.unwrap().uncommitted;
+        assert!(uncommitted.contains("T", &THREE, &data(3, "three")));
     }
 
     #[test]
@@ -351,7 +362,12 @@ mod tst {
         ];
         let (result, entries) = run("abandoned", &records);
         assert_eq!(entries[0].fate, Fate::GivenUp);
-        assert!(!result.unwrap().uncommitted.contains("T", &THREE));
+        assert!(
+            !result
+                .unwrap()
+                .uncommitted
+                .contains("T", &THREE, &data(3, "three"))
+        );
     }
 
     #[test]
@@ -396,7 +412,12 @@ mod tst {
             commit(),
         ];
         let (result, _) = run("remade", &records);
-        assert!(!result.unwrap().uncommitted.contains("T", &THREE));
+        assert!(
+            !result
+                .unwrap()
+                .uncommitted
+                .contains("T", &THREE, &data(3, "again"))
+        );
     }
 
     #[test]

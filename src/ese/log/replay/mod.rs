@@ -310,6 +310,15 @@ fn load(db: &EseDb, number: u32) -> Option<EditPage> {
     EditPage::parse(&bytes, number, header)
 }
 
+/// The whole key and the data of the node at tag `tag` of page `page`, as `db` reads it.
+pub(crate) fn node_at(db: &EseDb, page: u32, tag: u16) -> Option<(Vec<u8>, Vec<u8>)> {
+    let page = load(db, page)?;
+    let line = usize::from(tag).checked_sub(1)?;
+    let key = node_key(&page, page.line(line)?)?;
+    let (_, value, at) = node_data(&page, line)?;
+    Some((key, value.get(at..)?.to_vec()))
+}
+
 /// Where a node's data starts, and how much of the page's prefix its key takes.
 fn node_parts(flags: u8, value: &[u8]) -> Option<(usize, usize, usize)> {
     let (prefix, at) = if flags & COMPRESSED != 0 {
@@ -3499,5 +3508,16 @@ pub(crate) mod tst {
             commit(),
         ];
         (db, records)
+    }
+
+    /// `table` as `database` makes it: signed, dirty, its page at `dbtime`.
+    pub(crate) fn dirty(table: TableBuilder, dbtime: u64) -> EseDb {
+        let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+        bytes[24..52].copy_from_slice(&SIGNATURE);
+        bytes[296..300].copy_from_slice(&1u32.to_le_bytes());
+        bytes[300..304].copy_from_slice(&1u32.to_le_bytes());
+        let at = (PAGE as usize + 1) * PAGE_SIZE + 8;
+        bytes[at..at + 8].copy_from_slice(&dbtime.to_le_bytes());
+        EseDb::from_bytes(bytes).unwrap()
     }
 }

@@ -18,6 +18,8 @@ use forensic_rs::traits::db::IncompleteScan;
 use crate::EseDb;
 use crate::ese::column::{ColumnDef, ColumnType, OwnedColumnValue};
 use crate::ese::db::Row;
+use crate::ese::log::replay::history::Replayed;
+use crate::ese::log::replay::node_at;
 use crate::ese::recovery::{
     RecoveredRow, defunct::visit_defunct, slack::visit_slack, tagged_locus,
 };
@@ -29,6 +31,26 @@ pub enum State {
     FlaggedDeleted,
     /// A record found in free space by its shape alone: it can be a false match.
     Carved,
+    /// An entry flagged deleted that only an insert which never committed left: it was never
+    /// a record of the table.
+    NeverCommitted,
+}
+
+/// Which state of the database a record was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Image {
+    /// The database file as it is.
+    File,
+    /// What recovery would make of it.
+    Replayed,
+}
+
+/// Where a record of a recovered database comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Source {
+    pub image: Image,
+    /// The replay changed the record's page.
+    pub replayed_page: bool,
 }
 
 /// How a remnant compares with the current rows of its key.
@@ -65,6 +87,8 @@ pub struct Labelled<'a> {
     pub row: &'a Row,
     /// Columns that were not read, or may not have been, so an empty one is not a stored null.
     pub not_read: &'a [String],
+    /// `None` when no log was replayed.
+    pub source: Option<Source>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +118,7 @@ pub struct TableScan {
     pub current: u64,
     pub flagged_deleted: u64,
     pub carved: u64,
+    pub never_committed: u64,
     /// Candidates the admission checks dropped.
     pub rejected: u64,
     /// What could not be read of the table.
@@ -213,7 +238,7 @@ pub(crate) fn not_read(columns: &[ColumnDef], row: &Row, state: State) -> Vec<St
             State::Carved => c.is_tagged(),
             // A long value is not followed: its id may have been reused.
             State::FlaggedDeleted => is_long(c) && has_null(row.get(&c.name)),
-            State::Current => is_long(c) && has_null(row.get(&c.name)),
+            State::Current | State::NeverCommitted => is_long(c) && has_null(row.get(&c.name)),
         })
         .map(|c| c.name.clone())
         .collect()
@@ -227,9 +252,61 @@ pub fn scan_table(
     options: &Options<'_>,
     visit: &mut dyn FnMut(Labelled<'_>) -> ControlFlow<()>,
 ) -> ForensicResult<TableScan> {
-    let handle = db.table(table)?;
+    scan(db, None, table, options, visit)
+}
+
+/// [`scan_table`] over a database and its recovery. Current rows are the recovered ones and
+/// remnants are compared with them. Flagged entries come from the recovered state, and from the
+/// file's pages the replay changed; carved records from the file, as a replayed page's free
+/// space is no state Windows held.
+pub fn scan_replayed(
+    file: &EseDb,
+    replayed: &Replayed,
+    table: &str,
+    options: &Options<'_>,
+    visit: &mut dyn FnMut(Labelled<'_>) -> ControlFlow<()>,
+) -> ForensicResult<TableScan> {
+    scan(&replayed.db, Some((file, replayed)), table, options, visit)
+}
+
+/// Where remnants are looked for.
+struct Pass<'d> {
+    db: &'d EseDb,
+    image: Image,
+    state: State,
+    changed_only: bool,
+}
+
+fn scan(
+    db: &EseDb,
+    recovery: Option<(&EseDb, &Replayed)>,
+    table: &str,
+    options: &Options<'_>,
+    visit: &mut dyn FnMut(Labelled<'_>) -> ControlFlow<()>,
+) -> ForensicResult<TableScan> {
+    // A table may be in only one of the two: created by the logs, or dropped by them.
+    let file = recovery.and_then(|(file, _)| file.table(table).ok().map(|t| (file, t)));
+    let (current, handle) = match (db.table(table), &file) {
+        (Ok(handle), _) => (true, handle),
+        (Err(_), Some((file, _))) => (false, file.table(table)?),
+        (Err(error), None) => return Err(error),
+    };
     let columns = handle.columns();
     let table = handle.name();
+    let changed = |page: u64| {
+        recovery.is_some_and(|(_, r)| {
+            u32::try_from(page).is_ok_and(|p| r.report.pages_changed.binary_search(&p).is_ok())
+        })
+    };
+    let source = |image: Image, locus: Option<Locus>| {
+        recovery.map(|_| Source {
+            image,
+            replayed_page: match locus {
+                Some(Locus::Record { page, .. } | Locus::PageOffset { page, .. }) => changed(page),
+                _ => false,
+            },
+        })
+    };
     if let Some(missing) = options
         .key
         .iter()
@@ -243,7 +320,7 @@ pub fn scan_table(
     let mut counts = TableScan::default();
     let index_wanted = options.remnants && !options.key.is_empty();
     let mut index = Index::default();
-    if options.current || index_wanted {
+    if current && (options.current || index_wanted) {
         let mut rows = handle.iter_rows();
         let mut lost = rows.lost();
         while let Some(row) = rows.next() {
@@ -259,11 +336,13 @@ pub fn scan_table(
                 index.add(key, at, options.max_index_bytes);
             }
             if options.current {
+                let locus = at.map(|(page, tag)| tagged_locus(page, tag));
                 let record = Labelled {
+                    source: source(Image::Replayed, locus),
                     table,
                     state: State::Current,
                     relation: None,
-                    locus: at.map(|(page, tag)| tagged_locus(page, tag)),
+                    locus,
                     row: &row,
                     not_read: &unread,
                 };
@@ -279,13 +358,69 @@ pub fn scan_table(
         return Ok(counts);
     }
     // One cursor for every look-up, so the table's long values are loaded once.
-    let lookup = index_wanted.then(|| handle.iter_rows());
+    let lookup = (index_wanted && current).then(|| handle.iter_rows());
+    let mut passes = Vec::new();
+    let mut pass = |db, image, state, changed_only| {
+        passes.push(Pass {
+            db,
+            image,
+            state,
+            changed_only,
+        })
+    };
+    match &file {
+        Some((file, _)) => {
+            if current {
+                pass(db, Image::Replayed, State::FlaggedDeleted, false);
+            }
+            pass(file, Image::File, State::FlaggedDeleted, current);
+            pass(file, Image::File, State::Carved, false);
+        }
+        None => {
+            let image = match recovery {
+                Some(_) => Image::Replayed,
+                None => Image::File,
+            };
+            pass(db, image, State::FlaggedDeleted, false);
+            // A table the logs created has no free space Windows ever held.
+            if recovery.is_none() {
+                pass(db, image, State::Carved, false);
+            }
+        }
+    }
     let mut stopped = false;
-    for state in [State::FlaggedDeleted, State::Carved] {
+    for Pass {
+        db: from,
+        image,
+        state,
+        changed_only,
+    } in passes
+    {
         if stopped {
             break;
         }
+        let columns = from.table(table)?.columns();
         let mut emit = |found: RecoveredRow| {
+            let locus = found.locus();
+            let at = match locus {
+                Locus::Record { page, slot } => Some((page, u16::try_from(slot).ok())),
+                Locus::PageOffset { page, .. } => Some((page, None)),
+                _ => None,
+            };
+            if changed_only && !at.is_some_and(|(page, _)| changed(page)) {
+                return ControlFlow::Continue(());
+            }
+            let never = match (recovery, state, at) {
+                (Some((_, replayed)), State::FlaggedDeleted, Some((page, Some(tag)))) => {
+                    u32::try_from(page)
+                        .ok()
+                        .and_then(|page| node_at(from, page, tag))
+                        .is_some_and(|(key, data)| {
+                            replayed.uncommitted.contains(table, &key, &data)
+                        })
+                }
+                _ => false,
+            };
             let row = found.value();
             let unread = not_read(columns, row, state);
             let relation = match key_of(row, options.key).filter(|_| index_wanted) {
@@ -314,11 +449,17 @@ pub fn scan_table(
                     None => Relation::NoneCurrent,
                 },
             };
+            let state = match (never, state) {
+                (true, _) => State::NeverCommitted,
+                (false, state) => state,
+            };
             match state {
                 State::Carved => counts.carved += 1,
+                State::NeverCommitted => counts.never_committed += 1,
                 _ => counts.flagged_deleted += 1,
             }
             let flow = visit(Labelled {
+                source: source(image, Some(found.locus())),
                 table,
                 state,
                 relation: Some(relation),
@@ -330,8 +471,8 @@ pub fn scan_table(
             flow
         };
         let stats = match state {
-            State::Carved => visit_slack(db, table, &mut emit)?,
-            _ => visit_defunct(db, table, &mut emit)?,
+            State::Carved => visit_slack(from, table, &mut emit)?,
+            _ => visit_defunct(from, table, &mut emit)?,
         };
         counts.rejected += stats.rows_rejected as u64;
         counts.incomplete = counts.incomplete.or(stats.incomplete);
@@ -599,5 +740,135 @@ mod tst {
             ..Options::default()
         };
         assert!(scan_table(&db, "T", &options, &mut ignore).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replayed_tst {
+    use super::*;
+    use crate::ese::column::ColumnType;
+    use crate::ese::log::EseLogSet;
+    use crate::ese::log::replay::Options as Replaying;
+    use crate::ese::log::replay::history::history;
+    use crate::ese::log::replay::tst::*;
+    use crate::fixtures::{Record, TableBuilder};
+
+    fn row(id: i32, name: &str) -> Record {
+        Record::new()
+            .long(1, id)
+            .variable(128, name.as_bytes().to_vec())
+    }
+
+    /// The table of `database`, without its rows.
+    fn table() -> TableBuilder {
+        TableBuilder::new(
+            "T",
+            &[(1, ColumnType::Long, "Id"), (128, ColumnType::Text, "Name")],
+        )
+    }
+
+    fn two_rows() -> TableBuilder {
+        table().with_rows([row(1, "one"), row(2, "two")])
+    }
+
+    type Seen = (State, Image, bool, String);
+
+    fn scan(test: &str, file: &EseDb, records: &[Vec<u8>]) -> Vec<Seen> {
+        let dir = std::env::temp_dir().join(format!("esedb-scan-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in (1u32..).zip(files(records, 8)) {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let replayed = history(file, &set, Replaying::default(), &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut seen = Vec::new();
+        scan_replayed(file, &replayed, "T", &Options::default(), &mut |r| {
+            let source = r.source.unwrap();
+            seen.push((
+                r.state,
+                source.image,
+                source.replayed_page,
+                r.row.get_str("Name").unwrap(),
+            ));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        seen
+    }
+
+    fn seen(state: State, image: Image, changed: bool, name: &str) -> Seen {
+        (state, image, changed, name.to_string())
+    }
+
+    const CURRENT: State = State::Current;
+    const NEW: Image = Image::Replayed;
+
+    #[test]
+    fn current_rows_are_the_recovered_ones_and_say_their_page_changed() {
+        let records = [begin(), replace(0, 5, 2, 1, "uno"), commit()];
+        assert_eq!(
+            scan("current", &dirty(two_rows(), 5), &records),
+            [
+                seen(CURRENT, NEW, true, "uno"),
+                seen(CURRENT, NEW, true, "two")
+            ]
+        );
+        // The file is past the record: nothing changed.
+        assert!(!scan("unchanged", &dirty(two_rows(), 9), &records)[0].2);
+    }
+
+    #[test]
+    fn an_uncommitted_insert_is_never_committed_not_deleted() {
+        let records = [begin(), insert(2, 5, 3, "three")];
+        assert_eq!(
+            scan("never", &dirty(two_rows(), 5), &records)[2..],
+            [seen(State::NeverCommitted, NEW, true, "three")]
+        );
+    }
+
+    #[test]
+    fn a_flagged_entry_the_replay_purged_is_still_given_from_the_file() {
+        let file = dirty(two_rows().deleted_row(row(3, "gone")), 5);
+        let records = [begin(), on_line(35, 2, 5), commit()];
+        assert_eq!(
+            scan("purged", &file, &records)[2..],
+            [seen(State::FlaggedDeleted, Image::File, true, "gone")]
+        );
+    }
+
+    #[test]
+    fn carved_records_come_from_the_file() {
+        // Carving reads fixed columns only, so this table has two.
+        let fixed = |id: i32, value: i32| Record::new().long(1, id).long(2, value);
+        let file = dirty(
+            TableBuilder::new(
+                "T",
+                &[(1, ColumnType::Long, "Id"), (2, ColumnType::Long, "Value")],
+            )
+            .with_row(fixed(1, 10))
+            .carved_row(fixed(2, 20)),
+            5,
+        );
+        let records = [begin(), versioned(32, 0, 5, 1), commit()];
+        let dir = std::env::temp_dir().join(format!("esedb-scan-{}-carved", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (generation, bytes) in (1u32..).zip(files(&records, 8)) {
+            std::fs::write(dir.join(format!("log{generation:05X}.log")), bytes).unwrap();
+        }
+        let set = EseLogSet::discover(&dir).unwrap().remove(0);
+        let replayed = history(&file, &set, Replaying::default(), &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut found = Vec::new();
+        let counts = scan_replayed(&file, &replayed, "T", &Options::default(), &mut |r| {
+            found.push((r.state, r.source.map(|s| (s.image, s.replayed_page))));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!((counts.current, counts.carved), (0, 1));
+        assert_eq!(
+            found.last(),
+            Some(&(State::Carved, Some((Image::File, true))))
+        );
     }
 }
