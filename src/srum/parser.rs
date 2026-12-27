@@ -234,7 +234,7 @@ impl ArtifactParserFactory for SrumParserFactory {
                 let lost = |note: IncompleteScan, what: &str| {
                     note.into_error("SRUM", &format!("{path}: {what}"))
                 };
-                let said = replay::problems(&logs, db.database(), "SRUM", path.as_str());
+                let said = replay::problems(&logs, db.database(), &fs, "SRUM", path.as_path());
                 for e in said {
                     if out.emit(Err(e)).is_stop() {
                         return Ok(());
@@ -355,7 +355,7 @@ fn deleted_rows(
 ) -> bool {
     // A row's ids may be deleted after it in the logs, so they are gathered first.
     let mut index = db.index.clone();
-    let (mut ids, mut with_values, mut without) = (0usize, 0u64, 0u64);
+    let (mut ids, mut with_values, mut without, mut unread) = (0usize, 0u64, 0u64, 0u64);
     logs.changes(db.database(), &mut |entry| {
         let Some(table) = entry.change.table.as_deref().filter(|_| removed(&entry)) else {
             return;
@@ -367,8 +367,9 @@ fn deleted_rows(
                 index.add(row);
             }
         } else if is_read(table) {
-            match row {
+            match row.and_then(|row| event_of(table, row)) {
                 Some(_) => with_values += 1,
+                None if entry.before.is_some() => unread += 1,
                 None => without += 1,
             }
         }
@@ -382,17 +383,23 @@ fn deleted_rows(
             let Some(table) = entry.change.table.as_deref() else {
                 return;
             };
-            let row = entry.before.as_ref().and_then(|v| v.row.as_ref());
-            let Some(event) = row.and_then(|row| event_of(table, row)) else {
+            let Some(version) = entry.before.as_ref() else {
+                return;
+            };
+            let Some(event) = version.row.as_ref().and_then(|row| event_of(table, row)) else {
                 return;
             };
             let mut data = record.data(&index, Recovery::LogReplayed, event);
-            mark_deleted(&mut data, entry.change.at);
+            mark_deleted(&mut data, entry.change.at, &version.not_read);
             stopped = out.emit(Ok(data)).is_stop();
         });
     }
     if without > 0 && !stopped {
         let e = lost_deletes("SRUM", record.path.as_str(), without);
+        stopped = out.emit(Err(e)).is_stop();
+    }
+    if unread > 0 && !stopped {
+        let e = replay::unreadable_deletes("SRUM", record.path.as_str(), unread);
         stopped = out.emit(Err(e)).is_stop();
     }
     stopped

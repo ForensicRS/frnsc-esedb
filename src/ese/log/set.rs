@@ -86,6 +86,9 @@ pub struct EseLogSet {
     pub checkpoint_name: Option<String>,
     pub flush_maps: Vec<(String, FlushMap)>,
     pub reserves: Vec<ReservedLog>,
+    /// Log files in the folder, named as this set's, that did not open or parse: what they
+    /// hold is missing.
+    pub unread: Vec<String>,
     /// Where to re-open a member's full body from -- see [`Self::open_log`].
     /// Bodies are not held by the set itself (eager headers, lazy bodies).
     fs: Arc<dyn FileSystem>,
@@ -101,6 +104,34 @@ struct NameShape {
     role: LogFileRole,
     #[allow(dead_code)]
     generation_from_name: Option<u32>,
+}
+
+impl NameShape {
+    /// What to keep of a log that did not open or parse. A temporary log is preallocated
+    /// space until the engine takes it, so it holds nothing to miss.
+    fn unread(&self, name: &str) -> Option<(String, String)> {
+        (self.role != LogFileRole::Temp).then(|| (self.base.clone(), name.to_string()))
+    }
+}
+
+/// The log files of `dir` that do not open or parse, for a folder no log set is found in.
+pub(crate) fn unreadable_logs(fs: &dyn FileSystem, dir: &FPath) -> ForensicResult<Vec<String>> {
+    let mut unread = Vec::new();
+    for name in list_dir_file_names(fs, dir)? {
+        let Some(shape) = strip_extension(&name, ".log").and_then(strip_log_role) else {
+            continue;
+        };
+        let parses = open_member(fs, dir, &name).is_ok_and(|reader| {
+            reader
+                .read_page(0, 4096.min(reader.total_size()))
+                .is_ok_and(|head| LogFileHeader::from_buff(&head).is_ok())
+        });
+        if !parses {
+            unread.extend(shape.unread(&name).map(|(_, name)| name));
+        }
+    }
+    unread.sort_unstable();
+    Ok(unread)
 }
 
 fn strip_log_role(stem: &str) -> Option<NameShape> {
@@ -247,6 +278,8 @@ impl EseLogSet {
         let mut chk_candidates: Vec<(String, CheckpointFile)> = Vec::new();
         let mut flush_maps = Vec::new();
         let mut reserves = Vec::new();
+        // Log files that did not open or parse, with the set name each is named for.
+        let mut unread: Vec<(String, String)> = Vec::new();
 
         for name in &names {
             if let Some(stem) = strip_extension(name, ".log") {
@@ -255,12 +288,18 @@ impl EseLogSet {
                 };
                 let reader = match open_member(fs.as_ref(), dir.as_path(), name) {
                     Ok(r) => r,
-                    Err(_) => continue,
+                    Err(_) => {
+                        unread.extend(shape.unread(name));
+                        continue;
+                    }
                 };
                 let size = reader.total_size() as u64;
                 let head = match reader.read_page(0, 4096.min(reader.total_size())) {
                     Ok(h) => h,
-                    Err(_) => continue,
+                    Err(_) => {
+                        unread.extend(shape.unread(name));
+                        continue;
+                    }
                 };
                 let header = match LogFileHeader::from_buff(&head) {
                     Ok(h) => h,
@@ -269,7 +308,10 @@ impl EseLogSet {
                     // checksum on an otherwise-valid header IS kept; that
                     // distinction is handled by `verify_checksum` below,
                     // not here.
-                    Err(_) => continue,
+                    Err(_) => {
+                        unread.extend(shape.unread(name));
+                        continue;
+                    }
                 };
                 let header_checksum = header.verify_checksum(&head);
                 let ctx = AttachScanContext::new(header.sector_size, header.file_sectors);
@@ -408,7 +450,15 @@ impl EseLogSet {
                 .map(|(name, chk)| (Some(name.clone()), Some(clone_checkpoint(chk))))
                 .unwrap_or((None, None));
 
+            let mut unread: Vec<String> = unread
+                .iter()
+                .filter(|(base, _)| base.eq_ignore_ascii_case(&base_name))
+                .map(|(_, name)| name.clone())
+                .collect();
+            unread.sort_unstable();
+
             sets.push(EseLogSet {
+                unread,
                 base_name,
                 log_signature: sig_arr,
                 entries,

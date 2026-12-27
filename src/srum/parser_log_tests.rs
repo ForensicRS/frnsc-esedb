@@ -97,6 +97,16 @@ fn delete(table: &str, line: u16, before: u64, version: u32) -> Vec<u8> {
 
 /// The records and the errors of a run over the database and the log of `records`.
 fn parse(test: &str, records: &[Vec<u8>], clean: bool) -> (Vec<ForensicData>, Vec<String>) {
+    parse_with(test, records, clean, &[])
+}
+
+/// [`parse`] with `others` beside the database too.
+fn parse_with(
+    test: &str,
+    records: &[Vec<u8>],
+    clean: bool,
+    others: &[(&str, &[u8])],
+) -> (Vec<ForensicData>, Vec<String>) {
     let mut log = crate::fixtures::logs::LogBuilder::new(1, 8);
     log.attach(DBID, SIGNATURE)
         .attached_from("C:\\Windows\\System32\\sru\\SRUDB.dat");
@@ -109,9 +119,12 @@ fn parse(test: &str, records: &[Vec<u8>], clean: bool) -> (Vec<ForensicData>, Ve
     std::fs::write(dir.join("SRU00001.log"), &log).unwrap();
     let signature = EseLogSet::discover(&dir).unwrap()[0].log_signature;
     let _ = std::fs::remove_dir_all(&dir);
-    let fs = InMemoryVirtualFileSystem::new()
+    let mut fs = InMemoryVirtualFileSystem::new()
         .with_file(format!("{SRU_DIR}/SRUDB.dat"), database(signature, clean))
         .with_file(format!("{SRU_DIR}/SRU00001.log"), log);
+    for (name, bytes) in others {
+        fs = fs.with_file(format!("{SRU_DIR}/{name}"), bytes.to_vec());
+    }
     let (mut records, mut errors) = (Vec::new(), Vec::new());
     for item in run(&sources(fs, true)) {
         match item {
@@ -223,4 +236,72 @@ fn the_logs_of_a_clean_database_change_no_record() {
     );
     assert_eq!(rows(&records), [(1, false), (2, false)]);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A later log that does not open is not taken for a log that was never there.
+#[test]
+fn a_log_that_cannot_be_read_is_said() {
+    let records = [begin(), insert_network(2, 5, 3), commit()];
+    let others: [(&str, &[u8]); 2] = [("SRU00002.log", &[1; 10]), ("SRUtmp.log", &[0; 10])];
+    let (rows_, errors) = parse_with("unread", &records, false, &others);
+    assert_eq!(rows(&rows_).len(), 3);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("SRU00002.log"), "{errors:?}");
+    // With no log left to read, the file that was there is still named.
+    let db = database([0; 28], false);
+    let fs = InMemoryVirtualFileSystem::new()
+        .with_file(format!("{SRU_DIR}/SRUDB.dat"), db)
+        .with_file(format!("{SRU_DIR}/SRU00001.log"), vec![1; 10]);
+    let errors: Vec<String> = run(&sources(fs, true))
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errors.iter().any(|e| e.contains("SRU00001.log")),
+        "{errors:?}"
+    );
+}
+
+/// A deleted row without a column every event has is said, not dropped.
+#[test]
+fn a_deleted_row_that_makes_no_event_is_counted() {
+    let lame = Record::new()
+        .long(1, 3)
+        .datetime(2, 45_003.0)
+        .long(3, APP_ID_PATH);
+    let columns = EseDb::from_bytes(builder().build().unwrap())
+        .unwrap()
+        .catalog()
+        .table(NETWORK)
+        .unwrap()
+        .columns
+        .clone();
+    let (key, data) = ([0x7F, 3u8], lame.encode(&columns).unwrap());
+    let mut body = words(&[key.len(), 0, data.len()]);
+    body.extend_from_slice(&key);
+    body.extend(data);
+    let insert = row(Rec {
+        before: 5,
+        after: 6,
+        line: 2,
+        body,
+        ..Rec::default()
+    });
+    let records = [
+        begin(),
+        insert,
+        commit(),
+        begin(),
+        delete(NETWORK, 2, 6, 3),
+        commit(),
+    ];
+    let (rows_, errors) = parse("lame", &records, false);
+    assert_eq!(rows(&rows_), [(1, false), (2, false)]);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("1 deleted row(s) could not be read")),
+        "{errors:?}"
+    );
 }

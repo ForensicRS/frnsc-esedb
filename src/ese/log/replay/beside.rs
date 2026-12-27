@@ -10,6 +10,7 @@ use super::{ChangeKind, Options, ReplayError};
 use crate::EseDb;
 use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
+use crate::ese::log::set::unreadable_logs;
 
 /// The log set in the folder of the database at `path` whose logs are `db`'s, by signature and
 /// never by name. `None` when the folder holds none.
@@ -29,7 +30,7 @@ pub fn logs_beside(
 
 /// A dirty database read through its logs, for the parsers.
 pub(crate) struct Logged {
-    set: EseLogSet,
+    pub set: EseLogSet,
     followed: Followed,
     /// The database as the file has it, when the rows are read from the recovered one.
     file: Option<EseDb>,
@@ -53,12 +54,26 @@ impl Logged {
 pub(crate) fn problems(
     logs: &ForensicResult<Option<Logged>>,
     rows: &EseDb,
+    fs: &Arc<dyn FileSystem>,
     artifact: &'static str,
-    path: &str,
+    path: &FPath,
 ) -> Vec<ForensicError> {
+    let unread = |names: &[String]| {
+        (!names.is_empty()).then(|| {
+            ForensicError::invalid_format(
+                artifact,
+                format!(
+                    "{path}: log file(s) beside it could not be read, and what they hold is not \
+                     in these records: {}",
+                    names.join(", ")
+                ),
+            )
+        })
+    };
     let mut said = Vec::new();
     match logs {
         Ok(Some(logs)) => {
+            said.extend(unread(&logs.set.unread));
             if let Some(why) = &logs.refused {
                 said.push(ForensicError::invalid_format(
                     artifact,
@@ -75,9 +90,22 @@ pub(crate) fn problems(
                 ));
             }
         }
-        Ok(None) => said.extend(rows.unreplayed_logs(artifact, path)),
+        Ok(None) => {
+            said.extend(rows.unreplayed_logs(artifact, path.as_str()));
+            // Only a database that needs its logs is missing anything here.
+            if let Some(dir) = path
+                .parent()
+                .filter(|_| rows.header().requires_log_replay())
+            {
+                said.extend(
+                    unreadable_logs(fs.as_ref(), dir)
+                        .ok()
+                        .and_then(|n| unread(&n)),
+                );
+            }
+        }
         Err(e) => {
-            said.extend(rows.unreplayed_logs(artifact, path));
+            said.extend(rows.unreplayed_logs(artifact, path.as_str()));
             said.push(ForensicError::other(
                 artifact,
                 format!("{path}: looking for its transaction logs: {e}"),
@@ -95,7 +123,10 @@ pub(crate) fn removed(entry: &Entry<'_>) -> bool {
 }
 
 /// Marks the record of a row the logs deleted, with where they say so.
-pub(crate) fn mark_deleted(data: &mut ForensicData, at: Lgpos) {
+pub(crate) fn mark_deleted(data: &mut ForensicData, at: Lgpos, not_read: &[String]) {
+    if !not_read.is_empty() {
+        data.set("ese.log.not_read", not_read.join(","));
+    }
     data.set("ese.log.deleted", "true");
     data.set("ese.log.generation", u64::from(at.generation));
     data.set("ese.log.sector", u64::from(at.sector));
@@ -110,6 +141,18 @@ pub(crate) fn lost_deletes(artifact: &str, path: &str, count: u64) -> ForensicEr
             "{artifact}: {path}: {count} deleted row(s) have no values in the logs, since the file \
              already held the delete; those still flagged in the database are recovered with \
              --recover-deleted"
+        )
+        .into(),
+    )
+}
+
+/// The note for the deleted rows of `path` whose logged values make no record.
+pub(crate) fn unreadable_deletes(artifact: &str, path: &str, count: u64) -> ForensicError {
+    ForensicError::missing_data(
+        "rows deleted in the logs",
+        format!(
+            "{artifact}: {path}: {count} deleted row(s) could not be read as records from the \
+             values the logs hold; they are in the log history"
         )
         .into(),
     )
@@ -190,6 +233,17 @@ mod tst {
         let set = logs_beside(&db, &fs, path.as_path()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         set.is_some()
+    }
+
+    #[test]
+    fn a_deleted_record_names_the_columns_that_were_not_read() {
+        let store = ProvenanceStore::new();
+        let source = store.register_source(SourceKey::Path("db".into()));
+        let id = source.mint(Acquisition::ImageRead, Recovery::LogReplayed);
+        let mut data = ForensicData::new("host", Artifact::from(WindowsArtifacts::SRU), id);
+        let names = ["IdBlob".to_string(), "Name".to_string()];
+        mark_deleted(&mut data, Lgpos::default(), &names);
+        assert_eq!(data.field_as_str("ese.log.not_read"), Some("IdBlob,Name"));
     }
 
     #[test]

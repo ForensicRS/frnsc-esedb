@@ -134,11 +134,16 @@ fn names_file(record: &[u8], name: &str) -> bool {
         Ok(byte) => u16::from(byte.to_ascii_lowercase()),
         Err(_) => unit,
     };
-    record.windows(units.len() * 2).any(|window| {
-        window
-            .chunks_exact(2)
-            .zip(&units)
-            .all(|(pair, &unit)| fold(u16::from_le_bytes([pair[0], pair[1]])) == fold(unit))
+    let length = units.len() * 2;
+    record.windows(length).enumerate().any(|(at, window)| {
+        // Nothing of the path follows: a NUL, or the end of the record.
+        record
+            .get(at + length..at + length + 2)
+            .is_none_or(|next| next == [0, 0])
+            && window
+                .chunks_exact(2)
+                .zip(&units)
+                .all(|(pair, &unit)| fold(u16::from_le_bytes([pair[0], pair[1]])) == fold(unit))
     })
 }
 
@@ -491,5 +496,17 @@ mod tst {
         let logs = set("damaged", files);
         let survey = survey(&database(5, (1, 1)), &logs.0).unwrap();
         assert_eq!(survey.strict_refusals(), [Refusal::StreamBrokeInRequired]);
+    }
+
+    #[test]
+    fn a_record_names_a_file_only_as_its_whole_last_part() {
+        let record = |path: &str| {
+            let mut bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            bytes.extend([0, 0]);
+            bytes
+        };
+        assert!(names_file(&record("C:\\x\\DB.EDB"), "db.edb"));
+        assert!(!names_file(&record("C:\\x\\db.edb.bak"), "db.edb"));
+        assert!(!names_file(&record("C:\\db.edb\\other.edb"), "db.edb"));
     }
 }

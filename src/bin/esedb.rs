@@ -135,7 +135,7 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
     let needed = db.header().requires_log_replay();
     let read = history(db, &set, Replaying::default(), visit);
     let stopped_at: Vec<String> = read.stopped_at.iter().map(|at| format!("{at:?}")).collect();
-    Ok(match read.replayed {
+    let mut recovery = match read.replayed {
         Ok(replayed) => {
             let report = &replayed.report;
             let said = json!({
@@ -161,7 +161,12 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
                 "stopped_at": stopped_at,
             }),
         },
-    })
+    };
+    // What an unread log holds is in neither the changes nor the rows.
+    if !set.unread.is_empty() {
+        recovery.said["unread_logs"] = json!(set.unread);
+    }
+    Ok(recovery)
 }
 
 /// The scan of one table, over the recovered state when there is one.

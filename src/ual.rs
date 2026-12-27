@@ -24,7 +24,10 @@ use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::{dictionary, prelude::*};
 
 use crate::ese::db::{EseDb, Row};
-use crate::ese::log::replay::{Logged, lost_deletes, mark_deleted, problems, recover, removed};
+use crate::ese::log::replay::{
+    Logged, lost_deletes, mark_deleted, problems as log_problems, recover, removed,
+    unreadable_deletes,
+};
 
 /// The ForensicArtifacts definition of the UAL databases, which this parser reads.
 pub const DEFINITION: &str = "WindowsUserAccessLogging";
@@ -297,10 +300,11 @@ fn database_records(
     db: &EseDb,
     logs: &ForensicResult<Option<Logged>>,
     context: &Context<'_>,
+    said: Vec<ForensicError>,
     mint: &mut dyn FnMut(Recovery) -> ProvenanceId,
     out: &mut dyn ParserOutput,
 ) -> bool {
-    for e in problems(logs, db, "UAL", context.path) {
+    for e in said {
         if out.emit(Err(e)).is_stop() {
             return true;
         }
@@ -341,7 +345,7 @@ fn database_records(
     let Some(logs) = logs.filter(|l| l.refused.is_none()) else {
         return false;
     };
-    let (mut stopped, mut without) = (false, 0u64);
+    let (mut stopped, mut without, mut unread) = (false, 0u64, 0u64);
     logs.changes(db, &mut |entry| {
         let Some(name) = entry.change.table.as_deref().filter(|_| removed(&entry)) else {
             return;
@@ -349,20 +353,29 @@ fn database_records(
         let Some(&(table, fill)) = FILLS.iter().find(|(t, _)| name.eq_ignore_ascii_case(t)) else {
             return;
         };
-        let Some(row) = entry.before.as_ref().and_then(|v| v.row.as_ref()) else {
+        let Some(version) = entry.before.as_ref() else {
             without += 1;
+            return;
+        };
+        let Some(row) = version.row.as_ref() else {
+            unread += 1;
             return;
         };
         if !stopped {
             let mut data = context.record(mint(Recovery::LogReplayed), table);
             fill(context, &mut data, row);
-            mark_deleted(&mut data, entry.change.at);
+            mark_deleted(&mut data, entry.change.at, &version.not_read);
             stopped = out.emit(Ok(data)).is_stop();
         }
     });
     if without > 0 && !stopped {
         stopped = out
             .emit(Err(lost_deletes("UAL", context.path, without)))
+            .is_stop();
+    }
+    if unread > 0 && !stopped {
+        stopped = out
+            .emit(Err(unreadable_deletes("UAL", context.path, unread)))
             .is_stop();
     }
     stopped
@@ -529,10 +542,9 @@ impl ArtifactParserFactory for UalParserFactory {
                 .open(path.as_path())
                 .and_then(EseDb::from_virtual_file)
                 .is_ok_and(|db| db.table("ROLE_IDS").is_ok());
-            // A database that does not open is said so when its turn comes.
-            if let Ok((db, _)) = open_ual(&fs, path.as_path())
-                && named
-            {
+            // A database that does not open is said so when its turn comes. Only one that
+            // names roles is worth reading through its logs twice.
+            if named && let Ok((db, _)) = open_ual(&fs, path.as_path()) {
                 roles
                     .entry(folder_of(path))
                     .or_default()
@@ -579,7 +591,8 @@ impl ArtifactParserFactory for UalParserFactory {
                     roles: roles.get(&folder_of(&path)).unwrap_or(&empty),
                 };
                 let mut mint = |recovery| source.mint(acquisition, recovery);
-                if database_records(&db, &logs, &context, &mut mint, out) {
+                let said = log_problems(&logs, &db, &fs, "UAL", path.as_path());
+                if database_records(&db, &logs, &context, said, &mut mint, out) {
                     break;
                 }
             }

@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A log file that does not open or parse was skipped without a word: the SRUM and UAL parsers
+  and `esedb --logs` now name it (`EseLogSet::unread`).
+- A row deleted in the logs whose values make no record is counted, and a deleted record names
+  the columns not read (`ese.log.not_read`).
 - Log replay gave a copy of a database (UAL's yearly files are copies of `Current.mdb`) the
   original's changes, since copies keep its signature: the attached file name must now match
   (`EseDb::with_file_name`, `ReplayError::AttachedAs`).

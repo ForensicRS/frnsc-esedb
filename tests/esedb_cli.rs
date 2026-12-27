@@ -333,6 +333,22 @@ fn tables_with_logs_counts_what_was_never_committed() {
 }
 
 #[test]
+fn a_log_that_cannot_be_read_is_named_in_the_summary() {
+    let case = logs::case("unread", &changes(), false, false);
+    std::fs::write(
+        std::path::Path::new(&case.log).join("log00002.log"),
+        [1; 10],
+    )
+    .unwrap();
+    let out = lines(&["history", &case.db, "--logs", &case.log]);
+    let summary = &out.last().unwrap()["summary"];
+    assert_eq!(
+        summary["replay"]["unread_logs"][0], "log00002.log",
+        "{summary}"
+    );
+}
+
+#[test]
 fn the_history_of_a_table_nobody_holds_is_an_error() {
     let case = logs::case("no-table", &changes(), false, false);
     assert_eq!(
