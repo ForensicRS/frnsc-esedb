@@ -152,15 +152,7 @@ fn needing(dbtime: u64) -> EseDb {
         b[300..304].copy_from_slice(&2u32.to_le_bytes());
     })
 }
-fn both(
-    name: &str,
-    logs: Vec<Vec<u8>>,
-    db: &EseDb,
-) -> (
-    Result<Vec<String>, ReplayError>,
-    Result<Vec<String>, ReplayError>,
-    Vec<Fate>,
-) {
+fn both(name: &str, logs: Vec<Vec<u8>>, db: &EseDb) -> Both {
     let dir = std::env::temp_dir().join(format!("esedb-review-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (g, b) in (1u32..).zip(logs) {
