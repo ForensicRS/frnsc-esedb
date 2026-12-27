@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use crate::ese::header::Header;
+use crate::ese::lgpos::Lgpos;
 use crate::ese::page::Page;
 
 /// Page flag saying the free space was overwritten; a change to the page ends it.
@@ -12,13 +13,17 @@ const SCRUBBED: u32 = 0x4000;
 const NEW_CHECKSUM_FORMAT: u32 = 0x2000;
 /// The tag count's low bits; the top four count the reserved tags on new enough databases.
 const COUNT_MASK: u16 = 0x0FFF;
+/// A line flag no page stores: the line is there and nothing has said what it holds.
+pub(crate) const UNKNOWN: u8 = 0x80;
+/// The most lines padding gives a page: its tags, less the external header.
+pub(crate) const MAX_LINES: usize = COUNT_MASK as usize;
 
 #[derive(Clone)]
 pub(crate) struct EditPage {
     /// The page header, extended one included.
     head: Vec<u8>,
     /// Flags and value of every tag; tag 0 is the external header.
-    tags: Vec<(u8, Vec<u8>)>,
+    tags: Vec<(u8, Vec<u8>, Option<Lgpos>)>,
     /// How many tags come before line 0.
     reserved: usize,
     large: bool,
@@ -35,7 +40,11 @@ impl EditPage {
             return None;
         }
         let tags = (0..declared)
-            .map(|n| page.get_tag(n).ok().map(|t| (t.flags, t.data.to_vec())))
+            .map(|n| {
+                page.get_tag(n)
+                    .ok()
+                    .map(|t| (t.flags, t.data.to_vec(), None))
+            })
             .collect::<Option<Vec<_>>>()?;
         let reserved = if usize::from(raw & COUNT_MASK) == declared {
             usize::from(raw >> 12).max(1)
@@ -84,7 +93,7 @@ impl EditPage {
     pub(crate) fn empty(size: usize, header_size: usize, large: bool) -> Self {
         Self {
             head: vec![0; header_size],
-            tags: vec![(0, Vec::new())],
+            tags: vec![(0, Vec::new(), None)],
             reserved: 1,
             large,
             size,
@@ -97,8 +106,34 @@ impl EditPage {
     }
 
     pub(crate) fn line(&self, line: usize) -> Option<(u8, &[u8])> {
-        let (flags, value) = self.tags.get(self.reserved.checked_add(line)?)?;
+        let (flags, value, _) = self.tags.get(self.reserved.checked_add(line)?)?;
         Some((*flags, value))
+    }
+
+    /// Whether the line is there and what it holds was told.
+    pub(crate) fn known(&self, line: usize) -> bool {
+        self.line(line)
+            .is_some_and(|(flags, _)| flags & UNKNOWN == 0)
+    }
+
+    /// The record that put the line's data there, when a log record did.
+    pub(crate) fn from(&self, line: usize) -> Option<Lgpos> {
+        self.tags.get(self.reserved.checked_add(line)?)?.2
+    }
+
+    pub(crate) fn stamp(&mut self, line: usize, at: Lgpos) {
+        if let Some(tag) = self.tags.get_mut(self.reserved.saturating_add(line)) {
+            tag.2 = Some(at);
+        }
+    }
+
+    /// Lines of which nothing is known, up to `lines` of them: a key and data of no length.
+    pub(crate) fn pad(&mut self, lines: usize) {
+        while self.len() < lines.min(MAX_LINES) {
+            if !self.insert(self.len(), UNKNOWN, vec![0, 0]) {
+                return;
+            }
+        }
     }
 
     pub(crate) fn insert(&mut self, line: usize, flags: u8, value: Vec<u8>) -> bool {
@@ -107,16 +142,16 @@ impl EditPage {
         }
         // The first line brings the external header with it, empty until something sets it.
         while self.tags.len() < self.reserved {
-            self.tags.push((0, Vec::new()));
+            self.tags.push((0, Vec::new(), None));
         }
-        self.tags.insert(self.reserved + line, (flags, value));
+        self.tags.insert(self.reserved + line, (flags, value, None));
         true
     }
 
     pub(crate) fn set(&mut self, line: usize, flags: u8, value: Vec<u8>) -> bool {
         match self.tags.get_mut(self.reserved.saturating_add(line)) {
             Some(tag) => {
-                *tag = (flags, value);
+                *tag = (flags, value, tag.2);
                 true
             }
             None => false,
@@ -133,13 +168,13 @@ impl EditPage {
 
     /// The external header: on a leaf, the key prefix its lines share.
     pub(crate) fn external(&self) -> &[u8] {
-        self.tags.first().map_or(&[], |(_, value)| value)
+        self.tags.first().map_or(&[], |(_, value, _)| value)
     }
 
     pub(crate) fn set_external(&mut self, value: Vec<u8>) {
         match self.tags.first_mut() {
             Some(tag) => tag.1 = value,
-            None => self.tags.push((0, value)),
+            None => self.tags.push((0, value, None)),
         }
     }
 
@@ -204,7 +239,7 @@ impl EditPage {
     /// recomputed: nothing reads it from a page held in memory.
     pub(crate) fn to_bytes(&self) -> Option<Vec<u8>> {
         let (offset_max, count) = (if self.large { 0x7FFF } else { 0x1FFF }, self.tags.len());
-        let used: usize = self.tags.iter().map(|(_, v)| v.len()).sum();
+        let used: usize = self.tags.iter().map(|(_, v, _)| v.len()).sum();
         let table = count.checked_mul(4)?;
         let free = self
             .size
@@ -215,7 +250,7 @@ impl EditPage {
         let mut page = vec![0u8; self.size];
         page.get_mut(..self.head.len())?.copy_from_slice(&self.head);
         let mut offset = 0usize;
-        for (n, (flags, value)) in self.tags.iter().enumerate() {
+        for (n, (flags, value, _)) in self.tags.iter().enumerate() {
             if value.len() > offset_max || offset > offset_max {
                 return None;
             }
@@ -340,5 +375,34 @@ mod tst {
         let mut page = EditPage::parse(&bytes, FIRST_TABLE_PAGE, &header).unwrap();
         assert!(page.insert(0, 0, vec![1; 5000]));
         assert!(page.to_bytes().is_none());
+    }
+    #[test]
+    fn padding_makes_unknown_lines_and_keeps_the_known_ones() {
+        let db = crate::ese::log::replay::tst::database(5);
+        let header = db.header();
+        let mut page = EditPage::fresh(header, 1, 2, 0, 3);
+        assert!(page.insert(0, 1, vec![1, 0, 9]));
+        page.pad(3);
+        assert_eq!(page.len(), 3);
+        assert!(page.known(0) && !page.known(1) && !page.known(2) && !page.known(3));
+        page.pad(100_000);
+        assert_eq!(page.len(), MAX_LINES);
+    }
+
+    #[test]
+    fn a_line_keeps_where_it_came_from_until_stamped_again() {
+        let db = crate::ese::log::replay::tst::database(5);
+        let header = db.header();
+        let mut page = EditPage::fresh(header, 1, 2, 0, 3);
+        let at = Lgpos {
+            generation: 4,
+            sector: 5,
+            byte: 6,
+        };
+        assert!(page.insert(0, 1, vec![0, 0]));
+        assert_eq!(page.from(0), None);
+        page.stamp(0, at);
+        assert!(page.set(0, 2, vec![0, 0, 7]));
+        assert_eq!(page.from(0), Some(at));
     }
 }

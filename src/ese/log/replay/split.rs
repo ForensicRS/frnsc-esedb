@@ -101,6 +101,7 @@ pub(super) struct Line {
     pub(super) flags: u8,
     pub(super) key: Vec<u8>,
     pub(super) data: Vec<u8>,
+    pub(super) from: Option<Lgpos>,
 }
 
 impl Line {
@@ -110,6 +111,7 @@ impl Line {
             flags: 0,
             key: key.to_vec(),
             data: page.to_le_bytes().to_vec(),
+            from: None,
         }
     }
 
@@ -147,6 +149,7 @@ pub(super) fn lines_of(page: &EditPage) -> Option<Vec<Line>> {
                 flags,
                 key,
                 data: value.get(data..)?.to_vec(),
+                from: page.from(line),
             })
         })
         .collect()
@@ -161,7 +164,11 @@ fn set_lines(page: &mut EditPage, lines: &[Line], prefix: &[u8]) -> bool {
     }
     lines.iter().enumerate().all(|(at, line)| {
         let (flags, value) = line.encode(prefix);
-        page.insert(at, flags, value)
+        let done = page.insert(at, flags, value);
+        if let (true, Some(from)) = (done, line.from) {
+            page.stamp(at, from);
+        }
+        done
     })
 }
 
@@ -196,6 +203,7 @@ impl Operation<'_> {
                         flags: version,
                         key: applied.key.clone(),
                         data: data.to_vec(),
+                        from: None,
                     },
                 );
             }

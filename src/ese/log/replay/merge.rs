@@ -218,6 +218,9 @@ impl Replay<'_, '_> {
                     if !page.insert(to, flags, value) {
                         return Err(bad());
                     }
+                    if let Some(from) = line.from {
+                        page.stamp(to, from);
+                    }
                 }
             }
             if !partial {
