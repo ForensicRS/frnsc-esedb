@@ -33,6 +33,7 @@ impl<'a> Admission<'a> {
             schema,
             columns: Columns::of(schema),
             tally: Tally {
+                unread: Vec::new(),
                 lost: 0,
                 left: crate::ese::budget(input_len),
             },
@@ -67,10 +68,11 @@ impl<'a> Admission<'a> {
         if values.is_empty() || non_null < min_non_null.max(1) {
             return None;
         }
-        Some(Row::shared(
+        let row = Row::shared(
             self.columns.clone(),
             values.into_iter().map(Into::into).collect(),
-        ))
+        );
+        Some(row.with_unread(std::mem::take(&mut self.tally.unread)))
     }
 }
 

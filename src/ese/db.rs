@@ -240,6 +240,7 @@ impl EseDb {
             return None;
         };
         let mut tally = Tally {
+            unread: Vec::new(),
             lost: 0,
             left: crate::ese::budget(self.reader.total_size()),
         };
@@ -364,6 +365,7 @@ impl<'db> Table<'db> {
             pending: Vec::new(),
             current_locus: None,
             tally: Tally {
+                unread: Vec::new(),
                 lost: 0,
                 left: crate::ese::budget(self.db.reader.total_size()),
             },
@@ -445,11 +447,6 @@ impl<'db> RowIter<'db> {
             .incomplete(self.tally.lost + lv_lost + self.rejected)
     }
 
-    /// Entries and values of the rows so far that could not be decoded.
-    pub(crate) fn lost(&self) -> u64 {
-        self.tally.lost
-    }
-
     /// Count a row this cursor returned that the caller had to drop, so the note includes it.
     pub(crate) fn reject(&mut self) {
         self.rejected += 1;
@@ -474,14 +471,12 @@ impl<'db> RowIter<'db> {
         tally: &mut Tally,
         columns: &Arc<Columns>,
     ) -> Row {
-        Row {
-            columns: columns.clone(),
-            values: schema
-                .decode_values(tv, lv_store, tally)
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-        }
+        let values = schema
+            .decode_values(tv, lv_store, tally)
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        Row::shared(columns.clone(), values).with_unread(std::mem::take(&mut tally.unread))
     }
 
     fn process_tree_page(&mut self, tree: &crate::ese::page::TreePage<'_>, page_number: u32) {
@@ -553,12 +548,29 @@ impl Columns {
 pub struct Row {
     columns: Arc<Columns>,
     values: Vec<OwnedColumnValue>,
+    /// See [`Row::not_read`].
+    unread: Vec<usize>,
 }
 
 impl Row {
     /// A row whose names are shared with the others of its scan.
     pub(crate) fn shared(columns: Arc<Columns>, values: Vec<OwnedColumnValue>) -> Self {
-        Row { columns, values }
+        Row {
+            columns,
+            values,
+            unread: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_unread(mut self, unread: Vec<usize>) -> Self {
+        self.unread = unread;
+        self
+    }
+
+    /// The columns whose value could not be read, or not whole. A NULL in any other column is
+    /// the one the record stores.
+    pub fn not_read(&self) -> impl Iterator<Item = &str> {
+        self.unread.iter().filter_map(|&i| self.column_name(i))
     }
 
     /// Build a `Row` from an ordered list of `(name, value)` pairs.
@@ -568,6 +580,7 @@ impl Row {
         Row {
             columns: Arc::new(Columns::new(names)),
             values,
+            unread: Vec::new(),
         }
     }
 

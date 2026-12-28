@@ -370,7 +370,7 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                 key: &key,
                 ..Options::default()
             };
-            let (mut matched, mut unread) = (0, 0);
+            let (mut matched, mut unread, mut not_compared) = (0, 0, 0);
             let scan = scan(
                 &db,
                 recovery.as_ref(),
@@ -391,6 +391,10 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
                         .zip(wanted)
                         .all(|(v, (_, w))| v.is_some_and(|v| matches(v, w)));
                     if !hit {
+                        // A live row with an asked-for value that was not read may be it.
+                        let lost =
+                            |c: &str| record.not_read.iter().any(|n| n.eq_ignore_ascii_case(c));
+                        not_compared += u64::from(is_row && wanted.iter().any(|(c, _)| lost(c)));
                         return ControlFlow::Continue(());
                     }
                     matched += 1;
@@ -400,6 +404,7 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
             totals.add(&args.table, &scan);
             totals.extra.insert("matched", matched);
             totals.extra.insert("remnants_without_key", unread);
+            totals.extra.insert("rows_not_compared", not_compared);
         }
         // Handled above.
         Command::History => {}

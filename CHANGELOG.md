@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Those parsers give a removed row the values earlier log records wrote
   (`ese.log.values_from`), also from the logs beside a cleanly shut down database, where the
   logs are shown to have left the database as it is. `Change::unsettled`.
+- `Row::not_read`: the columns of a row that could not be read, or not whole, so a NULL elsewhere
+  is known to be the stored one. `esedb row` counts the current rows it could not compare for that
+  reason (`rows_not_compared`).
 - `esedb --replay-budget <MiB>`, and `with_replay` on the `srum` and `ual` parser factories: how
   many changed pages a replay may hold, 256 MiB unless said. A replay refused for it says so.
   `replay::Options::mebibytes`.
@@ -38,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Transaction logs named `.jtx`, with a `.jcp` checkpoint, were not found, so a database that
   writes them (Windows Search) was read without its logs.
+- A column whose bytes lie outside its record read as NULL without being counted as lost.
+- `not_read` on a current row listed every empty long column of a row that lost any value; it
+  now lists the columns that were not read.
 - A file name that is not ASCII, in a folder searched for logs, could stop the reader with a panic.
 - A log file that does not open or parse was skipped without a word: the SRUM and UAL parsers
   and `esedb --logs` now name it (`EseLogSet::unread`).

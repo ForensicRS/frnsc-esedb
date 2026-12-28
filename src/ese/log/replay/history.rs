@@ -390,6 +390,7 @@ pub(super) fn decode(
         return version;
     };
     let mut tally = Tally {
+        unread: Vec::new(),
         lost: 0,
         left: crate::ese::budget(data.len()),
     };
@@ -398,12 +399,8 @@ pub(super) fn decode(
         .into_iter()
         .map(Into::into)
         .collect();
-    let row = Row::shared(columns.clone(), values);
-    let state = match tally.lost {
-        0 => State::FlaggedDeleted,
-        _ => State::Current,
-    };
-    version.not_read = not_read(&schema.columns, &row, state);
+    let row = Row::shared(columns.clone(), values).with_unread(std::mem::take(&mut tally.unread));
+    version.not_read = not_read(&schema.columns, &row, State::FlaggedDeleted);
     version.row = Some(row);
     version
 }

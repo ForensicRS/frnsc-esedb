@@ -398,6 +398,9 @@ impl ColumnDef {
 pub(crate) struct Tally {
     pub(crate) lost: u64,
     pub(crate) left: u64,
+    /// Where in the schema the columns of the last record decoded that could not be read, or
+    /// not whole, are.
+    pub(crate) unread: Vec<usize>,
 }
 
 impl Tally {
@@ -437,6 +440,7 @@ impl TableSchema {
         lv_store: Option<&crate::ese::lv::LongValueStore>,
     ) -> Vec<(String, ColumnValue<'a>)> {
         let mut tally = Tally {
+            unread: Vec::new(),
             lost: 0,
             left: lv_store.map_or_else(|| crate::ese::budget(0), |s| s.budget()),
         };
@@ -501,8 +505,10 @@ impl TableSchema {
         let var_offset = |idx: usize| u16::from_le_bytes([offsets[idx * 2], offsets[idx * 2 + 1]]);
 
         let mut result = Vec::with_capacity(self.columns.len());
+        tally.unread.clear();
 
-        for col in &self.columns {
+        for (index, col) in self.columns.iter().enumerate() {
+            let lost = tally.lost;
             let value = if col.is_fixed() {
                 if col.id > last_fixed || fixed_is_null(col.id) {
                     ColumnValue::Nil
@@ -514,11 +520,16 @@ impl TableSchema {
                             ColumnType::Binary | ColumnType::Text => {
                                 ColumnValue::from_variable(col.col_type, bytes)
                             }
-                            other => {
-                                ColumnValue::from_fixed(other, bytes).unwrap_or(ColumnValue::Nil)
-                            }
+                            other => ColumnValue::from_fixed(other, bytes).unwrap_or_else(|| {
+                                tally.lost += 1;
+                                ColumnValue::Nil
+                            }),
                         },
-                        None => ColumnValue::Nil,
+                        // The record ends before a value it says it holds.
+                        None => {
+                            tally.lost += 1;
+                            ColumnValue::Nil
+                        }
                     }
                 }
             } else if col.is_variable() {
@@ -535,10 +546,14 @@ impl TableSchema {
                         (var_offset(idx - 1) & 0x7FFF) as usize
                     };
                     match rec.var_data.get(start..end) {
-                        Some(bytes) if raw & 0x8000 == 0 && end > start => {
-                            ColumnValue::from_variable(col.col_type, bytes)
+                        _ if raw & 0x8000 != 0 => ColumnValue::Nil,
+                        Some([]) => ColumnValue::Nil,
+                        Some(bytes) => ColumnValue::from_variable(col.col_type, bytes),
+                        // The offsets point outside the record.
+                        None => {
+                            tally.lost += 1;
+                            ColumnValue::Nil
                         }
-                        _ => ColumnValue::Nil,
                     }
                 }
             } else {
@@ -600,6 +615,9 @@ impl TableSchema {
                     None => ColumnValue::Nil,
                 }
             };
+            if tally.lost > lost {
+                tally.unread.push(index);
+            }
             result.push(value.in_codepage(col.codepage));
         }
         result

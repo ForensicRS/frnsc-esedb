@@ -197,3 +197,59 @@ fn a_recovered_row_never_shows_a_long_value_id_as_text() {
         assert_eq!(row.into_value().get_str("text"), None);
     }
 }
+
+/// The columns each row of `t` says it could not read.
+fn unread_of(db: &EseDb) -> Vec<Vec<String>> {
+    db.table("t")
+        .unwrap()
+        .iter_rows()
+        .map(|row| row.not_read().map(str::to_string).collect())
+        .collect()
+}
+
+/// An empty value and one that could not be read look the same: the row says which it is.
+#[test]
+fn a_row_names_the_columns_it_could_not_read_and_not_the_empty_ones() {
+    let columns = [
+        (1, ColumnType::Long, "n"),
+        (256, ColumnType::LongText, "lost"),
+        (257, ColumnType::LongBinary, "empty"),
+    ];
+    let lost =
+        Record::new()
+            .long(1, 1)
+            .tagged_with_flags(256, TAGGED_LONG_VALUE, 7u32.to_le_bytes());
+    let whole = Record::new().long(1, 2);
+    let table = TableBuilder::new("t", &columns).with_rows([lost, whole]);
+    let db = open(EseDbBuilder::new().with_table(table));
+    assert_eq!(unread_of(&db), [vec!["lost".to_string()], vec![]]);
+}
+
+/// A record that ends before a value it says it has.
+#[test]
+fn a_value_past_the_end_of_its_record_is_not_read_and_is_counted() {
+    let columns = [
+        (1, ColumnType::Long, "n"),
+        (128, ColumnType::Text, "name"),
+        (129, ColumnType::Text, "gone"),
+    ];
+    let record = Record::new()
+        .long(1, 1)
+        .variable(128, b"abc".to_vec())
+        .variable(129, b"defgh".to_vec());
+    let table = TableBuilder::new("t", &columns).with_row(record);
+    let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+    // The offsets where the two values end, then the values: the second now ends far past them.
+    let stored = [&[3, 0, 8, 0][..], b"abcdefgh"].concat();
+    let at = bytes
+        .windows(stored.len())
+        .position(|w| w == stored)
+        .unwrap();
+    bytes[at + 2] = 200;
+    let db = EseDb::from_bytes(bytes).unwrap();
+    assert_eq!(unread_of(&db), [vec!["gone".to_string()]]);
+    assert_eq!(
+        read_all(&db, "t"),
+        (1, IncompleteScan::from_counts(1, false))
+    );
+}

@@ -378,6 +378,38 @@ fn logs_named_jtx_are_replayed_as_log_ones_are() {
     assert_eq!(values(&out)[0], (json!("current"), json!(1), json!(11)));
 }
 
+/// A null of a current row is a stored one unless `not_read` names its column.
+#[test]
+fn a_current_row_names_only_what_could_not_be_read() {
+    let table = TableBuilder::new(
+        "T",
+        &[
+            (1, ColumnType::Long, "Id"),
+            (256, ColumnType::LongText, "Lost"),
+            (257, ColumnType::LongText, "Empty"),
+        ],
+    )
+    // A long-value id in a table with no long values.
+    .with_row(
+        Record::new()
+            .long(1, 1)
+            .tagged_with_flags(256, 0x04, 7u32.to_le_bytes()),
+    );
+    let bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+    let path = std::env::temp_dir().join(format!("esedb-cli-{}-unread", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = path.to_str().unwrap();
+    let out = lines(&["export", db, "T"]);
+    assert_eq!(out[0]["not_read"], json!(["Lost"]), "{}", out[0]);
+    // Asked for a row by a value that was not read, the row may be the one.
+    let out = lines(&["row", db, "T", "Lost=x"]);
+    let summary = &out.last().unwrap()["summary"];
+    assert_eq!(summary["matched"], 0);
+    assert_eq!(summary["rows_not_compared"], 1, "{summary}");
+    let out = lines(&["row", db, "T", "Empty=x"]);
+    assert_eq!(out.last().unwrap()["summary"]["rows_not_compared"], 0);
+}
+
 #[test]
 fn a_directory_without_this_database_s_logs_is_an_error() {
     let case = logs::case("foreign", &changes(), false, true);

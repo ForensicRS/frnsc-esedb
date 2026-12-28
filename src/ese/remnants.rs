@@ -231,19 +231,21 @@ fn has_null(value: Option<&OwnedColumnValue>) -> bool {
     })
 }
 
-/// Columns a remnant of this kind may hold and that were not read; for a current row, the long
-/// columns that may be among what it lost.
+/// The columns of `row` that were not read: those its decoding could not read, and those a
+/// remnant of this kind may hold and nothing followed.
 pub(crate) fn not_read(columns: &[ColumnDef], row: &Row, state: State) -> Vec<String> {
     columns
         .iter()
-        .filter(|c| match state {
-            // Tagged columns of a carved record are never decoded.
-            State::Carved => c.is_tagged(),
-            // A long value is not followed: its id may have been reused.
-            State::FlaggedDeleted => is_long(c) && has_null(row.get(&c.name)),
-            State::Current | State::NeverCommitted | State::FileOnly => {
-                is_long(c) && has_null(row.get(&c.name))
-            }
+        .filter(|c| {
+            row.not_read().any(|name| name == c.name)
+                || match state {
+                    // Tagged columns of a carved record are never decoded.
+                    State::Carved => c.is_tagged(),
+                    // A long value is not followed: its id may have been reused.
+                    State::FlaggedDeleted => is_long(c) && has_null(row.get(&c.name)),
+                    // What a live row could not read, it says itself.
+                    State::Current | State::NeverCommitted | State::FileOnly => false,
+                }
         })
         .map(|c| c.name.clone())
         .collect()
@@ -332,14 +334,8 @@ fn scan(
     };
     if options.current || (index_wanted && current) {
         let mut rows = handle.iter_rows();
-        let mut lost = rows.lost();
         while let Some(row) = rows.next() {
-            // A null of a row that lost something is not known to be a stored one.
-            let unread = match rows.lost() > lost {
-                true => not_read(columns, &row, State::Current),
-                false => Vec::new(),
-            };
-            lost = rows.lost();
+            let unread = not_read(columns, &row, State::Current);
             let at = rows.current_locus();
             match current {
                 true => counts.current += 1,
