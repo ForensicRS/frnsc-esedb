@@ -366,6 +366,19 @@ fn a_replay_budget_that_means_nothing_is_a_usage_error() {
 }
 
 #[test]
+fn logs_named_jtx_are_replayed_as_log_ones_are() {
+    let case = logs::case("jtx", &changes(), false, false);
+    for entry in std::fs::read_dir(&case.log).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "log") {
+            std::fs::rename(&path, path.with_extension("jtx")).unwrap();
+        }
+    }
+    let out = lines(&["export", &case.db, "T", "--logs", &case.log]);
+    assert_eq!(values(&out)[0], (json!("current"), json!(1), json!(11)));
+}
+
+#[test]
 fn a_directory_without_this_database_s_logs_is_an_error() {
     let case = logs::case("foreign", &changes(), false, true);
     assert_eq!(

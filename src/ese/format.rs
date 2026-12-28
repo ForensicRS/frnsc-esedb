@@ -33,6 +33,7 @@ use forensic_rs::traits::vfs::VirtualFile;
 
 use crate::ese::db::EseDb;
 use crate::ese::header::ESE_HEADER_SIGNATURE;
+use crate::ese::log::set::{is_checkpoint, log_stem};
 use crate::ese::reader::VirtualFileReader;
 
 /// Mounts ESE (JET Blue) databases as a `ForensicDb`.
@@ -163,9 +164,9 @@ impl FormatFactory for EseLogSetFactory {
             .collect();
         names.sort();
         for name in names {
-            let role = if name.ends_with(".log") {
+            let role = if log_stem(&name).is_some() {
                 FileSetRole::Log
-            } else if name.ends_with(".chk") {
+            } else if is_checkpoint(&name) {
                 FileSetRole::Checkpoint
             } else if name.ends_with(".jfm") {
                 FileSetRole::Other("flush_map".into())

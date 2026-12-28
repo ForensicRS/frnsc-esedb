@@ -12,8 +12,8 @@
 //! already decline correctly for a target with no directory to scan (an
 //! archive entry, stream, or carved offset), which is exactly the case a
 //! hand-rolled walk would otherwise have to special-case. What stays here is
-//! purely ESE-specific: the `signLog`-grouping rule and the `.log`/`.chk`/
-//! `.jfm`/`.jrs` filename shapes.
+//! purely ESE-specific: the `signLog`-grouping rule and the `.log` or `.jtx`,
+//! `.chk` or `.jcp`, `.jfm` and `.jrs` filename shapes.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -118,7 +118,7 @@ impl NameShape {
 pub(crate) fn unreadable_logs(fs: &dyn FileSystem, dir: &FPath) -> ForensicResult<Vec<String>> {
     let mut unread = Vec::new();
     for name in list_dir_file_names(fs, dir)? {
-        let Some(shape) = strip_extension(&name, ".log").and_then(strip_log_role) else {
+        let Some(shape) = log_stem(&name).and_then(strip_log_role) else {
             continue;
         };
         let parses = open_member(fs, dir, &name).is_ok_and(|reader| {
@@ -135,12 +135,12 @@ pub(crate) fn unreadable_logs(fs: &dyn FileSystem, dir: &FPath) -> ForensicResul
 }
 
 fn strip_log_role(stem: &str) -> Option<NameShape> {
-    // `stem` has already had the `.log` extension removed.
-    if stem.len() >= 3 && stem[stem.len() - 3..].eq_ignore_ascii_case("tmp") {
-        let base = stem[..stem.len() - 3].to_string();
-        if base.is_empty() {
-            return None;
-        }
+    // `stem` has already had its extension removed.
+    if stem.eq_ignore_ascii_case("tmp") {
+        return None;
+    }
+    if let Some(base) = strip_extension(stem, "tmp") {
+        let base = base.to_string();
         return Some(NameShape {
             base,
             role: LogFileRole::Temp,
@@ -149,7 +149,9 @@ fn strip_log_role(stem: &str) -> Option<NameShape> {
     }
     for hex_len in [8usize, 5usize] {
         if stem.len() >= hex_len {
-            let (base_part, gen_part) = stem.split_at(stem.len() - hex_len);
+            let Some((base_part, gen_part)) = stem.split_at_checked(stem.len() - hex_len) else {
+                continue;
+            };
             if gen_part.chars().all(|c| c.is_ascii_hexdigit()) {
                 if let Ok(generation) = u32::from_str_radix(gen_part, 16) {
                     if base_part.is_empty() {
@@ -185,11 +187,20 @@ fn strip_log_role(stem: &str) -> Option<NameShape> {
 }
 
 fn strip_extension<'a>(name: &'a str, ext: &str) -> Option<&'a str> {
-    if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-        Some(&name[..name.len() - ext.len()])
-    } else {
-        None
-    }
+    let (stem, tail) = name.split_at_checked(name.len().checked_sub(ext.len())?)?;
+    (!stem.is_empty() && tail.eq_ignore_ascii_case(ext)).then_some(stem)
+}
+
+/// The name of a log file without its extension: `.log`, or `.jtx` where the engine writes long
+/// file names (Windows Search). Its checkpoint is `.chk`, or `.jcp`.
+pub(crate) fn log_stem(name: &str) -> Option<&str> {
+    strip_extension(name, ".log").or_else(|| strip_extension(name, ".jtx"))
+}
+
+pub(crate) fn is_checkpoint(name: &str) -> bool {
+    strip_extension(name, ".chk")
+        .or_else(|| strip_extension(name, ".jcp"))
+        .is_some()
 }
 
 /// Names of every file directly within `dir` on `fs` (non-recursive).
@@ -282,7 +293,7 @@ impl EseLogSet {
         let mut unread: Vec<(String, String)> = Vec::new();
 
         for name in &names {
-            if let Some(stem) = strip_extension(name, ".log") {
+            if let Some(stem) = log_stem(name) {
                 let Some(shape) = strip_log_role(stem) else {
                     continue;
                 };
@@ -341,7 +352,7 @@ impl EseLogSet {
                     params,
                     residual_sector_count,
                 });
-            } else if let Some(_stem) = strip_extension(name, ".chk") {
+            } else if is_checkpoint(name) {
                 if let Ok(reader) = open_member(fs.as_ref(), dir.as_path(), name) {
                     if let Ok(bytes) = reader.read_page(0, reader.total_size()) {
                         if let Ok(chk) = CheckpointFile::from_buff(&bytes) {
@@ -524,7 +535,7 @@ impl EseLogSet {
             };
             let digits = |s: &str| s.chars().all(|c| c.is_ascii_hexdigit());
             match extension {
-                "log" => rest == "tmp" || (digits(rest) && matches!(rest.len(), 0 | 5 | 8)),
+                "log" | "jtx" => rest == "tmp" || (digits(rest) && matches!(rest.len(), 0 | 5 | 8)),
                 "jrs" => rest.strip_prefix("res").is_some_and(digits),
                 _ => false,
             }
@@ -678,6 +689,58 @@ mod tst {
         assert_eq!(sets[0].base_name, "SRU");
         assert_eq!(sets[0].generations(), vec![182, 185]);
         assert_eq!(sets[0].missing_generations(), vec![183, 184]);
+    }
+
+    /// A checkpoint of the same log set as [`synthetic_log_bytes`] with `signature_seed`.
+    fn synthetic_checkpoint_bytes(signature_seed: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; 8192];
+        let log = synthetic_log_bytes(1, signature_seed);
+        buf[0x14..0x30].copy_from_slice(&log[0x2c..0x48]);
+        buf
+    }
+
+    /// Windows Search and other engines with long file names write `.jtx` and `.jcp`.
+    #[test]
+    fn discover_finds_jtx_logs_and_their_jcp_checkpoint() {
+        let sets = discover_synthetic(vec![
+            ("edb.jtx", synthetic_log_bytes(29, 0xAA)),
+            ("edb0001C.JTX", synthetic_log_bytes(28, 0xAA)),
+            ("edbtmp.jtx", synthetic_log_bytes(25, 0xAA)),
+            ("edb.jcp", synthetic_checkpoint_bytes(0xAA)),
+        ])
+        .unwrap();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].base_name, "edb");
+        assert_eq!(sets[0].generations(), vec![25, 28, 29]);
+        assert_eq!(sets[0].checkpoint_name.as_deref(), Some("edb.jcp"));
+        assert_eq!(
+            sets[0].scraps().unwrap(),
+            ["edb.jtx", "edb0001C.JTX", "edbtmp.jtx"]
+        );
+    }
+
+    #[test]
+    fn a_jtx_log_that_does_not_parse_is_named() {
+        let sets = discover_synthetic(vec![
+            ("edb.jtx", synthetic_log_bytes(2, 0xAA)),
+            ("edb00001.jtx", vec![1; 10]),
+        ])
+        .unwrap();
+        assert_eq!(sets[0].unread, ["edb00001.jtx"]);
+    }
+
+    /// Names come from the evidence: none may stop the discovery.
+    #[test]
+    fn names_that_are_not_ascii_are_passed_over() {
+        let sets = discover_synthetic(vec![
+            ("SRU.log", synthetic_log_bytes(1, 0xAA)),
+            ("\u{20ac}\u{20ac}", vec![0; 4]),
+            ("a\u{e9}.dd", vec![0; 4]),
+            ("\u{e9}ab.log", vec![0; 4]),
+            ("x\u{e9}0001.log", vec![0; 4]),
+        ])
+        .unwrap();
+        assert_eq!(sets.len(), 1);
     }
 
     #[test]

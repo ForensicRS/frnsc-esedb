@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Transaction logs named `.jtx`, with a `.jcp` checkpoint, were not found, so a database that
+  writes them (Windows Search) was read without its logs.
+- A file name that is not ASCII, in a folder searched for logs, could stop the reader with a panic.
 - A log file that does not open or parse was skipped without a word: the SRUM and UAL parsers
   and `esedb --logs` now name it (`EseLogSet::unread`).
 - A row deleted in the logs whose values make no record is counted, and a deleted record names
