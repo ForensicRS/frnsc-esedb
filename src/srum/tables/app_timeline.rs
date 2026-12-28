@@ -90,7 +90,7 @@ impl AppTimelineRecord {
             app_id,
             user_id,
             flags: row.get_i64("Flags"),
-            end_time: row.get_datetime("EndTime"),
+            end_time: super::time_of(row, "EndTime"),
             in_focus_s: row.get_i64("InFocusS"),
             psm_foreground_s: row.get_i64("PSMForegroundS"),
             user_input_s: row.get_i64("UserInputS"),

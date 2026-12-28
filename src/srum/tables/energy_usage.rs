@@ -59,7 +59,7 @@ impl EnergyUsage {
             timestamp,
             app_id,
             user_id,
-            event_timestamp: row.get_datetime("EventTimestamp"),
+            event_timestamp: super::time_of(row, "EventTimestamp"),
             state_transition: row.get_i64("StateTransition"),
             designed_capacity: row.get_i64("DesignedCapacity"),
             full_charged_capacity: row.get_i64("FullChargedCapacity"),

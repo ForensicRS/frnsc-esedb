@@ -55,8 +55,8 @@ impl EnergyEstimator {
             app_id,
             user_id,
             flags: row.get_i64("Flags"),
-            start_time: row.get_datetime("StartTime"),
-            end_time: row.get_datetime("EndTime"),
+            start_time: super::time_of(row, "StartTime"),
+            end_time: super::time_of(row, "EndTime"),
             usage: row.get_i64("Usage"),
         })
     }

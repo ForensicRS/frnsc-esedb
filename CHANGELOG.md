@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Transaction logs named `.jtx`, with a `.jcp` checkpoint, were not found, so a database that
   writes them (Windows Search) was read without its logs.
+- SRUM times stored as integers were never read: a network connection's start, an app timeline's
+  end, an energy event's time and the start and end of `{7ACBBAA3-…}` rows are now in the records.
 - A column whose bytes lie outside its record read as NULL without being counted as lost.
 - `not_read` on a current row listed every empty long column of a row that lost any value; it
   now lists the columns that were not read.

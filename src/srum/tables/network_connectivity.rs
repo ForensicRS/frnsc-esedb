@@ -59,7 +59,7 @@ impl NetworkConnectivity {
             interface_luid: row.get_i64("InterfaceLuid"),
             l2_profile_id: row.get_i64("L2ProfileId"),
             connected_time: row.get_i64("ConnectedTime"),
-            connect_start_time: row.get_datetime("ConnectStartTime"),
+            connect_start_time: super::time_of(row, "ConnectStartTime"),
             l2_profile_flags: row.get_i64("L2ProfileFlags"),
         })
     }
