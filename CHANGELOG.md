@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WebCache (`WebCacheV*.dat`, Internet Explorer and legacy Edge): the `windows.webcache` parser,
+  one record per history, cache, cookie, download and DOM storage entry, with log replay and
+  the entries a committed delete removed. Cookie values and credential headers are in no record.
+  `ese::coverage` covers these databases.
 - SRUM: the Energy Estimation Provider table (`{DA73FB89-…}`) is read, as `energy_estimation()`
   and `EnergyEstimation` records. Its `BinaryData` is kept as stored
   (`srum.energy_estimation.data`).

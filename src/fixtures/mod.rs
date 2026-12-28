@@ -37,6 +37,7 @@ pub mod logs;
 pub mod shapes;
 pub mod srum;
 pub mod ual;
+pub mod webcache;
 
 use std::collections::BTreeMap;
 

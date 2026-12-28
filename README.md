@@ -6,7 +6,7 @@
 
 A fully native Rust library for forensic parsing of Microsoft ESE (Extensible Storage Engine) databases (`.mdb`/`.edb`/`.dat` files). Built from scratch with **zero C dependencies**, it runs on Windows, Linux, and macOS — enabling forensic analysis workflows across platforms without relying on platform-specific bindings.
 
-Target Windows artifacts: **SRUM** (System Resource Usage Monitor), **UAL** (User Access Logging), and **Windows Search**.
+Target Windows artifacts: **SRUM** (System Resource Usage Monitor), **UAL** (User Access Logging), **WebCache** (Internet Explorer and legacy Edge) and **Windows Search**.
 
 Implements [`forensic-rs`](https://github.com/ForensicRS/forensic-rs)'s `ForensicDb`/`ForensicTable`/`ForensicRows` traits and `FormatFactory` (see [Framework Integration](#framework-integration) below), so any tool built on the framework can read an ESE database without knowing this crate exists — the same analyzer runs unmodified against a live file, an in-memory buffer, or a mounted evidence item.
 
@@ -15,6 +15,17 @@ Implements [`forensic-rs`](https://github.com/ForensicRS/forensic-rs)'s `Forensi
 Beyond the database file itself, `frnsc_esedb::ese::log` parses the surrounding **file set** — transaction logs (`.log`/`.jrs`), the checkpoint (`.chk`), and the flush map (`.jfm`) — and aggregates them into a log-set integrity report (`EseLogSet::report()`): which generations are present, whether the database needs log replay, and any anomalies found, each paired with the benign explanation an examiner should rule out first. `frnsc_esedb::ese::recovery` recovers rows absent from ordinary iteration — rows still addressable via a page's tag array but marked deleted, and candidates carved from a live page's unallocated slack — each citing the exact bytes it came from, and can group a table's live and recovered rows into a per-key history (`EseDb::row_history`) or export recovered rows to an opt-in JSONL sidecar. See `docs/internals.md` §11 and `examples/log_set.rs`/`examples/recover_rows.rs`/`examples/row_history.rs`.
 
 The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed against a database (`ese::log::survey`): what record types they hold and whether a strict replay could apply them. See `examples/log_survey.rs`.
+
+### WebCache
+
+`webcache::WebCacheParserFactory` (`windows.webcache`) reads every `WebCacheV*.dat`: one record per entry, with `webcache.kind` saying which container it came from (`history`, `daily_history`, `weekly_history`, `cache`, `cookies`, `cookie`, `download`, `dom_storage`, `compat_list`, `other`, `unknown`). `@timestamp` is the entry's last access (for a `cookie`, its last change).
+
+* `compat_list` entries are Microsoft's lists of sites needing compatibility settings, not anything the user did. They are often most of the database.
+* A daily or weekly history entry's `ModifiedTime` is the machine's **local** time: it is `webcache.modified_time_local`, without a zone, never a timestamp.
+* A download's URL, saved path, temporary path, media type and referrer come from a record with no public description; one of another shape gives none of them. The bytes are kept in `webcache.response_data`.
+* No record carries a cookie's value or the credentials in cached HTTP headers: those are `<not shown>`, and `esedb export` shows them.
+* A container name or folder longer than 1024 characters is cut, and the record says so (`webcache.container_cut`).
+* Other tables (HSTS, AppCache, blobs, dependencies) are not parsed: `esedb export` reads them.
 
 ### Reading a dirty database as recovered
 
@@ -28,7 +39,7 @@ esedb row <db> <table> <col>=<value> --logs <dir>    # every state of one row
 
 (`cargo install --features json`.) Each row lists in `not_read` the columns that could not be read, or not whole; a NULL in any other column of a current row is the stored one. Each row says which image it is from (`file` or `replayed`) and whether the replay changed its page. A flagged entry that only an uncommitted insert left is `never_committed`, not a deleted row. A table the logs drop still gives the file's rows, as `file_only`. Where a log is damaged or missing the replay is refused, later logs are still listed, and `stopped_at` says where reading stopped. Changes are listed from the oldest log there is, not only from where recovery starts; `before_attach` marks those logged before the database was last attached. Where the database no longer holds what a delete or update changed, the value is taken from the earlier record that logged it, and `before_from` says which; where the logs never said, there is no value. What the logs said is dropped at a gap and when the database is attached or detached, except across a clean restart where the attach record itself names the shutdown these logs hold. A page on which the logs and the file disagree gives none (`distrusted_pages` in the summary), and `values_partial` says the budget made the replay forget some. The replay budget, the most changed pages held, is 256 MiB; `--replay-budget <MiB>` raises it for a set that is refused for it or whose values are partial. Reading for history holds up to about four times the budget. After those come the changes only recycled segments hold (`carved`): what reused log files, the `tmp` log and the `.jrs` reserves still carry of generations that are gone. They are history only, never records or recovered rows. A segment does not say which log set it was of, so each is labelled `database_match: "unverified"`, taken only for a database id and a table this database has, and given as hex when its data does not parse against the table. Its `fate` is known only when the transaction ends in the same run of segments; a run ends at a segment that cannot be read whole (`unreadable_segments`) or that was written before the one ahead of it. A file whose header names another log set is left out, and with it the reserve files (`other_set_files`), as are a database id the run itself gives to another database, long values, and tables the catalog no longer has. Each history line carries a `fate`: `committed`, `rolled_back`, `unfinished`, `given_up`, `no_transaction` or `unknown`. From Rust: `replay::history::history` and `remnants::scan_replayed`.
 
-The `srum` and `ual` parsers read a database that was not shut down cleanly through the logs beside it. Their records are what recovery would leave, marked `Recovery::LogReplayed` on changed pages, plus the rows a committed delete removed (`ese.log.deleted`). A delete record in a log holds no values: they come from the page the replay deletes from, or from an earlier record that logged them (`ese.log.values_from`). Logs beside a database that was shut down cleanly are read for their deletes too. A removed row is a record only when the logs are shown to have left this database as it is: nothing unseen since the delete (`ese.log.before_attach` marks one from before the last attachment), no page disagreeing with the file, and for a clean database logs that mark where its header says it was last closed. An id the logs give two meanings names nothing in these records. Deletes that are left out are counted in error items, and `esedb history` lists them. Where the logs cannot be replayed, the records are the file's and say why.
+The `srum`, `ual` and `webcache` parsers read a database that was not shut down cleanly through the logs beside it. Their records are what recovery would leave, marked `Recovery::LogReplayed` on changed pages, plus the rows a committed delete removed (`ese.log.deleted`). A delete record in a log holds no values: they come from the page the replay deletes from, or from an earlier record that logged them (`ese.log.values_from`). Logs beside a database that was shut down cleanly are read for their deletes too. A removed row is a record only when the logs are shown to have left this database as it is: nothing unseen since the delete (`ese.log.before_attach` marks one from before the last attachment), no page disagreeing with the file, and for a clean database logs that mark where its header says it was last closed. An id the logs give two meanings names nothing in these records. Deletes that are left out are counted in error items, and `esedb history` lists them. Where the logs cannot be replayed, the records are the file's and say why.
 
 ## Installation
 
@@ -254,6 +265,7 @@ Run the examples:
 cargo run --example list_tables -- path/to/database.mdb
 cargo run --example read_ual -- path/to/ual.mdb
 cargo run --example read_srum -- path/to/SRUDB.dat
+cargo run --example read_webcache -- path/to/WebCache/
 ```
 
 ## Architecture

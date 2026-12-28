@@ -22,6 +22,12 @@ fn parser_for(db: &EseDb) -> Option<&'static str> {
         Some(crate::srum::parser::PARSER_ID)
     } else if UAL_MARKS.iter().any(|t| has(t)) {
         Some(crate::ual::PARSER_ID)
+    } else if db
+        .catalog()
+        .table(crate::webcache::CONTAINERS)
+        .is_some_and(|t| t.columns.iter().any(|c| c.name == "ContainerId"))
+    {
+        Some(crate::webcache::PARSER_ID)
     } else {
         None
     }
@@ -29,6 +35,10 @@ fn parser_for(db: &EseDb) -> Option<&'static str> {
 
 fn reads(parser: &str, table: &str) -> bool {
     use crate::srum::tables::*;
+    if parser == crate::webcache::PARSER_ID {
+        return table.eq_ignore_ascii_case(crate::webcache::CONTAINERS)
+            || crate::webcache::is_entry_table(table);
+    }
     let srum = [
         crate::srum::ID_MAP_TABLE,
         app_resource::TABLE_GUID,
@@ -54,8 +64,15 @@ pub fn parser_of(db: &EseDb, table: &str) -> Option<&'static str> {
     parser_for(db).filter(|parser| reads(parser, table))
 }
 
-/// The column that names a row of `table` when nobody chose one: SRUM numbers its rows.
+/// The column that names a row of `table` when nobody chose one: SRUM and WebCache number their
+/// rows.
 pub fn default_key(db: &EseDb, table: &str) -> &'static [&'static str] {
+    if parser_for(db) == Some(crate::webcache::PARSER_ID) {
+        return match crate::webcache::is_entry_table(table) {
+            true => &["EntryId"],
+            false => &[],
+        };
+    }
     let numbered = db
         .table(table)
         .is_ok_and(|t| t.columns().iter().any(|c| c.name == "AutoIncId"));
@@ -121,6 +138,17 @@ mod tst {
             assert_eq!(found.parser, "windows.ual");
             assert!(found.unparsed_tables.is_empty());
         }
+    }
+
+    #[test]
+    fn a_webcache_database_is_covered_and_names_what_is_not_read() {
+        let bytes = crate::fixtures::webcache::builder();
+        let db = open(extra(bytes, "HstsEntryEx_4"));
+        let found = coverage(&db).unwrap();
+        assert_eq!(found.parser, "windows.webcache");
+        assert_eq!(found.unparsed_tables, ["HstsEntryEx_4"]);
+        assert_eq!(default_key(&db, "Container_1"), ["EntryId"]);
+        assert_eq!(default_key(&db, "Containers"), [""; 0]);
     }
 
     #[test]
