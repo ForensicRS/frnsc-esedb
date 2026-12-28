@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::history::{Entry, Fate, LogRead, Version, decode};
+use super::history::{Entry, Fate, LogRead, decode};
 use super::record::{Op, RowRecord};
 use super::{Change, change_kind, same_file, unverified};
 use crate::EseDb;
@@ -18,6 +18,7 @@ use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
 use crate::ese::log::record::{le_u16, le_u32, le_u64, record_len};
 use crate::ese::log::segment::segment_checksum_ok;
+use crate::ese::page::entries::table_value::TableValueEntry;
 use crate::ese::tag::large_page_tags;
 
 const SEGMENT: usize = 4096;
@@ -40,6 +41,75 @@ pub struct Carved {
     pub split: u64,
     /// The budget stopped the carving short, or a file could not be read.
     pub partial: bool,
+}
+
+/// A record waiting for its other pieces: where it began, its length, its bytes.
+type Pieces = Option<(Lgpos, usize, Vec<u8>)>;
+
+/// The records of one segment, joined with what `pieces` waits for.
+fn records(
+    run: u32,
+    generation: u32,
+    sector: u16,
+    data: &[u8],
+    pieces: &mut Pieces,
+    split: &mut u64,
+    visit: &mut dyn FnMut(u32, Lgpos, &[u8]),
+) {
+    let mut pos = HEADER;
+    while let Some(rest) = data.get(pos..).filter(|rest| !rest.is_empty()) {
+        let at = Lgpos {
+            generation,
+            sector,
+            byte: pos as u16,
+        };
+        match rest[0] {
+            NOP => pos += rest.iter().take_while(|&&b| b == NOP).count(),
+            FRAGMENT_BEGIN => {
+                let Some(head) = rest.get(..7) else { break };
+                let (total, size) = (le_u32(head, 1) as usize, le_u16(head, 5));
+                let Some(piece) = rest.get(7..7 + usize::from(size)) else {
+                    break;
+                };
+                *split += u64::from(pieces.take().is_some());
+                if piece.len() < total && total <= crate::ese::log::record::MAX_RECORD_LEN {
+                    *pieces = Some((at, total, piece.to_vec()));
+                }
+                pos += 7 + usize::from(size);
+            }
+            FRAGMENT => {
+                let Some(head) = rest.get(..3) else { break };
+                let size = usize::from(le_u16(head, 1));
+                let Some(piece) = rest.get(3..3 + size) else {
+                    break;
+                };
+                pos += 3 + size;
+                match pieces.as_mut() {
+                    Some((_, total, bytes)) if piece.len() <= *total - bytes.len() => {
+                        bytes.extend_from_slice(piece);
+                        if bytes.len() == *total
+                            && let Some((began, total, bytes)) = pieces.take()
+                            && record_len(&bytes) == Ok(total)
+                        {
+                            visit(run, began, &bytes);
+                        }
+                    }
+                    _ => {
+                        *pieces = None;
+                        *split += 1;
+                    }
+                }
+            }
+            _ => {
+                *split += u64::from(pieces.take().is_some());
+                let Some(record) = record_len(rest).ok().and_then(|len| rest.get(..len)) else {
+                    break;
+                };
+                visit(run, at, record);
+                pos += record.len();
+            }
+        }
+    }
 }
 
 /// The records of the segments the retained logs do not hold, run by run: consecutive sectors of
@@ -65,8 +135,7 @@ fn walk(
         };
         let count = (reader.total_size() / SEGMENT).min(MAX_SEGMENTS);
         let mut last: Option<(u32, usize)> = None;
-        // A record waiting for its other pieces: where it began, its length, its bytes.
-        let mut pieces: Option<(Lgpos, usize, Vec<u8>)> = None;
+        let mut pieces: Pieces = None;
         for index in 1..count {
             let Ok(data) = reader.read_page(index * SEGMENT, SEGMENT) else {
                 found.partial = true;
@@ -96,61 +165,15 @@ fn walk(
                 found.split += u64::from(pieces.take().is_some());
             }
             last = Some((generation, index));
-            let mut pos = HEADER;
-            while let Some(rest) = data.get(pos..).filter(|rest| !rest.is_empty()) {
-                let at = Lgpos {
-                    generation,
-                    sector,
-                    byte: pos as u16,
-                };
-                match rest[0] {
-                    NOP => pos += rest.iter().take_while(|&&b| b == NOP).count(),
-                    FRAGMENT_BEGIN => {
-                        let Some(head) = rest.get(..7) else { break };
-                        let (total, size) = (le_u32(head, 1) as usize, le_u16(head, 5));
-                        let Some(piece) = rest.get(7..7 + usize::from(size)) else {
-                            break;
-                        };
-                        found.split += u64::from(pieces.take().is_some());
-                        if piece.len() < total && total <= crate::ese::log::record::MAX_RECORD_LEN {
-                            pieces = Some((at, total, piece.to_vec()));
-                        }
-                        pos += 7 + usize::from(size);
-                    }
-                    FRAGMENT => {
-                        let Some(head) = rest.get(..3) else { break };
-                        let size = usize::from(le_u16(head, 1));
-                        let Some(piece) = rest.get(3..3 + size) else {
-                            break;
-                        };
-                        pos += 3 + size;
-                        match pieces.as_mut() {
-                            Some((_, total, bytes)) if piece.len() <= *total - bytes.len() => {
-                                bytes.extend_from_slice(piece);
-                                if bytes.len() == *total
-                                    && let Some((began, total, bytes)) = pieces.take()
-                                    && record_len(&bytes) == Ok(total)
-                                {
-                                    visit(run, began, &bytes);
-                                }
-                            }
-                            _ => {
-                                pieces = None;
-                                found.split += 1;
-                            }
-                        }
-                    }
-                    _ => {
-                        found.split += u64::from(pieces.take().is_some());
-                        let Some(record) = record_len(rest).ok().and_then(|len| rest.get(..len))
-                        else {
-                            break;
-                        };
-                        visit(run, at, record);
-                        pos += record.len();
-                    }
-                }
-            }
+            records(
+                run,
+                generation,
+                sector,
+                &data,
+                &mut pieces,
+                &mut found.split,
+                visit,
+            );
         }
         found.split += u64::from(pieces.is_some());
     }
@@ -282,6 +305,41 @@ impl Tracker {
     }
 }
 
+/// Whether `data` holds no column the table does not have.
+fn fits(schema: &TableSchema, data: &[u8], large: bool) -> bool {
+    let Ok(entry) = TableValueEntry::from_bytes(data, large) else {
+        return false;
+    };
+    let last = |from: u16, to: u16| {
+        let ids = schema.columns.iter().map(|c| c.id);
+        ids.filter(|id| (from..to).contains(id)).max()
+    };
+    u16::from(entry.header.last_fixed_column_id) <= last(1, 128).unwrap_or(0)
+        && u16::from(entry.header.last_variable_column_id) <= last(128, 256).unwrap_or(127)
+        && entry
+            .data
+            .tagged_columns
+            .iter()
+            .all(|tagged| schema.columns.iter().any(|c| c.id == tagged.id))
+}
+
+/// Reads `data` as segments of a run, for the fuzzer: nothing in it may panic or grow without
+/// bound.
+#[doc(hidden)]
+pub fn fuzz_segments(data: &[u8]) {
+    let (mut pieces, mut split, mut tracker) = (None, 0, Tracker::default());
+    for (sector, segment) in (1u16..).zip(data.chunks(SEGMENT)) {
+        let mut visit = |run, _, record: &[u8]| {
+            tracker.take(run, record);
+            if let Some(row) = RowRecord::parse(record) {
+                tracker.of(run, row.session);
+                unverified(&row);
+            }
+        };
+        records(1, 1, sector, segment, &mut pieces, &mut split, &mut visit);
+    }
+}
+
 /// A table's columns, for the rows carved of its tree.
 type Table<'a> = (&'a TableDef, Option<(TableSchema, Arc<Columns>)>);
 
@@ -387,14 +445,10 @@ impl LogRead {
             // Columns added since the database last changed cannot be what this was written with.
             let newer = header.time != 0 && record.dbtime > header.time;
             let after = change.after.as_ref().map(|data| {
-                let version = decode(schema.as_ref().filter(|_| !newer), data, large);
-                match version.not_read.is_empty() {
-                    true => version,
-                    false => Version {
-                        row: None,
-                        ..version
-                    },
-                }
+                let schema = schema
+                    .as_ref()
+                    .filter(|(schema, _)| !newer && fits(schema, data, large));
+                decode(schema, data, large)
             });
             listed += 1;
             visit(Entry {
@@ -413,9 +467,11 @@ impl LogRead {
 #[cfg(test)]
 mod tst {
     use super::*;
+    use crate::ese::column::ColumnType;
     use crate::ese::log::replay::history::{Fate, read_logs};
     use crate::ese::log::replay::tst::*;
     use crate::ese::log::replay::{ChangeKind, Options};
+    use crate::fixtures::{EseDbBuilder, Record, TableBuilder};
 
     /// A database whose header says it was last changed at dbtime `time`.
     fn at_time(time: u64) -> EseDb {
@@ -537,6 +593,52 @@ mod tst {
         let records = [insert(2, 100, 3, "three"), rollback(), commit()];
         let (told, _) = carved("lost", &[("logtmp.log", recycled(&records))], &at_time(500));
         assert_eq!(told, [three(Fate::Unknown)]);
+    }
+
+    /// `inserted` with `change` made to the row's data.
+    fn inserted_as(change: impl FnOnce(&mut Vec<u8>)) -> Vec<Vec<u8>> {
+        let mut record = insert(2, 100, 3, "three");
+        // The row header, three sizes and the two bytes of the key.
+        let mut data = record.split_off(44 + 6 + 2);
+        change(&mut data);
+        let size = (data.len() as u16).to_le_bytes();
+        record[48..50].copy_from_slice(&size);
+        record.extend(data);
+        vec![begin(), record, commit()]
+    }
+
+    #[test]
+    fn a_long_value_kept_apart_leaves_the_other_columns() {
+        let table = TableBuilder::new(
+            "T",
+            &[
+                (1, ColumnType::Long, "Id"),
+                (128, ColumnType::Text, "Name"),
+                (256, ColumnType::LongText, "Body"),
+            ],
+        )
+        .with_rows([Record::new().long(1, 1)]);
+        let mut bytes = EseDbBuilder::new().with_table(table).build().unwrap();
+        bytes[16..24].copy_from_slice(&500u64.to_le_bytes());
+        bytes[24..52].copy_from_slice(&SIGNATURE);
+        let db = EseDb::from_bytes(bytes).unwrap();
+        // Column 256 is the long value of id 9, in the table's long-value tree.
+        let records = inserted_as(|data| data.extend([0, 1, 4, 0x40, 5, 9, 0, 0, 0]));
+        let (told, _) = carved("long", &[("logtmp.log", recycled(&records))], &db);
+        assert_eq!(told, [three(Fate::Committed)]);
+    }
+
+    #[test]
+    fn data_the_table_cannot_hold_is_not_decoded() {
+        let db = at_time(500);
+        // More fixed columns than the table has, then a tagged column it has not.
+        let changes: [fn(&mut Vec<u8>); 2] =
+            [|data| data[0] = 5, |data| data.extend([0x2C, 1, 4, 0, 1])];
+        for change in changes {
+            let records = inserted_as(change);
+            let (told, _) = carved("fits", &[("logtmp.log", recycled(&records))], &db);
+            assert_eq!(told, [(INSERTED, Fate::Committed, None, true)]);
+        }
     }
 
     #[test]

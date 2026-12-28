@@ -21,6 +21,7 @@ pub const NAMES: &[&str] = &[
     "large",
     "inplace",
     "inplace-large",
+    "circular",
 ];
 
 /// Bytes that do not compress, from a fixed rule.
@@ -485,6 +486,37 @@ fn longlog(dir: &str, pause: &mut dyn FnMut()) -> Engine {
     engine
 }
 
+/// Rows inserted and deleted again in waves, between work that pushes each wave's logs out of
+/// the set: what is left of them is in recycled segments only. Row `i` is as `insert_plain`
+/// makes it, so what is read back can be checked from its id alone.
+fn circular(dir: &str, pause: &mut dyn FnMut()) -> Engine {
+    let path = format!("{dir}db.edb");
+    let engine = Engine::start_circular(dir, 4096);
+    let database = engine.create_database(&path);
+    let plain = create_plain(&engine, database, "waves");
+    let wide = create_wide(&engine, database);
+    engine.close();
+
+    let engine = Engine::start_circular(dir, 4096);
+    let database = engine.open_database(&path);
+    let table = engine.open_table(database, "waves");
+    let filler = engine.open_table(database, "wide");
+    // Little filler a wave: the tail of a reused log then holds several waves.
+    for wave in 0..96 {
+        batched(&engine, wave * 1000..wave * 1000 + 60, 20, |i| {
+            insert_plain(&table, plain, i)
+        });
+        each_row(&engine, &table, 20, |_| table.delete());
+        batched(&engine, wave * 4..wave * 4 + 4, 2, |i| {
+            insert_wide(&filler, wide, i)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    pause();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    engine
+}
+
 /// Row changes that need no new page: what a replay of row records alone can do. Each operation
 /// on the plain table is written to `ops.txt`, to hold a list of changes against.
 ///
@@ -622,6 +654,7 @@ pub fn run(name: &str, dir: &str, pause: &mut dyn FnMut()) -> Option<Engine> {
         "large" => values(dir, 32_768, pause),
         "inplace" => inplace(dir, 4096, pause),
         "inplace-large" => inplace(dir, 32_768, pause),
+        "circular" => circular(dir, pause),
         _ => return None,
     })
 }

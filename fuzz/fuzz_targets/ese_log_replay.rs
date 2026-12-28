@@ -1,5 +1,5 @@
-//! `cargo +nightly fuzz run ese_log_replay`: hostile row records applied to a hostile page, and
-//! the same bytes read as a row for the history. The
+//! `cargo +nightly fuzz run ese_log_replay`: hostile row records applied to a hostile page, the
+//! same bytes read as a row for the history, and as recycled log segments. The
 //! first 4 KiB are the page, then each record follows its two-byte length. No input may panic,
 //! hang or allocate without bound.
 //!
@@ -11,6 +11,7 @@ use frnsc_esedb::EseDb;
 use frnsc_esedb::ese::log::replay::fuzz;
 use frnsc_esedb::ese::log::replay::history::fuzz_version;
 use frnsc_esedb::ese::column::ColumnType;
+use frnsc_esedb::ese::log::replay::carve::fuzz_segments;
 use frnsc_esedb::fixtures::{EseDbBuilder, Record, TableBuilder};
 use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
@@ -43,4 +44,5 @@ fuzz_target!(|data: &[u8]| {
     });
     let large = data.first().is_some_and(|b| b & 1 != 0);
     fuzz_version(db.as_ref().expect("fixture database"), data, large);
+    fuzz_segments(data);
 });

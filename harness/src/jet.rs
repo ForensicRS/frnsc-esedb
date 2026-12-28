@@ -63,6 +63,16 @@ impl Engine {
     /// with a backslash. 1 MiB logs, no circular logging, and a checkpoint deep enough that the
     /// pages a scenario changes stay in the logs only.
     pub fn start(dir: &str, page_size: u32) -> Self {
+        Self::start_logging(dir, page_size, false)
+    }
+
+    /// As [`Self::start`], with circular logging and a shallow checkpoint: old generations are
+    /// dropped as the work goes on and their files used again.
+    pub fn start_circular(dir: &str, page_size: u32) -> Self {
+        Self::start_logging(dir, page_size, true)
+    }
+
+    fn start_logging(dir: &str, page_size: u32, circular: bool) -> Self {
         parameter(
             null_mut(),
             j::JET_paramDatabasePageSize,
@@ -85,13 +95,14 @@ impl Engine {
         }
         parameter(&mut instance, j::JET_paramBaseName, 0, Some("edb"));
         parameter(&mut instance, j::JET_paramLogFileSize, 1024, None);
-        parameter(&mut instance, j::JET_paramCircularLog, 0, None);
         parameter(
             &mut instance,
-            j::JET_paramCheckpointDepthMax,
-            256 << 20,
+            j::JET_paramCircularLog,
+            circular.into(),
             None,
         );
+        let depth = if circular { 512 << 10 } else { 256 << 20 };
+        parameter(&mut instance, j::JET_paramCheckpointDepthMax, depth, None);
         parameter(&mut instance, j::JET_paramMaxVerPages, 4096, None);
         // SAFETY: the instance just created.
         check(unsafe { j::JetInit(&mut instance) }, "JetInit");
