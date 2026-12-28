@@ -173,6 +173,8 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
         recovery.said["carved"] = json!({
             "listed": read.carved.listed,
             "split_records": read.carved.split,
+            "unreadable_segments": read.carved.unreadable_segments,
+            "other_set_files": read.carved.other_set_files,
             "partial": read.carved.partial,
         });
     }

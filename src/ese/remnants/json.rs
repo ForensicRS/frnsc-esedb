@@ -189,6 +189,10 @@ pub fn history_line(database: &str, entry: &Entry<'_>) -> Value {
     if change.carved {
         out["carved"] = json!(true);
         out["database_match"] = json!("unverified");
+        if let Some(line) = out.as_object_mut() {
+            // Not compared with the file.
+            line.remove("in_file");
+        }
     }
     if change.before_attach {
         out["before_attach"] = json!(true);

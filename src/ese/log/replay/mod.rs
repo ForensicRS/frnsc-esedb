@@ -724,6 +724,23 @@ fn unverified(record: &RowRecord<'_>) -> Applied {
     change
 }
 
+/// Whether the insert took a node already in the page flagged deleted.
+fn reuses(op: &Op<'_>) -> bool {
+    matches!(op, Op::FlagInsert { .. } | Op::FlagInsertReplace { .. })
+}
+
+/// What an `Undo` takes back.
+fn taken_back(op: &Op<'_>) -> Option<ChangeKind> {
+    match op {
+        Op::Undo { of, .. } => Some(match of {
+            Undone::Insert => ChangeKind::Inserted,
+            Undone::FlagDelete => ChangeKind::Deleted,
+            Undone::Replace | Undone::Delta => ChangeKind::Updated,
+        }),
+        _ => None,
+    }
+}
+
 fn change_kind(op: &Op<'_>) -> Option<ChangeKind> {
     Some(match op {
         Op::Insert { .. } | Op::FlagInsert { .. } | Op::FlagInsertReplace { .. } => {
@@ -1627,18 +1644,8 @@ impl<'a, 'e> Replay<'a, 'e> {
             version: (record.versioned || matches!(record.op, Op::Undo { .. }))
                 .then_some(record.version),
             overwritten: change.replaced,
-            reused: matches!(
-                record.op,
-                Op::FlagInsert { .. } | Op::FlagInsertReplace { .. }
-            ),
-            takes_back: match record.op {
-                Op::Undo { of, .. } => Some(match of {
-                    Undone::Insert => ChangeKind::Inserted,
-                    Undone::FlagDelete => ChangeKind::Deleted,
-                    Undone::Replace | Undone::Delta => ChangeKind::Updated,
-                }),
-                _ => None,
-            },
+            reused: reuses(&record.op),
+            takes_back: taken_back(&record.op),
             verified,
             in_file,
             abandoned,
