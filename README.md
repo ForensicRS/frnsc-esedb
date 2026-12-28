@@ -27,6 +27,21 @@ The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed ag
 * A container name or folder longer than 1024 characters is cut, and the record says so (`webcache.container_cut`).
 * Other tables (HSTS, AppCache, blobs, dependencies) are not parsed: `esedb export` reads them.
 
+### Windows Search
+
+`search::WindowsSearchParserFactory` (`windows.search`) reads `Windows.edb`: one record per indexed item, with `search.record` saying what it is (`file`, which includes folders, `link`, `activity`, `item`, or `gathered`: seen by the indexer's crawler, with no properties read).
+
+* `@timestamp` is an activity's start, else a link's last visit, else the item's modified time; `search.timestamp_from` says which. When the item was indexed (`search.gather_time`) is never the time.
+* `file.path` comes from the item's `file:` URL. `search.path_display` is what Explorer showed, with folder names in the user's language.
+* Every property with a value is in the record: those with no field of their own as `search.property.<Name>`.
+* `search.summary` is text taken from the file's content. It can hold anything the file held, passwords included.
+* The `local_start_time` and `local_end_time` of an activity are the machine's local time, without a zone, never a timestamp.
+* `search.gather.modified_time` is the crawler's own modified time, which often differs from the file's.
+* The index is a snapshot: a file may have changed or gone since it was indexed.
+* A deleted record (`ese.log.deleted`) is a row the index removed, **not proof that a file was deleted**: the indexer also removes and rewrites rows of files that are still there. `search.still_indexed` marks a removed item the database still has at the same URL. A removed row of the crawler that was renamed, moved or whose id went to another item is a record of its own, so names that are gone show.
+* `search.gather.partial_path` marks a path with a part missing (`path_cut`: one longer than 4096 characters).
+* Only `Windows.edb` is read. Windows 11's `Windows.db` is SQLite. The obfuscated values of Windows 7 databases are not decoded.
+
 ### Reading a dirty database as recovered
 
 `ese::log::replay` applies a log set to pages held in memory; the database and its logs are only read. Changes of transactions the logs end inside of are undone, as Windows recovery does. A log set that cannot be replayed is refused with the reason, never applied in part.
@@ -39,7 +54,7 @@ esedb row <db> <table> <col>=<value> --logs <dir>    # every state of one row
 
 (`cargo install --features json`.) Each row lists in `not_read` the columns that could not be read, or not whole; a NULL in any other column of a current row is the stored one. Each row says which image it is from (`file` or `replayed`) and whether the replay changed its page. A flagged entry that only an uncommitted insert left is `never_committed`, not a deleted row. A table the logs drop still gives the file's rows, as `file_only`. Where a log is damaged or missing the replay is refused, later logs are still listed, and `stopped_at` says where reading stopped. Changes are listed from the oldest log there is, not only from where recovery starts; `before_attach` marks those logged before the database was last attached. Where the database no longer holds what a delete or update changed, the value is taken from the earlier record that logged it, and `before_from` says which; where the logs never said, there is no value. What the logs said is dropped at a gap and when the database is attached or detached, except across a clean restart where the attach record itself names the shutdown these logs hold. A page on which the logs and the file disagree gives none (`distrusted_pages` in the summary), and `values_partial` says the budget made the replay forget some. The replay budget, the most changed pages held, is 256 MiB; `--replay-budget <MiB>` raises it for a set that is refused for it or whose values are partial. Reading for history holds up to about four times the budget. After those come the changes only recycled segments hold (`carved`): what reused log files, the `tmp` log and the `.jrs` reserves still carry of generations that are gone. They are history only, never records or recovered rows. A segment does not say which log set it was of, so each is labelled `database_match: "unverified"`, taken only for a database id and a table this database has, and given as hex when its data does not parse against the table. Its `fate` is known only when the transaction ends in the same run of segments; a run ends at a segment that cannot be read whole (`unreadable_segments`) or that was written before the one ahead of it. A file whose header names another log set is left out, and with it the reserve files (`other_set_files`), as are a database id the run itself gives to another database, long values, and tables the catalog no longer has. Each history line carries a `fate`: `committed`, `rolled_back`, `unfinished`, `given_up`, `no_transaction` or `unknown`. From Rust: `replay::history::history` and `remnants::scan_replayed`.
 
-The `srum`, `ual` and `webcache` parsers read a database that was not shut down cleanly through the logs beside it. Their records are what recovery would leave, marked `Recovery::LogReplayed` on changed pages, plus the rows a committed delete removed (`ese.log.deleted`). A delete record in a log holds no values: they come from the page the replay deletes from, or from an earlier record that logged them (`ese.log.values_from`). Logs beside a database that was shut down cleanly are read for their deletes too. A removed row is a record only when the logs are shown to have left this database as it is: nothing unseen since the delete (`ese.log.before_attach` marks one from before the last attachment), no page disagreeing with the file, and for a clean database logs that mark where its header says it was last closed. An id the logs give two meanings names nothing in these records. Deletes that are left out are counted in error items, and `esedb history` lists them. Where the logs cannot be replayed, the records are the file's and say why.
+The `srum`, `ual`, `webcache` and `search` parsers read a database that was not shut down cleanly through the logs beside it. Their records are what recovery would leave, marked `Recovery::LogReplayed` on changed pages, plus the rows a committed delete removed (`ese.log.deleted`). A delete record in a log holds no values: they come from the page the replay deletes from, or from an earlier record that logged them (`ese.log.values_from`). Logs beside a database that was shut down cleanly are read for their deletes too. A removed row is a record only when the logs are shown to have left this database as it is: nothing unseen since the delete (`ese.log.before_attach` marks one from before the last attachment), no page disagreeing with the file, and for a clean database logs that mark where its header says it was last closed. An id the logs give two meanings names nothing in these records. Deletes that are left out are counted in error items, and `esedb history` lists them. Where the logs cannot be replayed, the records are the file's and say why.
 
 ## Installation
 
@@ -266,6 +281,7 @@ cargo run --example list_tables -- path/to/database.mdb
 cargo run --example read_ual -- path/to/ual.mdb
 cargo run --example read_srum -- path/to/SRUDB.dat
 cargo run --example read_webcache -- path/to/WebCache/
+cargo run --example read_search -- path/to/Search/Data/Applications/Windows/
 ```
 
 ## Architecture

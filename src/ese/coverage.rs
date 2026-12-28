@@ -28,6 +28,8 @@ fn parser_for(db: &EseDb) -> Option<&'static str> {
         .is_some_and(|t| t.columns.iter().any(|c| c.name == "ContainerId"))
     {
         Some(crate::webcache::PARSER_ID)
+    } else if has(crate::search::PROPERTY_STORE) {
+        Some(crate::search::PARSER_ID)
     } else {
         None
     }
@@ -38,6 +40,15 @@ fn reads(parser: &str, table: &str) -> bool {
     if parser == crate::webcache::PARSER_ID {
         return table.eq_ignore_ascii_case(crate::webcache::CONTAINERS)
             || crate::webcache::is_entry_table(table);
+    }
+    if parser == crate::search::PARSER_ID {
+        return [
+            crate::search::PROPERTY_STORE,
+            crate::search::GATHER,
+            crate::search::GATHER_PATHS,
+        ]
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(table));
     }
     let srum = [
         crate::srum::ID_MAP_TABLE,
@@ -67,6 +78,17 @@ pub fn parser_of(db: &EseDb, table: &str) -> Option<&'static str> {
 /// The column that names a row of `table` when nobody chose one: SRUM and WebCache number their
 /// rows.
 pub fn default_key(db: &EseDb, table: &str) -> &'static [&'static str] {
+    if parser_for(db) == Some(crate::search::PARSER_ID) {
+        return if table.eq_ignore_ascii_case(crate::search::PROPERTY_STORE) {
+            &["WorkID"]
+        } else if table.eq_ignore_ascii_case(crate::search::GATHER) {
+            &["DocumentID"]
+        } else if table.eq_ignore_ascii_case(crate::search::GATHER_PATHS) {
+            &["Scope"]
+        } else {
+            &[]
+        };
+    }
     if parser_for(db) == Some(crate::webcache::PARSER_ID) {
         return match crate::webcache::is_entry_table(table) {
             true => &["EntryId"],
@@ -123,6 +145,15 @@ mod tst {
         assert_eq!(found.parser, "windows.srum");
         assert_eq!(found.unparsed_tables, ["{NEW-TABLE}"]);
         assert!(!found.dirty && !found.catalog_incomplete);
+    }
+
+    #[test]
+    fn a_windows_search_database_is_covered() {
+        let db = open(crate::fixtures::search::builder());
+        let found = coverage(&db).unwrap();
+        assert_eq!(found.parser, "windows.search");
+        assert_eq!(found.unparsed_tables, ["SystemIndex_1"]);
+        assert_eq!(default_key(&db, "SystemIndex_PropertyStore"), ["WorkID"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Write the synthetic fuzzer seeds: `cargo run --example write_fuzz_seeds`, from the repo root.
 
-use frnsc_esedb::fixtures::{shapes, srum, ual, webcache};
+use frnsc_esedb::fixtures::{search, shapes, srum, ual, webcache};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seeds = [
@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         ("ese_ual", "seed-client", ual::client_database()?),
         ("ese_webcache", "seed", webcache::database()?),
+        ("ese_search", "seed", search::database()?),
     ];
     // A page, then an insert and a delete on it, each after its length.
     let database = shapes::database()?;

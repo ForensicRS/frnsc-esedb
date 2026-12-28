@@ -40,6 +40,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ese_search"
+path = "fuzz_targets/ese_search.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ese_webcache"
 path = "fuzz_targets/ese_webcache.rs"
 test = false

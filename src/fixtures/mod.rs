@@ -34,6 +34,7 @@
 //! tests over `artifacts/` stay exactly where they are.
 
 pub mod logs;
+pub mod search;
 pub mod shapes;
 pub mod srum;
 pub mod ual;

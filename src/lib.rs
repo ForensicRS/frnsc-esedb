@@ -19,6 +19,7 @@
 //! report.
 
 pub mod ese;
+pub mod search;
 pub mod srum;
 pub mod ual;
 pub mod webcache;

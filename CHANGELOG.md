@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Windows Search (`Windows.edb`): the `windows.search` parser, one record per indexed item with
+  its properties, content summary and what the crawler says of it, with log replay and the items
+  a committed delete removed. `ese::coverage` covers these databases.
 - WebCache (`WebCacheV*.dat`, Internet Explorer and legacy Edge): the `windows.webcache` parser,
   one record per history, cache, cookie, download and DOM storage entry, with log replay and
   the entries a committed delete removed. Cookie values and credential headers are in no record.
