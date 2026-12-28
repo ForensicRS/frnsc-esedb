@@ -217,10 +217,10 @@ fn main() {
     }
     println!();
 
-    // ── Energy Estimator ──────────────────────────────────────────────────
+    // ── vfuprov ──────────────────────────────────────────────────
 
-    println!("=== Energy Estimator (first 10) ===");
-    if let Ok(iter) = db.energy_estimator() {
+    println!("=== vfuprov (first 10) ===");
+    if let Ok(iter) = db.vfu() {
         let records: Vec<_> = iter.take(10).collect();
         if records.is_empty() {
             println!("  (no records)");
@@ -231,7 +231,7 @@ fn main() {
                 .resolve_app(r.app_id)
                 .map(|e| e.name().to_owned())
                 .unwrap_or_else(|| format!("<id:{}>", r.app_id));
-            println!("  [{:>4}] {app:50}  usage_uWh={:?}", r.auto_inc_id, r.usage,);
+            println!("  [{:>4}] {app:50}  usage={:02x?}", r.auto_inc_id, r.usage,);
         }
     } else {
         println!("  (table not present)");
@@ -294,7 +294,8 @@ fn main() {
             frnsc_esedb::srum::TimelineEvent::NetworkConnectivity(_) => "NetConnect",
             frnsc_esedb::srum::TimelineEvent::EnergyUsage(_) => "EnergyUsage",
             frnsc_esedb::srum::TimelineEvent::EnergyUsageLt(_) => "EnergyLt",
-            frnsc_esedb::srum::TimelineEvent::EnergyEstimator(_) => "EnergyEst",
+            frnsc_esedb::srum::TimelineEvent::EnergyEstimation(_) => "EnergyEst",
+            frnsc_esedb::srum::TimelineEvent::Vfu(_) => "Vfu",
             frnsc_esedb::srum::TimelineEvent::PushNotification(_) => "PushNotif",
         };
         println!("  ts={ts:>20}  {kind:14}  {app}");

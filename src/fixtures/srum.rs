@@ -377,7 +377,8 @@ mod tst {
             db.network_connectivity().err(),
             db.energy_usage().err(),
             db.energy_usage_lt().err(),
-            db.energy_estimator().err(),
+            db.energy_estimation().err(),
+            db.vfu().err(),
         ] {
             let err = missing.expect("this fixture has none of these tables");
             assert!(

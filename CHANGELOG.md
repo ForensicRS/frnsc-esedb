@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- SRUM: the Energy Estimation Provider table (`{DA73FB89-…}`) is read, as `energy_estimation()`
+  and `EnergyEstimation` records. Its `BinaryData` is kept as stored
+  (`srum.energy_estimation.data`).
 - `ese::remnants::scan_table`: a table's current rows, flagged deleted entries and carved
   records in one stream, each labelled with how it relates to the current row of its key and
   with the columns that were not read.
@@ -248,6 +251,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** what was called the energy estimator, `{7ACBBAA3-…}`, is the table Windows
+  registers as `vfuprov`. `EnergyEstimator`, `energy_estimator()` and `with_energy_estimator()`
+  are now `Vfu`, `vfu()` and `with_vfu()`; the record fields `srum.energy_estimator.*` are now
+  `srum.vfu.*`. `usage` is the stored bytes (`srum.vfu.usage`): the column is binary, so the
+  number read from it, `usage_uwh`, was always empty.
+- **Breaking:** `TableFlags` and `srum::parser::TABLES` use `u16`: there are nine tables.
 - **Breaking**: `Header::position`/`attach_position`/`detach_position` retyped from a flat `u64` to `Lgpos`. `Header::required_log: u64` replaced by `min_required_generation: u32`/`max_required_generation: u32` (the low/high dwords of the same packed pair). Both packed values were previously exposed as opaque integers a caller had to split by hand; the retype is lossless (`Lgpos::from_u64_le`/`to_u64_le` round-trip exactly) but is a source-breaking change for any code matching the old field types.
 - `Header` gains `database_signature`/`log_signature` (`Signature`) and six `BackupInfo`-typed backup blocks (`previous_full_backup`, `previous_incremental_backup`, `current_full_backup`, `current_shadow_copy_backup`, `previous_copy_backup`, `pevious_differential_backup`) — all previously parsed into `HeaderRpr` and silently dropped before reaching the public `Header`.
 - **Breaking**: `EseDb::recovered_rows`/`recovered_slack_rows` (inherent methods returning `(Vec<RecoveredRow>, RecoveryStats)`) are gone, replaced by the `RecoverRows` trait implementation described above. `RecoveredRow` is now a type alias for `forensic_rs::recovery::Recovered<Row>` (no `Deref` — use `.value()`/`.into_value()`) instead of a crate-local struct, and the old `RowSource` enum is gone in favour of `forensic_rs::provenance::Locus` (`recovery::tagged_locus(page, tag)` builds `Locus::Record`; `recovery::slack_locus(page, offset)` builds `Locus::PageOffset` — a slack candidate has a real page, just no tag, so it is not flattened to a bare `RawOffset`). The underlying scan functions (`recovery::defunct::recover_defunct_rows`, `recovery::slack::recover_slack_rows`) are unchanged in shape and still public; their `RecoveryStats` now also reaches the trait boundary via `ForensicRows::scan_report()` (`RecoveryStats::to_report()`), so a generic caller can see how much ground a recovery scan covered, not just its rows.

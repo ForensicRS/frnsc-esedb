@@ -193,13 +193,23 @@ fn energy_usage_lt_iterates() {
     }
 }
 
-// ── Energy Estimator (may be absent) ──────────────────────────────────────────
+// ── Energy Estimation and vfuprov (may be absent) ─────────────────────────────
 
 #[test]
-fn energy_estimator_does_not_panic() {
+fn energy_estimation_does_not_panic() {
+    let Some(db) = open_db() else { return };
+    if let Ok(iter) = db.energy_estimation() {
+        for r in iter {
+            assert!(r.auto_inc_id > 0);
+        }
+    }
+}
+
+#[test]
+fn vfu_does_not_panic() {
     let Some(db) = open_db() else { return };
     // Table may or may not be present depending on the SRUDB version / device.
-    if let Ok(iter) = db.energy_estimator() {
+    if let Ok(iter) = db.vfu() {
         for r in iter {
             assert!(r.auto_inc_id > 0);
         }

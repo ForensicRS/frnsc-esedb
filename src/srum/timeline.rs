@@ -5,10 +5,10 @@ use forensic_rs::utils::time::ForensicTimestamp;
 
 use crate::srum::SrumDatabase;
 use crate::srum::tables::{
-    AppResourceUsage, AppResourceUsageIter, AppTimelineIter, AppTimelineRecord, EnergyEstimator,
-    EnergyEstimatorIter, EnergyUsage, EnergyUsageIter, EnergyUsageLt, EnergyUsageLtIter,
+    AppResourceUsage, AppResourceUsageIter, AppTimelineIter, AppTimelineRecord, EnergyEstimation,
+    EnergyEstimationIter, EnergyUsage, EnergyUsageIter, EnergyUsageLt, EnergyUsageLtIter,
     NetworkConnectivity, NetworkConnectivityIter, NetworkUsage, NetworkUsageIter, PushNotification,
-    PushNotificationIter,
+    PushNotificationIter, Vfu, VfuIter,
 };
 
 // ---------------------------------------------------------------------------
@@ -25,8 +25,9 @@ pub enum TimelineEvent {
     NetworkConnectivity(NetworkConnectivity),
     EnergyUsage(EnergyUsage),
     EnergyUsageLt(EnergyUsageLt),
-    EnergyEstimator(EnergyEstimator),
+    EnergyEstimation(EnergyEstimation),
     PushNotification(PushNotification),
+    Vfu(Vfu),
 }
 
 impl TimelineEvent {
@@ -39,8 +40,9 @@ impl TimelineEvent {
             TimelineEvent::NetworkConnectivity(r) => r.timestamp,
             TimelineEvent::EnergyUsage(r) => r.timestamp,
             TimelineEvent::EnergyUsageLt(r) => r.timestamp,
-            TimelineEvent::EnergyEstimator(r) => r.timestamp,
+            TimelineEvent::EnergyEstimation(r) => r.timestamp,
             TimelineEvent::PushNotification(r) => r.timestamp,
+            TimelineEvent::Vfu(r) => r.timestamp,
         }
     }
 
@@ -53,8 +55,9 @@ impl TimelineEvent {
             TimelineEvent::NetworkConnectivity(r) => r.app_id,
             TimelineEvent::EnergyUsage(r) => r.app_id,
             TimelineEvent::EnergyUsageLt(r) => r.app_id,
-            TimelineEvent::EnergyEstimator(r) => r.app_id,
+            TimelineEvent::EnergyEstimation(r) => r.app_id,
             TimelineEvent::PushNotification(r) => r.app_id,
+            TimelineEvent::Vfu(r) => r.app_id,
         })
     }
 
@@ -67,8 +70,9 @@ impl TimelineEvent {
             TimelineEvent::NetworkConnectivity(r) => r.user_id,
             TimelineEvent::EnergyUsage(r) => r.user_id,
             TimelineEvent::EnergyUsageLt(r) => r.user_id,
-            TimelineEvent::EnergyEstimator(r) => r.user_id,
+            TimelineEvent::EnergyEstimation(r) => r.user_id,
             TimelineEvent::PushNotification(r) => r.user_id,
+            TimelineEvent::Vfu(r) => r.user_id,
         })
     }
 }
@@ -79,20 +83,21 @@ impl TimelineEvent {
 
 /// Bitflags controlling which SRUM tables the [`TimelineBuilder`] reads.
 #[derive(Clone, Copy)]
-pub struct TableFlags(u8);
+pub struct TableFlags(u16);
 
 impl TableFlags {
-    pub const APP_RESOURCE: u8 = 1 << 0;
-    pub const APP_TIMELINE: u8 = 1 << 1;
-    pub const NETWORK_USAGE: u8 = 1 << 2;
-    pub const NET_CONNECTIVITY: u8 = 1 << 3;
-    pub const ENERGY_USAGE: u8 = 1 << 4;
-    pub const ENERGY_LT: u8 = 1 << 5;
-    pub const ENERGY_ESTIMATOR: u8 = 1 << 6;
-    pub const PUSH_NOTIFICATION: u8 = 1 << 7;
-    pub const ALL: u8 = 0xFF;
+    pub const APP_RESOURCE: u16 = 1 << 0;
+    pub const APP_TIMELINE: u16 = 1 << 1;
+    pub const NETWORK_USAGE: u16 = 1 << 2;
+    pub const NET_CONNECTIVITY: u16 = 1 << 3;
+    pub const ENERGY_USAGE: u16 = 1 << 4;
+    pub const ENERGY_LT: u16 = 1 << 5;
+    pub const ENERGY_ESTIMATION: u16 = 1 << 6;
+    pub const PUSH_NOTIFICATION: u16 = 1 << 7;
+    pub const VFU: u16 = 1 << 8;
+    pub const ALL: u16 = 0x1FF;
 
-    fn has(self, flag: u8) -> bool {
+    fn has(self, flag: u16) -> bool {
         self.0 & flag != 0
     }
 }
@@ -129,8 +134,9 @@ lossy!(
     NetworkConnectivityIter,
     EnergyUsageIter,
     EnergyUsageLtIter,
-    EnergyEstimatorIter,
-    PushNotificationIter
+    EnergyEstimationIter,
+    PushNotificationIter,
+    VfuIter
 );
 
 /// The rows of `it`, then one call to `report` if it lost something.
@@ -179,10 +185,11 @@ pub(crate) fn event_of(table: &str, row: &Row) -> Option<TimelineEvent> {
     of!(ENERGY_USAGE_GUID, EnergyUsage, TimelineEvent::EnergyUsage);
     of!(ENERGY_LT_GUID, EnergyUsageLt, TimelineEvent::EnergyUsageLt);
     of!(
-        ENERGY_ESTIMATOR_GUID,
-        EnergyEstimator,
-        TimelineEvent::EnergyEstimator
+        ENERGY_ESTIMATION_GUID,
+        EnergyEstimation,
+        TimelineEvent::EnergyEstimation
     );
+    of!(VFU_GUID, Vfu, TimelineEvent::Vfu);
     of!(
         PUSH_NOTIFICATION_GUID,
         PushNotification,
@@ -252,12 +259,16 @@ impl<'a> TimelineBuilder<'a> {
         self.flags.0 |= TableFlags::ENERGY_LT;
         self
     }
-    pub fn with_energy_estimator(mut self) -> Self {
-        self.flags.0 |= TableFlags::ENERGY_ESTIMATOR;
+    pub fn with_energy_estimation(mut self) -> Self {
+        self.flags.0 |= TableFlags::ENERGY_ESTIMATION;
         self
     }
     pub fn with_push_notifications(mut self) -> Self {
         self.flags.0 |= TableFlags::PUSH_NOTIFICATION;
+        self
+    }
+    pub fn with_vfu(mut self) -> Self {
+        self.flags.0 |= TableFlags::VFU;
         self
     }
     /// Include all available tables.
@@ -273,7 +284,7 @@ impl<'a> TimelineBuilder<'a> {
     /// table of `(label, flag)` pairs, which is what lets a test prove those pairs cover exactly
     /// [`TableFlags::ALL`] with no duplicates. Doing the same with one `fn(TimelineBuilder)`
     /// selector per table would need an open database just to observe which table was picked.
-    pub(crate) fn with_flags(mut self, flags: u8) -> Self {
+    pub(crate) fn with_flags(mut self, flags: u16) -> Self {
         self.flags.0 |= flags;
         self
     }
@@ -338,8 +349,13 @@ impl<'a> TimelineBuilder<'a> {
         } else {
             None
         };
-        let en_est = if flags.has(TableFlags::ENERGY_ESTIMATOR) {
-            tolerate_missing(db.energy_estimator())?
+        let en_est = if flags.has(TableFlags::ENERGY_ESTIMATION) {
+            tolerate_missing(db.energy_estimation())?
+        } else {
+            None
+        };
+        let vfu = if flags.has(TableFlags::VFU) {
+            tolerate_missing(db.vfu())?
         } else {
             None
         };
@@ -389,13 +405,18 @@ impl<'a> TimelineBuilder<'a> {
             .chain(
                 en_est
                     .into_iter()
-                    .flat_map(move |it| reporting(it, "EnergyEstimator", report))
-                    .map(|(r, page)| (TimelineEvent::EnergyEstimator(r), page)),
+                    .flat_map(move |it| reporting(it, "EnergyEstimation", report))
+                    .map(|(r, page)| (TimelineEvent::EnergyEstimation(r), page)),
             )
             .chain(
                 push.into_iter()
                     .flat_map(move |it| reporting(it, "PushNotification", report))
                     .map(|(r, page)| (TimelineEvent::PushNotification(r), page)),
+            )
+            .chain(
+                vfu.into_iter()
+                    .flat_map(move |it| reporting(it, "Vfu", report))
+                    .map(|(r, page)| (TimelineEvent::Vfu(r), page)),
             ))
     }
 

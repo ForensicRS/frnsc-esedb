@@ -51,8 +51,11 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(it) = srum.energy_usage_lt() {
         drain(it, "energy_usage_lt");
     }
-    if let Ok(it) = srum.energy_estimator() {
-        drain(it, "energy_estimator");
+    if let Ok(it) = srum.energy_estimation() {
+        drain(it, "energy_estimation");
+    }
+    if let Ok(it) = srum.vfu() {
+        drain(it, "vfu");
     }
     if let Ok(it) = srum.push_notifications() {
         drain(it, "push_notifications");

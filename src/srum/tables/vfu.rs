@@ -1,6 +1,6 @@
-//! `{7ACBBAA3-D029-4BE4-9A7A-0885927F1D8F}` — Energy Estimator.
+//! `{7ACBBAA3-D029-4BE4-9A7A-0885927F1D8F}`, which Windows registers as `vfuprov`.
 //!
-//! Estimated energy usage per app per interval (in µWh).
+//! Nothing public says what it measures or how to read `Usage`, so that is kept as stored.
 use forensic_rs::traits::db::IncompleteScan;
 use forensic_rs::utils::time::ForensicTimestamp;
 
@@ -9,7 +9,7 @@ use crate::{Row, RowIter};
 pub const TABLE_GUID: &str = "{7ACBBAA3-D029-4BE4-9A7A-0885927F1D8F}";
 
 #[derive(Debug, Clone)]
-pub struct EnergyEstimator {
+pub struct Vfu {
     pub auto_inc_id: i64,
     pub timestamp: ForensicTimestamp,
     pub app_id: i64,
@@ -17,15 +17,15 @@ pub struct EnergyEstimator {
     pub flags: Option<i64>,
     pub start_time: Option<ForensicTimestamp>,
     pub end_time: Option<ForensicTimestamp>,
-    /// Estimated usage in µWh.
-    pub usage: Option<i64>,
+    /// The `Usage` column as stored.
+    pub usage: Option<Vec<u8>>,
 }
 
-pub struct EnergyEstimatorIter<'a> {
+pub struct VfuIter<'a> {
     rows: RowIter<'a>,
 }
 
-impl<'a> EnergyEstimatorIter<'a> {
+impl<'a> VfuIter<'a> {
     pub(crate) fn new(rows: RowIter<'a>) -> Self {
         Self { rows }
     }
@@ -42,14 +42,14 @@ impl<'a> EnergyEstimatorIter<'a> {
     }
 }
 
-impl EnergyEstimator {
+impl Vfu {
     /// `None` for a row without the columns every event has.
     pub(crate) fn from_row(row: &Row) -> Option<Self> {
         let auto_inc_id = row.get_i64("AutoIncId")?;
         let timestamp = row.get_datetime("TimeStamp")?;
         let app_id = row.get_i64("AppId")?;
         let user_id = row.get_i64("UserId")?;
-        Some(EnergyEstimator {
+        Some(Vfu {
             auto_inc_id,
             timestamp,
             app_id,
@@ -57,18 +57,18 @@ impl EnergyEstimator {
             flags: row.get_i64("Flags"),
             start_time: super::time_of(row, "StartTime"),
             end_time: super::time_of(row, "EndTime"),
-            usage: row.get_i64("Usage"),
+            usage: row.get_bytes("Usage").map(<[u8]>::to_vec),
         })
     }
 }
 
-impl<'a> Iterator for EnergyEstimatorIter<'a> {
-    type Item = EnergyEstimator;
+impl<'a> Iterator for VfuIter<'a> {
+    type Item = Vfu;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let row = self.rows.next()?;
-            match EnergyEstimator::from_row(&row) {
+            match Vfu::from_row(&row) {
                 Some(event) => return Some(event),
                 None => self.rows.reject(),
             }

@@ -33,8 +33,9 @@ use crate::srum::SrumDatabase;
 use crate::srum::index::{AppEntry, SrumIdIndex};
 use crate::srum::timeline::{TableFlags, TimelineEvent, event_of};
 use crate::srum::{
-    APP_RESOURCE_GUID, APP_TIMELINE_GUID, ENERGY_ESTIMATOR_GUID, ENERGY_LT_GUID, ENERGY_USAGE_GUID,
-    ID_MAP_TABLE, NET_CONNECTIVITY_GUID, NET_USAGE_GUID, PUSH_NOTIFICATION_GUID,
+    APP_RESOURCE_GUID, APP_TIMELINE_GUID, ENERGY_ESTIMATION_GUID, ENERGY_LT_GUID,
+    ENERGY_USAGE_GUID, ID_MAP_TABLE, NET_CONNECTIVITY_GUID, NET_USAGE_GUID, PUSH_NOTIFICATION_GUID,
+    VFU_GUID,
 };
 
 /// Registration id of [`SrumParserFactory`], in the `ParserRegistry`/`AccessRequirements`
@@ -52,15 +53,16 @@ pub const DEFINITION: &str = "WindowsSystemResourceUsageMonitorDatabaseFile";
 /// `every_table_is_selected_exactly_once_and_labels_match_the_events`. With closures, two entries
 /// both calling `with_network_usage()` would need an open database to detect — and it would mean
 /// one table silently never read.
-pub const TABLES: &[(&str, u8)] = &[
+pub const TABLES: &[(&str, u16)] = &[
     ("AppResourceUsage", TableFlags::APP_RESOURCE),
     ("AppTimeline", TableFlags::APP_TIMELINE),
-    ("EnergyEstimator", TableFlags::ENERGY_ESTIMATOR),
+    ("EnergyEstimation", TableFlags::ENERGY_ESTIMATION),
     ("EnergyUsage", TableFlags::ENERGY_USAGE),
     ("EnergyUsageLongTerm", TableFlags::ENERGY_LT),
     ("NetworkConnectivity", TableFlags::NET_CONNECTIVITY),
     ("NetworkUsage", TableFlags::NETWORK_USAGE),
     ("PushNotification", TableFlags::PUSH_NOTIFICATION),
+    ("Vfu", TableFlags::VFU),
 ];
 
 /// The SRUM databases of a source, as the parser finds them, and what kept the search from being
@@ -466,8 +468,9 @@ fn is_read(table: &str) -> bool {
         NET_CONNECTIVITY_GUID,
         ENERGY_USAGE_GUID,
         ENERGY_LT_GUID,
-        ENERGY_ESTIMATOR_GUID,
+        ENERGY_ESTIMATION_GUID,
         PUSH_NOTIFICATION_GUID,
+        VFU_GUID,
     ]
     .iter()
     .any(|guid| table.eq_ignore_ascii_case(guid))
@@ -503,7 +506,8 @@ fn table_label(event: &TimelineEvent) -> &'static str {
         TimelineEvent::NetworkConnectivity(_) => "NetworkConnectivity",
         TimelineEvent::EnergyUsage(_) => "EnergyUsage",
         TimelineEvent::EnergyUsageLt(_) => "EnergyUsageLongTerm",
-        TimelineEvent::EnergyEstimator(_) => "EnergyEstimator",
+        TimelineEvent::EnergyEstimation(_) => "EnergyEstimation",
+        TimelineEvent::Vfu(_) => "Vfu",
         TimelineEvent::PushNotification(_) => "PushNotification",
     }
 }
@@ -861,12 +865,20 @@ pub(crate) fn to_forensic_data(
                 r.configuration_hash,
             );
         }
-        TimelineEvent::EnergyEstimator(r) => {
+        TimelineEvent::EnergyEstimation(r) => {
             data.set("srum.auto_inc_id", r.auto_inc_id);
-            set_i64(&mut data, "srum.energy_estimator.flags", r.flags);
-            set_time(&mut data, "srum.energy_estimator.start_time", r.start_time);
-            set_time(&mut data, "srum.energy_estimator.end_time", r.end_time);
-            set_i64(&mut data, "srum.energy_estimator.usage_uwh", r.usage);
+            if let Some(bytes) = &r.data {
+                data.set("srum.energy_estimation.data", bytes.clone());
+            }
+        }
+        TimelineEvent::Vfu(r) => {
+            data.set("srum.auto_inc_id", r.auto_inc_id);
+            set_i64(&mut data, "srum.vfu.flags", r.flags);
+            set_time(&mut data, "srum.vfu.start_time", r.start_time);
+            set_time(&mut data, "srum.vfu.end_time", r.end_time);
+            if let Some(bytes) = &r.usage {
+                data.set("srum.vfu.usage", bytes.clone());
+            }
         }
         TimelineEvent::PushNotification(r) => {
             data.set("srum.auto_inc_id", r.auto_inc_id);
@@ -1050,11 +1062,11 @@ mod tests {
             labels, sorted,
             "TABLES must be sorted and free of duplicates"
         );
-        assert_eq!(labels.len(), 8, "SRUM has eight tables in TableFlags::ALL");
+        assert_eq!(labels.len(), 9, "SRUM has nine tables in TableFlags::ALL");
 
         // What actually matters: the selected tables are distinct and together are exactly
         // `TableFlags::ALL`.
-        let mut union = 0u8;
+        let mut union = 0u16;
         for (label, flag) in TABLES.iter().copied() {
             assert_ne!(flag, 0, "{label} selects no table at all");
             assert_eq!(
@@ -1393,6 +1405,79 @@ mod tests {
             "the synthetic database must yield no errors: {errors:?}"
         );
         items.into_iter().filter_map(Result::ok).collect()
+    }
+
+    /// The two energy tables whose data is kept as bytes: nothing public says how to read them.
+    #[test]
+    fn the_energy_estimation_and_vfu_tables_keep_their_data_as_bytes() {
+        use crate::ese::column::ColumnType;
+        use crate::fixtures::{EseDbBuilder, Record, TableBuilder};
+
+        const START: i64 = 134_376_054_000_119_069;
+        let columns = |extra: &[(u16, ColumnType, &'static str)]| {
+            let mut columns = vec![
+                (1, ColumnType::Long, "AutoIncId"),
+                (2, ColumnType::DateTime, "TimeStamp"),
+                (3, ColumnType::Long, "AppId"),
+                (4, ColumnType::Long, "UserId"),
+            ];
+            columns.extend_from_slice(extra);
+            columns
+        };
+        let row = || {
+            Record::new()
+                .long(1, 1)
+                .datetime(2, fx::TS_PUSH_1)
+                .long(3, 7)
+                .long(4, 3)
+        };
+        let estimation = TableBuilder::new(
+            "{DA73FB89-2BEA-4DDC-86B8-6E048C6DA477}",
+            &columns(&[(128, ColumnType::Binary, "BinaryData")]),
+        )
+        .with_row(row().variable(128, vec![2, 0x98, 0, 0]));
+        let vfu = TableBuilder::new(
+            "{7ACBBAA3-D029-4BE4-9A7A-0885927F1D8F}",
+            &columns(&[
+                (5, ColumnType::Long, "Flags"),
+                (6, ColumnType::LongLong, "StartTime"),
+                (7, ColumnType::LongLong, "EndTime"),
+                (128, ColumnType::Binary, "Usage"),
+            ]),
+        )
+        .with_row(
+            row()
+                .long(5, 0)
+                .long_long(6, START)
+                .long_long(7, START)
+                .variable(128, vec![0x65, 0xa6, 0x9e, 0, 1, 0, 0, 0]),
+        );
+        let database = EseDbBuilder::new()
+            .with_table(fx::id_map_table())
+            .with_table(estimation)
+            .with_table(vfu)
+            .build()
+            .unwrap();
+
+        let records = synthetic_records(database);
+        let tables: Vec<&str> = records
+            .iter()
+            .filter_map(|r| field(r, "srum.table"))
+            .collect();
+        assert_eq!(tables, ["EnergyEstimation", "Vfu"]);
+        assert_eq!(
+            records[0].field("srum.energy_estimation.data"),
+            Some(&Field::Bytes(vec![2, 0x98, 0, 0]))
+        );
+        assert_eq!(
+            records[1].field("srum.vfu.usage"),
+            Some(&Field::Bytes(vec![0x65, 0xa6, 0x9e, 0, 1, 0, 0, 0]))
+        );
+        let start = ForensicTimestamp::from_win_filetime(START as u64);
+        assert_eq!(
+            records[1].field_as_date("srum.vfu.start_time"),
+            Some(&start)
+        );
     }
 
     #[test]

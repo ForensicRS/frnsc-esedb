@@ -1,20 +1,22 @@
 pub mod app_resource;
 pub mod app_timeline;
-pub mod energy_estimator;
+pub mod energy_estimation;
 pub mod energy_lt;
 pub mod energy_usage;
 pub mod network_connectivity;
 pub mod network_usage;
 pub mod push_notification;
+pub mod vfu;
 
 pub use app_resource::{AppResourceUsage, AppResourceUsageIter};
 pub use app_timeline::{AppTimelineIter, AppTimelineRecord, TimelineBitmap};
-pub use energy_estimator::{EnergyEstimator, EnergyEstimatorIter};
+pub use energy_estimation::{EnergyEstimation, EnergyEstimationIter};
 pub use energy_lt::{EnergyUsageLt, EnergyUsageLtIter};
 pub use energy_usage::{EnergyUsage, EnergyUsageIter};
 pub use network_connectivity::{NetworkConnectivity, NetworkConnectivityIter};
 pub use network_usage::{NetworkUsage, NetworkUsageIter};
 pub use push_notification::{PushNotification, PushNotificationIter};
+pub use vfu::{Vfu, VfuIter};
 
 use forensic_rs::utils::time::ForensicTimestamp;
 
@@ -62,12 +64,8 @@ mod tst {
             NetworkConnectivity::from_row(&row("ConnectStartTime", value))
                 .unwrap()
                 .connect_start_time,
-            EnergyEstimator::from_row(&row("StartTime", value))
-                .unwrap()
-                .start_time,
-            EnergyEstimator::from_row(&row("EndTime", value))
-                .unwrap()
-                .end_time,
+            Vfu::from_row(&row("StartTime", value)).unwrap().start_time,
+            Vfu::from_row(&row("EndTime", value)).unwrap().end_time,
         ]
     }
 

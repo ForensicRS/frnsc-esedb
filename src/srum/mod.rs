@@ -37,12 +37,13 @@ use forensic_rs::traits::db::IncompleteScan;
 use tables::{
     app_resource::{AppResourceUsageIter, TABLE_GUID as APP_RESOURCE_GUID},
     app_timeline::{AppTimelineIter, TABLE_GUID as APP_TIMELINE_GUID},
-    energy_estimator::{EnergyEstimatorIter, TABLE_GUID as ENERGY_ESTIMATOR_GUID},
+    energy_estimation::{EnergyEstimationIter, TABLE_GUID as ENERGY_ESTIMATION_GUID},
     energy_lt::{EnergyUsageLtIter, TABLE_GUID as ENERGY_LT_GUID},
     energy_usage::{EnergyUsageIter, TABLE_GUID as ENERGY_USAGE_GUID},
     network_connectivity::{NetworkConnectivityIter, TABLE_GUID as NET_CONNECTIVITY_GUID},
     network_usage::{NetworkUsageIter, TABLE_GUID as NET_USAGE_GUID},
     push_notification::{PushNotificationIter, TABLE_GUID as PUSH_NOTIFICATION_GUID},
+    vfu::{TABLE_GUID as VFU_GUID, VfuIter},
 };
 
 use crate::EseDb;
@@ -133,11 +134,16 @@ impl SrumDatabase {
         Ok(EnergyUsageLtIter::new(self.db.rows(ENERGY_LT_GUID)?))
     }
 
-    /// Per-app energy estimates in µWh — table `{7ACBBAA3-…}`.
-    pub fn energy_estimator(&self) -> ForensicResult<EnergyEstimatorIter<'_>> {
-        Ok(EnergyEstimatorIter::new(
-            self.db.rows(ENERGY_ESTIMATOR_GUID)?,
+    /// Energy Estimation Provider rows — table `{DA73FB89-…}`.
+    pub fn energy_estimation(&self) -> ForensicResult<EnergyEstimationIter<'_>> {
+        Ok(EnergyEstimationIter::new(
+            self.db.rows(ENERGY_ESTIMATION_GUID)?,
         ))
+    }
+
+    /// `vfuprov` rows — table `{7ACBBAA3-…}`.
+    pub fn vfu(&self) -> ForensicResult<VfuIter<'_>> {
+        Ok(VfuIter::new(self.db.rows(VFU_GUID)?))
     }
 
     /// Push notification events — table `{D10CA2FE-…FA86}`.

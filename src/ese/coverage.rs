@@ -33,12 +33,13 @@ fn reads(parser: &str, table: &str) -> bool {
         crate::srum::ID_MAP_TABLE,
         app_resource::TABLE_GUID,
         app_timeline::TABLE_GUID,
-        energy_estimator::TABLE_GUID,
+        energy_estimation::TABLE_GUID,
         energy_lt::TABLE_GUID,
         energy_usage::TABLE_GUID,
         network_connectivity::TABLE_GUID,
         network_usage::TABLE_GUID,
         push_notification::TABLE_GUID,
+        vfu::TABLE_GUID,
     ];
     let tables: &[&str] = if parser == crate::ual::PARSER_ID {
         &crate::ual::TABLES
