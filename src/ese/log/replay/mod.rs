@@ -146,6 +146,10 @@ pub struct Change {
     /// Read from a recycled segment: it is history only, and which database it is of rests on
     /// an id and a tree that could since have been given to another.
     pub carved: bool,
+    /// For a carved change made in a transaction: the run of segments the transaction's
+    /// number is counted in. Numbers of different runs, or of the logs replayed, say nothing
+    /// of each other.
+    pub run: Option<u32>,
     /// Part of a structural change still open where the older logs end: how it ended is read by
     /// the recovery after them, so it is not known here.
     pub unsettled: bool,
@@ -1639,6 +1643,7 @@ impl<'a, 'e> Replay<'a, 'e> {
         let unsettled = self.unsettled;
         (self.events)(Event::Change(Box::new(Change {
             carved: false,
+            run: None,
             unsettled,
             at,
             transaction,

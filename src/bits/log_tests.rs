@@ -122,6 +122,7 @@ fn change(table: &str, long_value: bool, key: Vec<u8>, kind: ChangeKind) -> Chan
         overwritten: None,
         record: Vec::new(),
         carved: false,
+        run: None,
         unsettled: false,
         takes_back: None,
     }

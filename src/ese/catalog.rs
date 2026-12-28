@@ -216,6 +216,8 @@ pub struct TableDef {
     pub table_id: u32,
     /// Root page of this table's Long-Value B-tree, if one exists.
     pub lv_fdp_page: Option<u32>,
+    /// Object id of that tree.
+    pub(crate) lv_object_id: Option<u32>,
     /// Decoded column definitions for this table, sorted by column ID.
     pub columns: Vec<ColumnDef>,
     /// `columns`, mapped to `forensic_rs`'s column-type vocabulary and
@@ -288,6 +290,7 @@ impl Catalog {
                 fdp_page: row.coltyp_or_pgno as u32,
                 table_id: row.col_id as u32,
                 lv_fdp_page: None,
+                lv_object_id: None,
                 columns: Vec::new(),
                 forensic_columns: Vec::new(),
                 indexes: Vec::new(),
@@ -335,6 +338,7 @@ impl Catalog {
                 CatalogObjectType::LongValue => {
                     // Associate LV B-tree root page with its owning table.
                     tables[idx].lv_fdp_page = Some(row.coltyp_or_pgno as u32);
+                    tables[idx].lv_object_id = u32::try_from(row.col_id).ok();
                 }
                 _ => {}
             }

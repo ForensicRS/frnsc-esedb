@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `remnants::State::NeverCommitted`, for a flagged entry only an uncommitted insert left.
 - `esedb history` also lists, as `carved`, the changes only recycled log segments, the `tmp`
   log and the reserve logs still hold. `LogRead::carved`, `Change::carved`, `History::carved`.
+  Changes to long values are listed raw, a record two copies of a segment hold is listed once
+  unless the copies end it differently, and a change made in a transaction says which
+  (`transaction` with its `run`; `Change::run`).
 - `esedb history` lists changes from the oldest log, and gives a delete or update the earlier
   value the logs recorded when the database no longer holds it (`before_from`). `Version::from`,
   `Change::before_attach`, `History::distrusted_pages` and `History::values_partial`.

@@ -4,12 +4,17 @@
 //! Nothing here is applied to a page, remembered or made a record: a segment says neither which
 //! log set it was of nor what came between it and the database as it is.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::history::{Entry, Fate, LogRead, decode};
 use super::record::{Op, RowRecord};
-use super::{Change, change_kind, follow_attachment, reuses, same_file, taken_back, unverified};
+use super::{
+    Change, ChangeKind, Transaction, change_kind, follow_attachment, reuses, same_file, taken_back,
+    unverified,
+};
 use crate::EseDb;
 use crate::ese::catalog::TableDef;
 use crate::ese::column::TableSchema;
@@ -441,8 +446,51 @@ pub fn fuzz_segments(data: &[u8]) {
     }
 }
 
-/// A table's columns, for the rows carved of its tree.
-type Table<'a> = (&'a TableDef, Option<(TableSchema, Arc<Columns>)>);
+/// A row record of the runs that is of a tree the database names.
+struct Row<'r, 't> {
+    at: Lgpos,
+    bytes: &'r [u8],
+    record: RowRecord<'r>,
+    key: Key,
+    tree: &'t Tree<'t>,
+    kind: ChangeKind,
+    fate: Fate,
+}
+
+/// A tree of a table: its rows, decoded with its columns, or its long values, given raw.
+struct Tree<'a> {
+    def: &'a TableDef,
+    schema: Option<(TableSchema, Arc<Columns>)>,
+    long_value: bool,
+}
+
+/// A record by where it was logged and what it says, whichever copy of its segment it is in.
+type Identity = (u32, u16, u16, u64);
+
+fn identity(at: Lgpos, record: &[u8]) -> Identity {
+    let mut hasher = DefaultHasher::new();
+    record.hash(&mut hasher);
+    (at.generation, at.sector, at.byte, hasher.finish())
+}
+
+/// The ends the copies of a record tell of it, and which of them were listed.
+#[derive(Default)]
+struct Copies {
+    known: u8,
+    listed: u8,
+}
+
+/// The bit of `fate` in [`Copies`].
+fn bit(fate: Fate) -> u8 {
+    match fate {
+        Fate::Committed => 1,
+        Fate::RolledBack => 2,
+        Fate::Unfinished => 4,
+        Fate::GivenUp => 8,
+        Fate::NoTransaction => 16,
+        Fate::Unknown => 32,
+    }
+}
 
 impl LogRead {
     /// Gives `visit` the changes of `db` only recycled segments hold, run by run. A change is
@@ -465,15 +513,26 @@ impl LogRead {
             return found;
         }
         let catalog = self.replayed.as_ref().map_or(db, |(db, _)| db).catalog();
-        let tables: HashMap<(u32, u32), Table<'_>> = catalog
-            .tables
-            .iter()
-            .map(|def| {
-                let schema = def.schema();
-                let columns = Columns::of(&schema);
-                ((def.table_id, def.fdp_page), (def, Some((schema, columns))))
-            })
-            .collect();
+        // By object id and root page: a record's tree must be one of these on both.
+        let mut trees: HashMap<(u32, u32), Tree<'_>> = HashMap::new();
+        for def in &catalog.tables {
+            let schema = def.schema();
+            let columns = Columns::of(&schema);
+            if let (Some(object), Some(root)) = (def.lv_object_id, def.lv_fdp_page) {
+                let tree = Tree {
+                    def,
+                    schema: None,
+                    long_value: true,
+                };
+                trees.insert((object, root), tree);
+            }
+            let tree = Tree {
+                def,
+                schema: Some((schema, columns)),
+                long_value: false,
+            };
+            trees.insert((def.table_id, def.fdp_page), tree);
+        }
         let large = large_page_tags(header.file_format_revision, header.page_size);
         let max_notes = self.followed.budget() / NOTE_WEIGHT;
 
@@ -508,43 +567,92 @@ impl LogRead {
                 Seen::Nothing => {}
             }
         });
-        let mut tracker = Tracker::default();
-        let mut listed = 0;
-        walk(set, max_notes, &mut found, &mut |run, at, bytes| {
-            tracker.take(run, bytes);
-            let Some(record) = RowRecord::parse(bytes) else {
-                return;
-            };
-            let key = tracker.of(run, record.session);
-            if record.space
-                || !bytes
-                    .get(3)
-                    .is_some_and(|id| ids.contains(id) && !others.contains(&(run, *id)))
-            {
+        // The rows taken of the runs, with what each was of and how it ended.
+        let rows = |found: &mut Carved, visit: &mut dyn FnMut(Row<'_, '_>)| {
+            let mut tracker = Tracker::default();
+            walk(set, max_notes, found, &mut |run, at, bytes| {
+                tracker.take(run, bytes);
+                let Some(record) = RowRecord::parse(bytes) else {
+                    return;
+                };
+                let key = tracker.of(run, record.session);
+                if record.space
+                    || !bytes
+                        .get(3)
+                        .is_some_and(|id| ids.contains(id) && !others.contains(&(run, *id)))
+                {
+                    return;
+                }
+                let Some(tree) = trees.get(&(record.object, record.tree)) else {
+                    return;
+                };
+                let Some(kind) = change_kind(&record.op) else {
+                    return;
+                };
+                let fate = match macros.get(&(run, record.session, record.dbtime)) {
+                    Some(Some(false)) => Fate::GivenUp,
+                    Some(None) => Fate::Unknown,
+                    _ if record.level == 0 && macros_lost => Fate::Unknown,
+                    _ if record.level == 0 => Fate::NoTransaction,
+                    _ => outcomes.get(&key).copied().unwrap_or(Fate::Unknown),
+                };
+                visit(Row {
+                    at,
+                    bytes,
+                    record,
+                    key,
+                    tree,
+                    kind,
+                    fate,
+                });
+            });
+        };
+        // A segment may be left in two versions, and a longer one tells more of the same
+        // record: what each tells is seen before any is listed.
+        let mut copies: HashMap<Identity, Copies> = HashMap::new();
+        rows(&mut Carved::default(), &mut |row| {
+            let id = identity(row.at, row.bytes);
+            if copies.len() >= max_notes && !copies.contains_key(&id) {
                 return;
             }
-            let Some((def, schema)) = tables.get(&(record.object, record.tree)) else {
-                return;
-            };
-            let Some(kind) = change_kind(&record.op) else {
-                return;
-            };
+            let seen = copies.entry(id).or_default();
+            if row.fate != Fate::Unknown {
+                seen.known |= bit(row.fate);
+            }
+        });
+        let mut listed = 0;
+        rows(&mut found, &mut |row| {
+            let Row {
+                at,
+                bytes,
+                record,
+                key,
+                tree,
+                kind,
+                fate,
+            } = row;
+            // Past the budget a record is not remembered, and each copy of it is listed.
+            if let Some(seen) = copies.get_mut(&identity(at, bytes)) {
+                let tells_less = fate == Fate::Unknown && seen.known != 0;
+                if tells_less || seen.listed & bit(fate) != 0 {
+                    return;
+                }
+                seen.listed |= bit(fate);
+            }
             let values = unverified(&record);
-            let fate = match macros.get(&(run, record.session, record.dbtime)) {
-                Some(Some(false)) => Fate::GivenUp,
-                Some(None) => Fate::Unknown,
-                _ if record.level == 0 && macros_lost => Fate::Unknown,
-                _ if record.level == 0 => Fate::NoTransaction,
-                _ => outcomes.get(&key).copied().unwrap_or(Fate::Unknown),
-            };
+            let transaction = (record.level > 0).then_some(Transaction {
+                session: record.session,
+                number: key.2,
+            });
             let change = Change {
                 carved: true,
+                run: transaction.map(|_| key.0),
                 unsettled: false,
                 at,
-                transaction: None,
+                transaction,
                 kind,
-                table: Some(def.name.clone()),
-                long_value: false,
+                table: Some(tree.def.name.clone()),
+                long_value: tree.long_value,
                 object: record.object,
                 page: record.page,
                 key: values.key,
@@ -564,7 +672,8 @@ impl LogRead {
             // Columns added since the database last changed cannot be what this was written with.
             let newer = header.time != 0 && record.dbtime > header.time;
             let after = change.after.as_ref().map(|data| {
-                let schema = schema
+                let schema = tree
+                    .schema
                     .as_ref()
                     .filter(|(schema, _)| !newer && fits(schema, data, large));
                 decode(schema, data, large)
@@ -588,9 +697,9 @@ impl LogRead {
 mod tst {
     use super::*;
     use crate::ese::column::ColumnType;
+    use crate::ese::log::replay::Options;
     use crate::ese::log::replay::history::{Fate, read_logs};
     use crate::ese::log::replay::tst::*;
-    use crate::ese::log::replay::{ChangeKind, Options};
     use crate::fixtures::logs::seal;
     use crate::fixtures::{EseDbBuilder, Record, TableBuilder};
 
@@ -977,6 +1086,89 @@ mod tst {
         assert_eq!(summary.split, 1);
     }
 
+    #[test]
+    fn a_record_in_two_versions_of_a_segment_is_listed_once_with_its_end() {
+        let whole = recycled(&inserted());
+        let part = recycled(&[begin(), insert(2, 100, 3, "three")]);
+        for (name, first, second) in [("grown", &part, &whole), ("shrunk", &whole, &part)] {
+            let scraps = [
+                ("logres00001.jrs", first.clone()),
+                ("logtmp.log", second.clone()),
+            ];
+            let (told, summary) = carved(name, &scraps, &at_time(500));
+            assert_eq!(told, [three(Fate::Committed)]);
+            assert_eq!(summary.listed, 1);
+        }
+    }
+
+    #[test]
+    fn versions_that_end_a_change_differently_are_both_listed() {
+        let undone = [begin(), insert(2, 100, 3, "three"), rollback()];
+        let scraps = [
+            ("logres00001.jrs", recycled(&inserted())),
+            ("logtmp.log", recycled(&undone)),
+        ];
+        let (told, _) = carved("differ", &scraps, &at_time(500));
+        assert_eq!(told, [three(Fate::Committed), three(Fate::RolledBack)]);
+    }
+
+    #[test]
+    fn changes_of_one_transaction_share_its_number_and_run() {
+        let records = [
+            begin(),
+            insert(2, 100, 3, "three"),
+            insert(3, 101, 4, "four"),
+            commit(),
+            begin(),
+            insert(4, 102, 5, "five"),
+            commit(),
+        ];
+        let mut told = Vec::new();
+        carved_changes(
+            "trx",
+            &[("logtmp.log", recycled(&records))],
+            &at_time(500),
+            &mut |e| told.push((e.change.transaction, e.change.run)),
+        );
+        assert!(told.iter().all(|(t, run)| t.is_some() && run.is_some()));
+        assert_eq!(told[0], told[1]);
+        assert_ne!(told[1].0, told[2].0);
+    }
+
+    /// A table with a long-value tree, and a record of that tree in the object `object` names.
+    fn long_value_record(object: Option<u32>) -> (EseDb, Vec<Vec<u8>>) {
+        let (db, mut records) = long_value_change();
+        if let Some(object) = object {
+            records[1][40..44].copy_from_slice(&object.to_le_bytes());
+        }
+        (db, records)
+    }
+
+    #[test]
+    fn a_long_value_change_is_carved_raw() {
+        let (db, records) = long_value_record(None);
+        let mut told = Vec::new();
+        carved_changes("lv", &[("logtmp.log", recycled(&records))], &db, &mut |e| {
+            let after = e.after.map(|v| (v.row.is_none(), v.raw));
+            told.push((e.change.long_value, e.change.table.clone(), after));
+        });
+        let chunk = Some((true, b"new chunk".to_vec()));
+        assert_eq!(told, [(true, Some("T".to_string()), chunk)]);
+    }
+
+    #[test]
+    fn a_long_value_of_another_object_is_left_out() {
+        let (db, records) = long_value_record(Some(9999));
+        let mut listed = 0;
+        carved_changes(
+            "lv-other",
+            &[("logtmp.log", recycled(&records))],
+            &db,
+            &mut |_| listed += 1,
+        );
+        assert_eq!(listed, 0);
+    }
+
     #[cfg(feature = "json")]
     #[test]
     fn history_lists_carved_changes_and_labels_them() {
@@ -1002,6 +1194,7 @@ mod tst {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["carved"], true);
         assert_eq!(lines[0]["database_match"], "unverified");
+        assert!(lines[0]["transaction"]["run"].is_u64());
         // Nothing was compared with the file.
         assert!(lines[0].get("in_file").is_none());
         assert_eq!(lines[0]["log"]["generation"], 1);

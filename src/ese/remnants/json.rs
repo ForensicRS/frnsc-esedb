@@ -193,6 +193,10 @@ pub fn history_line(database: &str, entry: &Entry<'_>) -> Value {
             // Not compared with the file.
             line.remove("in_file");
         }
+        // The run the transaction's number is counted in.
+        if let Some(run) = change.run {
+            out["transaction"]["run"] = json!(run);
+        }
     }
     if change.before_attach {
         out["before_attach"] = json!(true);
