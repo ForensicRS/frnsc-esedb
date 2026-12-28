@@ -25,8 +25,8 @@ use forensic_rs::{dictionary, prelude::*};
 
 use crate::ese::db::{EseDb, Row};
 use crate::ese::log::replay::{
-    Logged, held_deletes, lost_deletes, mark_record, problems as log_problems, recover, removed,
-    unreadable_deletes,
+    Logged, Options as Replaying, held_deletes, lost_deletes, mark_record,
+    problems as log_problems, recover, removed, unreadable_deletes,
 };
 
 /// The ForensicArtifacts definition of the UAL databases, which this parser reads.
@@ -394,12 +394,13 @@ fn database_records(
 fn open_ual(
     fs: &Arc<dyn FileSystem>,
     path: &FPath,
+    replay: Replaying,
 ) -> ForensicResult<(EseDb, ForensicResult<Option<Logged>>)> {
     let db = fs
         .open(path)
         .and_then(EseDb::from_virtual_file)
         .map_err(|e| e.with_path(FPathBuf::from(path.as_str())))?;
-    Ok(recover(db, fs, path))
+    Ok(recover(db, fs, path, replay))
 }
 
 fn folder_of(path: &FPathBuf) -> String {
@@ -497,11 +498,14 @@ fn located(ctx: &ParseContext<'_>, fs: &dyn FileSystem) -> ForensicResult<Locate
 /// table, roles named from the `SystemIdentity.mdb` in the same folder.
 pub struct UalParserFactory {
     descriptor: ParserDescriptor,
+    /// What reading a database through its logs may hold.
+    replay: Replaying,
 }
 
 impl Default for UalParserFactory {
     fn default() -> Self {
         Self {
+            replay: Replaying::default(),
             descriptor: ParserDescriptor::new(
                 PARSER_ID,
                 "User Access Logging",
@@ -520,6 +524,12 @@ impl Default for UalParserFactory {
 impl UalParserFactory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reads databases through their logs with these limits instead of the defaults.
+    pub fn with_replay(mut self, options: Replaying) -> Self {
+        self.replay = options;
+        self
     }
 }
 
@@ -553,7 +563,7 @@ impl ArtifactParserFactory for UalParserFactory {
                 .is_ok_and(|db| db.table("ROLE_IDS").is_ok());
             // A database that does not open is said so when its turn comes. Only one that
             // names roles is worth reading through its logs twice.
-            if named && let Ok((db, _)) = open_ual(&fs, path.as_path()) {
+            if named && let Ok((db, _)) = open_ual(&fs, path.as_path(), self.replay) {
                 roles
                     .entry(folder_of(path))
                     .or_default()
@@ -564,6 +574,7 @@ impl ArtifactParserFactory for UalParserFactory {
         let host = ctx.host().to_string();
         let acquisition = ctx.acquisition();
         let cancellation = ctx.cancellation().clone();
+        let replay = self.replay;
         let targets: Vec<(FPathBuf, FoundBy, SourceHandle)> = files
             .into_iter()
             .map(|(path, found_by)| {
@@ -582,7 +593,7 @@ impl ArtifactParserFactory for UalParserFactory {
                 if cancellation.is_cancelled() {
                     break;
                 }
-                let (db, logs) = match open_ual(&fs, path.as_path()) {
+                let (db, logs) = match open_ual(&fs, path.as_path(), replay) {
                     Ok(opened) => opened,
                     Err(e) => {
                         if out.emit(Err(e)).is_stop() {

@@ -325,6 +325,47 @@ fn a_refused_replay_falls_back_to_the_file_and_says_why() {
 }
 
 #[test]
+fn the_replay_budget_is_set_by_the_analyst() {
+    let case = logs::case("budget", &changes(), false, false);
+    let export = |budget: &str| {
+        lines(&[
+            "export",
+            &case.db,
+            "T",
+            "--logs",
+            &case.log,
+            "--replay-budget",
+            budget,
+        ])
+    };
+    let small = export("0");
+    let refused = small.last().unwrap()["summary"]["replay"]["refused"]
+        .as_str()
+        .unwrap();
+    assert!(refused.contains("replay budget"), "{refused}");
+    assert!(refused.contains("--replay-budget"), "{refused}");
+    let enough = export("1");
+    assert_eq!(
+        enough.last().unwrap()["summary"]["replay"]["refused"],
+        Value::Null
+    );
+}
+
+#[test]
+fn a_replay_budget_that_means_nothing_is_a_usage_error() {
+    let case = logs::case("budget-usage", &changes(), false, false);
+    let base = ["tables", case.db.as_str()];
+    for more in [
+        &["--replay-budget", "64"][..],
+        &["--logs", &case.log, "--replay-budget"],
+        &["--logs", &case.log, "--replay-budget", "lots"],
+        &["--logs", &case.log, "--replay-budget", "-1"],
+    ] {
+        assert_eq!(run(&[&base[..], more].concat()).0, Some(2), "{more:?}");
+    }
+}
+
+#[test]
 fn a_directory_without_this_database_s_logs_is_an_error() {
     let case = logs::case("foreign", &changes(), false, true);
     assert_eq!(

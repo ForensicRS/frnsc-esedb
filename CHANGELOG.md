@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Those parsers give a removed row the values earlier log records wrote
   (`ese.log.values_from`), also from the logs beside a cleanly shut down database, where the
   logs are shown to have left the database as it is. `Change::unsettled`.
+- `esedb --replay-budget <MiB>`, and `with_replay` on the `srum` and `ual` parser factories: how
+  many changed pages a replay may hold, 256 MiB unless said. A replay refused for it says so.
+  `replay::Options::mebibytes`.
 - `ese::coverage` and `srum::locate_databases` / `ual::locate_databases`: which tables of a
   database no parser reads, and whether its transaction logs are needed.
 

@@ -50,6 +50,16 @@ fn parse_named(
     records: &[Vec<u8>],
     other_clean: bool,
 ) -> (Vec<(String, i64, bool)>, Vec<String>) {
+    parse_by(&UalParserFactory::new(), test, records, other_clean)
+}
+
+/// [`parse_named`] by `parser`.
+fn parse_by(
+    parser: &UalParserFactory,
+    test: &str,
+    records: &[Vec<u8>],
+    other_clean: bool,
+) -> (Vec<(String, i64, bool)>, Vec<String>) {
     let mut log = crate::fixtures::logs::LogBuilder::new(1, 8);
     log.attach(DBID, SIGNATURE)
         .attached_from("C:\\Windows\\system32\\LogFiles\\Sum\\Current.mdb");
@@ -79,7 +89,7 @@ fn parse_named(
     let triage = TriageContext::new("TEST-HOST", "default");
     let cancellation = CancellationToken::new();
     let ctx = ParseContext::new(&sources, &triage, &cancellation);
-    let run = UalParserFactory::new().open(&ctx).unwrap();
+    let run = parser.open(&ctx).unwrap();
     let (mut rows, mut errors) = (Vec::new(), Vec::new());
     for item in collect_run(run).unwrap() {
         match item {
@@ -117,6 +127,20 @@ fn a_committed_delete_is_a_record_of_its_own_database_only() {
         ]
     );
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_replay_past_the_callers_budget_is_refused_and_said() {
+    let parser =
+        UalParserFactory::new().with_replay(crate::ese::log::replay::Options { max_bytes: 0 });
+    let records = [begin(), versioned(32, 0, 5, 3), commit()];
+    let (rows, errors) = parse_by(&parser, "budget", &records, true);
+    assert!(rows.iter().all(|(_, _, deleted)| !deleted), "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.0 == "Current.mdb").count(), 2);
+    assert!(
+        errors.iter().any(|e| e.contains("replay budget")),
+        "{errors:?}"
+    );
 }
 
 /// UAL copies Current.mdb into the yearly files, signature and all.

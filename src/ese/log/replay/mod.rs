@@ -58,8 +58,18 @@ const KEY_MASK: u16 = 0x1FFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Most bytes of changed pages and undo data held before the replay is given up.
+    /// Most bytes of changed pages and undo data held before the replay is given up. Reading for
+    /// history holds up to about four times this.
     pub max_bytes: usize,
+}
+
+impl Options {
+    /// A budget of `mib` mebibytes, as much of it as the machine can address.
+    pub fn mebibytes(mib: u32) -> Self {
+        Self {
+            max_bytes: (mib as usize).saturating_mul(1 << 20),
+        }
+    }
 }
 
 impl Default for Options {
@@ -207,6 +217,7 @@ impl std::fmt::Display for ReplayError {
                     type_name(*kind)
                 )
             }
+            Self::Budget => f.write_str("it needs more memory than the replay budget allows"),
             other => write!(f, "{other:?}"),
         }
     }

@@ -11,8 +11,8 @@ use forensic_rs::traits::db::IncompleteScan;
 use frnsc_esedb::EseDb;
 use frnsc_esedb::ese::coverage::{default_key, parser_of};
 use frnsc_esedb::ese::log::EseLogSet;
-use frnsc_esedb::ese::log::replay::Options as Replaying;
 use frnsc_esedb::ese::log::replay::history::{Entry, Replayed, history};
+use frnsc_esedb::ese::log::replay::{Options as Replaying, ReplayError};
 use frnsc_esedb::ese::remnants::{
     CARVED_CAVEAT, Labelled, NOT_SEARCHED, Options, State, TableScan,
     json::{history_line, line, matches},
@@ -24,7 +24,9 @@ const USAGE: &str = "usage:
   esedb tables <db> [--logs <dir>]
   esedb export <db> <table> [--remnants] [--key <col>]... [--logs <dir>]
   esedb row <db> <table> <col>=<value>... [--logs <dir>]
-  esedb history <db> [<table>] --logs <dir>";
+  esedb history <db> [<table>] --logs <dir>
+with --logs, --replay-budget <MiB> (default 256) is the most changed pages a replay holds;
+reading for history holds up to about four times that";
 
 enum Command {
     Tables,
@@ -39,6 +41,7 @@ struct Args {
     command: Command,
     /// The directory of the database's transaction logs.
     logs: Option<String>,
+    replaying: Replaying,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -49,6 +52,15 @@ fn parse(args: &[String]) -> Option<Args> {
             return None;
         }
         logs = Some(args.remove(at + 1));
+        args.remove(at);
+    }
+    let mut replaying = Replaying::default();
+    if let Some(at) = args.iter().position(|a| a == "--replay-budget") {
+        // Only logs are replayed.
+        if at + 1 >= args.len() || logs.is_none() {
+            return None;
+        }
+        replaying = Replaying::mebibytes(args.remove(at + 1).parse().ok()?);
         args.remove(at);
     }
     let mut args = args.iter();
@@ -94,6 +106,7 @@ fn parse(args: &[String]) -> Option<Args> {
         table,
         command,
         logs,
+        replaying,
     })
 }
 
@@ -128,12 +141,17 @@ struct Recovery {
 }
 
 /// Replays the logs of `dir` over `db`, giving `visit` each change.
-fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Recovery, String> {
+fn recover(
+    db: &EseDb,
+    dir: &str,
+    replaying: Replaying,
+    visit: &mut dyn FnMut(Entry<'_>),
+) -> Result<Recovery, String> {
     let set = EseLogSet::for_database(db, dir)
         .map_err(|e| format!("{dir}: {e}"))?
         .ok_or_else(|| format!("{dir} holds no log set of this database"))?;
     let needed = db.header().requires_log_replay();
-    let read = history(db, &set, Replaying::default(), visit);
+    let read = history(db, &set, replaying, visit);
     let stopped_at: Vec<String> = read.stopped_at.iter().map(|at| format!("{at:?}")).collect();
     let mut recovery = match read.replayed {
         Ok(replayed) => {
@@ -157,7 +175,7 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
             replayed: None,
             said: json!({
                 "needed": needed,
-                "refused": error.to_string(),
+                "refused": refusal(&error),
                 "stopped_at": stopped_at,
             }),
         },
@@ -183,6 +201,14 @@ fn recover(db: &EseDb, dir: &str, visit: &mut dyn FnMut(Entry<'_>)) -> Result<Re
         recovery.said["unread_logs"] = json!(set.unread);
     }
     Ok(recovery)
+}
+
+/// Why the logs were not replayed, and what the analyst can do about it.
+fn refusal(error: &ReplayError) -> String {
+    match error {
+        ReplayError::Budget => format!("{error}; raise it with --replay-budget"),
+        _ => error.to_string(),
+    }
 }
 
 /// The scan of one table, over the recovered state when there is one.
@@ -231,7 +257,7 @@ fn run(args: &Args, out: &mut dyn Write) -> Result<(), String> {
     let (mut named, mut uncompared) = (false, 0u64);
     let recovery = match &args.logs {
         None => None,
-        Some(dir) => Some(recover(&db, dir, &mut |entry| {
+        Some(dir) => Some(recover(&db, dir, args.replaying, &mut |entry| {
             let of_table = entry
                 .change
                 .table

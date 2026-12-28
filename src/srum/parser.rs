@@ -27,7 +27,7 @@ use crate::ese::db::EseDb;
 use crate::ese::log::replay::ChangeKind;
 use crate::ese::log::replay::history::{Entry, Fate, Version};
 use crate::ese::log::replay::{
-    self, Logged, held_deletes, lost_deletes, mark_record, recover, removed,
+    self, Logged, Options as Replaying, held_deletes, lost_deletes, mark_record, recover, removed,
 };
 use crate::srum::SrumDatabase;
 use crate::srum::index::{AppEntry, SrumIdIndex};
@@ -128,11 +128,14 @@ fn located(ctx: &ParseContext<'_>) -> ForensicResult<Located> {
 /// the bitmaps stay reachable through [`SrumDatabase::app_timeline`].
 pub struct SrumParserFactory {
     descriptor: ParserDescriptor,
+    /// What reading a database through its logs may hold.
+    replay: Replaying,
 }
 
 impl Default for SrumParserFactory {
     fn default() -> Self {
         Self {
+            replay: Replaying::default(),
             descriptor: ParserDescriptor::new(
                 PARSER_ID,
                 "SRUM",
@@ -153,6 +156,12 @@ impl Default for SrumParserFactory {
 impl SrumParserFactory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reads databases through their logs with these limits instead of the defaults.
+    pub fn with_replay(mut self, options: Replaying) -> Self {
+        self.replay = options;
+        self
     }
 }
 
@@ -185,6 +194,7 @@ impl ArtifactParserFactory for SrumParserFactory {
         let host = ctx.host().to_string();
         let acquisition = ctx.acquisition();
         let cancellation = ctx.cancellation().clone();
+        let replay = self.replay;
 
         // Problems first, so they are not buried after thousands of records.
         let mut head: Vec<ForensicResult<ForensicData>> = Vec::new();
@@ -225,7 +235,7 @@ impl ArtifactParserFactory for SrumParserFactory {
                 }
                 // Plain locals: `db` owns the open database and the timeline iterators below
                 // borrow it, so the whole chain lives and dies in this frame.
-                let (db, logs) = match open_srum(&fs, path.as_path()) {
+                let (db, logs) = match open_srum(&fs, path.as_path(), replay) {
                     Ok(opened) => opened,
                     Err(e) => {
                         if out.emit(Err(e)).is_stop() {
@@ -473,11 +483,12 @@ fn is_read(table: &str) -> bool {
 fn open_srum(
     fs: &Arc<dyn FileSystem>,
     path: &FPath,
+    replay: Replaying,
 ) -> ForensicResult<(SrumDatabase, ForensicResult<Option<Logged>>)> {
     let owned = FPathBuf::from(path.as_str());
     let file = fs.open(path).map_err(|e| e.with_path(owned.clone()))?;
     let db = EseDb::from_virtual_file(file).map_err(|e| e.with_path(owned.clone()))?;
-    let (db, logs) = recover(db, fs, path);
+    let (db, logs) = recover(db, fs, path, replay);
     let db = SrumDatabase::from_db(db).map_err(|e| e.with_path(owned))?;
     Ok((db, logs))
 }
@@ -944,10 +955,16 @@ mod tests {
     }
 
     pub(super) fn run(sources: &TriageSources) -> Vec<ForensicResult<ForensicData>> {
+        run_by(&SrumParserFactory::new(), sources)
+    }
+
+    pub(super) fn run_by(
+        parser: &SrumParserFactory,
+        sources: &TriageSources,
+    ) -> Vec<ForensicResult<ForensicData>> {
         let triage = TriageContext::new("TEST-HOST", "default");
         let cancellation = CancellationToken::new();
         let ctx = ParseContext::new(sources, &triage, &cancellation);
-        let parser = SrumParserFactory::new();
         assert!(parser.can_parse(&ctx));
         collect_run(parser.open(&ctx).unwrap()).unwrap()
     }

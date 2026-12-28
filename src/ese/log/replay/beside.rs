@@ -196,6 +196,7 @@ pub(crate) fn recover(
     file: EseDb,
     fs: &Arc<dyn FileSystem>,
     path: &FPath,
+    options: Options,
 ) -> (EseDb, ForensicResult<Option<Logged>>) {
     let file = match path.file_name() {
         Some(name) => file.with_file_name(name),
@@ -207,7 +208,7 @@ pub(crate) fn recover(
         Ok(None) => return (file, Ok(None)),
         Err(e) => return (file, Err(e)),
     };
-    let read = read_logs(&file, &set, Options::default());
+    let read = read_logs(&file, &set, options);
     let mut logged = Logged {
         set,
         followed: read.followed,

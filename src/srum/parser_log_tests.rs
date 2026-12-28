@@ -1,6 +1,6 @@
 //! SRUM read through its transaction logs.
 
-use super::tests::{SRU_DIR, run, sources};
+use super::tests::{SRU_DIR, run, run_by, sources};
 use super::*;
 use crate::ese::column::ColumnType;
 use crate::ese::lgpos::Lgpos;
@@ -236,6 +236,17 @@ fn parse_with(
     clean: bool,
     others: &[(&str, &[u8])],
 ) -> (Vec<ForensicData>, Vec<String>) {
+    parse_by(&SrumParserFactory::new(), test, records, clean, others)
+}
+
+/// [`parse_with`] by `parser`.
+fn parse_by(
+    parser: &SrumParserFactory,
+    test: &str,
+    records: &[Vec<u8>],
+    clean: bool,
+    others: &[(&str, &[u8])],
+) -> (Vec<ForensicData>, Vec<String>) {
     let mut log = crate::fixtures::logs::LogBuilder::new(1, 8);
     log.attach(DBID, SIGNATURE)
         .attached_from("C:\\Windows\\System32\\sru\\SRUDB.dat");
@@ -264,7 +275,7 @@ fn parse_with(
         fs = fs.with_file(format!("{SRU_DIR}/{name}"), bytes.to_vec());
     }
     let (mut records, mut errors) = (Vec::new(), Vec::new());
-    for item in run(&sources(fs, true)) {
+    for item in run_by(parser, &sources(fs, true)) {
         match item {
             Ok(data) => records.push(data),
             Err(e) => errors.push(e.to_string()),
@@ -361,6 +372,24 @@ fn a_refused_replay_gives_the_files_rows_and_says_why() {
     assert_eq!(rows(&records), [(1, false), (2, false)]);
     assert!(
         errors.iter().any(|e| e.contains("could not be replayed")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_replay_past_the_callers_budget_is_refused_and_said() {
+    let parser =
+        SrumParserFactory::new().with_replay(crate::ese::log::replay::Options { max_bytes: 0 });
+    let (records, errors) = parse_by(
+        &parser,
+        "budget",
+        &[begin(), delete(NETWORK, 0, 5, 3), commit()],
+        false,
+        &[],
+    );
+    assert_eq!(rows(&records), [(1, false), (2, false)]);
+    assert!(
+        errors.iter().any(|e| e.contains("replay budget")),
         "{errors:?}"
     );
 }
