@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- BITS (`qmgr.db`): the `windows.bits` parser, one record per transfer with its job's name,
+  owner, state, times, error and notify command, completed and cancelled jobs included (flagged
+  rows and the transaction logs). Encrypted custom headers are given as bytes. `ese::coverage`
+  covers these databases.
 - Windows Search (`Windows.edb`): the `windows.search` parser, one record per indexed item with
   its properties, content summary and what the crawler says of it, with log replay and the items
   a committed delete removed. `ese::coverage` covers these databases.

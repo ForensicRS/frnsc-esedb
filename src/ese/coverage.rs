@@ -30,6 +30,12 @@ fn parser_for(db: &EseDb) -> Option<&'static str> {
         Some(crate::webcache::PARSER_ID)
     } else if has(crate::search::PROPERTY_STORE) {
         Some(crate::search::PARSER_ID)
+    } else if [crate::bits::JOBS, crate::bits::FILES].iter().all(|t| {
+        db.catalog()
+            .table(t)
+            .is_some_and(|t| t.columns.iter().any(|c| c.name == "Blob"))
+    }) {
+        Some(crate::bits::PARSER_ID)
     } else {
         None
     }
@@ -49,6 +55,11 @@ fn reads(parser: &str, table: &str) -> bool {
         ]
         .iter()
         .any(|t| t.eq_ignore_ascii_case(table));
+    }
+    if parser == crate::bits::PARSER_ID {
+        return [crate::bits::JOBS, crate::bits::FILES]
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(table));
     }
     let srum = [
         crate::srum::ID_MAP_TABLE,
@@ -87,6 +98,12 @@ pub fn default_key(db: &EseDb, table: &str) -> &'static [&'static str] {
             &["Scope"]
         } else {
             &[]
+        };
+    }
+    if parser_for(db) == Some(crate::bits::PARSER_ID) {
+        return match reads(crate::bits::PARSER_ID, table) {
+            true => &["Id"],
+            false => &[],
         };
     }
     if parser_for(db) == Some(crate::webcache::PARSER_ID) {
@@ -169,6 +186,19 @@ mod tst {
             assert_eq!(found.parser, "windows.ual");
             assert!(found.unparsed_tables.is_empty());
         }
+    }
+
+    #[test]
+    fn a_bits_database_is_covered() {
+        use crate::fixtures::bits::{Job, database, file_blob, row};
+        let db = open(database(
+            vec![row(1, Job::default().blob())],
+            vec![row(7, file_blob("C:\\a", "http://192.0.2.1/a", 0, None))],
+        ));
+        let found = coverage(&db).unwrap();
+        assert_eq!(found.parser, "windows.bits");
+        assert_eq!(found.unparsed_tables, [""; 0]);
+        assert_eq!(default_key(&db, "Jobs"), ["Id"]);
     }
 
     #[test]

@@ -18,6 +18,7 @@
 //! [`ese::log::set::EseLogSet`] aggregates them into a file-set integrity
 //! report.
 
+pub mod bits;
 pub mod ese;
 pub mod search;
 pub mod srum;

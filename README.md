@@ -6,7 +6,7 @@
 
 A fully native Rust library for forensic parsing of Microsoft ESE (Extensible Storage Engine) databases (`.mdb`/`.edb`/`.dat` files). Built from scratch with **zero C dependencies**, it runs on Windows, Linux, and macOS — enabling forensic analysis workflows across platforms without relying on platform-specific bindings.
 
-Target Windows artifacts: **SRUM** (System Resource Usage Monitor), **UAL** (User Access Logging), **WebCache** (Internet Explorer and legacy Edge) and **Windows Search**.
+Target Windows artifacts: **SRUM** (System Resource Usage Monitor), **UAL** (User Access Logging), **WebCache** (Internet Explorer and legacy Edge), **Windows Search** and **BITS** jobs.
 
 Implements [`forensic-rs`](https://github.com/ForensicRS/forensic-rs)'s `ForensicDb`/`ForensicTable`/`ForensicRows` traits and `FormatFactory` (see [Framework Integration](#framework-integration) below), so any tool built on the framework can read an ESE database without knowing this crate exists — the same analyzer runs unmodified against a live file, an in-memory buffer, or a mounted evidence item.
 
@@ -26,6 +26,19 @@ The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed ag
 * No record carries a cookie's value or the credentials in cached HTTP headers: those are `<not shown>`, and `esedb export` shows them.
 * A container name or folder longer than 1024 characters is cut, and the record says so (`webcache.container_cut`).
 * Other tables (HSTS, AppCache, blobs, dependencies) are not parsed: `esedb export` reads them.
+
+### BITS
+
+`windows.bits` reads `ProgramData/Microsoft/Network/Downloader/qmgr.db`: one record per transfer (URL, destination, bytes, the job's name, owner, state, times, error and notify command), one per job with no file and one per file no job names. `bits.record_state` is `current`, `deleted` (a flagged row, or a delete in the logs: a completed or cancelled job) or `log_only` (the logs show it, the database does not have it, and no delete of it is confirmed; the errors say how many deletes could not be).
+
+* **The database lags behind the service.** A job's settings are on disk from when the service saved them. In the sample, a job that was never started had lost its description, notify command and headers, and failing jobs were saved as `queued`.
+* **Keep the logs.** Jobs are often only in them.
+* A deleted record does not say whether the job was completed or cancelled unless its saved state does.
+* Custom HTTP headers are DPAPI-encrypted: given as bytes (`bits.custom_headers_encrypted`), not decrypted.
+* Earlier progress of a transfer is not repeated as a record; `esedb history` shows it.
+* Taken from one job at most 4096 files and 16 KiB of encrypted data, and from the logs at most 256 KiB as one blob: a record or an error says when something was cut.
+* The blob layout is undocumented: it was taken from a Windows 11 sample and checked against what the service listed. A blob of another layout is given as bytes (`bits.blob`).
+* `qmgr0.dat`/`qmgr1.dat`, of Windows before 10 1809, are not ESE and are not read.
 
 ### Windows Search
 
