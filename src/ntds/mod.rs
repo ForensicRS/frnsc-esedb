@@ -112,6 +112,15 @@ pub(crate) fn metadata(bytes: &[u8]) -> impl Iterator<Item = Changed> + '_ {
         })
 }
 
+/// Whether the metadata is of the version read and holds the entries it counts.
+pub(crate) fn metadata_whole(bytes: &[u8]) -> bool {
+    u32_at(bytes, 0) == Some(1)
+        && u32_at(bytes, 8).is_some_and(|count| {
+            let held = bytes.len().saturating_sub(METADATA_HEADER) / METADATA_ENTRY;
+            usize::try_from(count).is_ok_and(|count| count <= held)
+        })
+}
+
 /// `link_metadata`: when the link was made and last changed, its version, and where.
 pub(crate) struct LinkChange {
     pub created: u64,

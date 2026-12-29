@@ -43,12 +43,55 @@ pub const ATTRIBUTES: &[(&str, u32, char, ColumnType)] = &[
     ("pekList", 590689, 'k', ColumnType::LongBinary),
     ("replPropertyMetaData", 589827, 'k', ColumnType::LongBinary),
     ("isDeleted", 131120, 'i', ColumnType::Long),
+    ("lastKnownParent", 590605, 'b', ColumnType::Long),
     ("member", 31, 'b', ColumnType::Long),
     ("invocationId", 131187, 'k', ColumnType::LongBinary),
     ("trustPartner", 589957, 'm', ColumnType::LongText),
     ("trustDirection", 589956, 'j', ColumnType::Long),
     ("gPCFileSysPath", 590718, 'm', ColumnType::LongText),
     ("displayName", 131085, 'm', ColumnType::LongText),
+    ("userPrincipalName", 590480, 'm', ColumnType::LongText),
+    ("description", 13, 'm', ColumnType::LongText),
+    ("lastLogonTimestamp", 591520, 'q', ColumnType::Currency),
+    ("badPasswordTime", 589873, 'q', ColumnType::Currency),
+    ("badPwdCount", 589836, 'j', ColumnType::Long),
+    ("logonCount", 589993, 'j', ColumnType::Long),
+    ("primaryGroupID", 589922, 'j', ColumnType::Long),
+    ("sIDHistory", 590433, 'r', ColumnType::LongBinary),
+    ("scriptPath", 589886, 'm', ColumnType::LongText),
+    (
+        "msDS-AllowedToDelegateTo",
+        591611,
+        'm',
+        ColumnType::LongText,
+    ),
+    (
+        "msDS-AllowedToActOnBehalfOfOtherIdentity",
+        592006,
+        'p',
+        ColumnType::Long,
+    ),
+    ("nTSecurityDescriptor", 131353, 'p', ColumnType::Long),
+    ("dNSHostName", 590443, 'm', ColumnType::LongText),
+    ("operatingSystem", 590187, 'm', ColumnType::LongText),
+    ("operatingSystemVersion", 590188, 'm', ColumnType::LongText),
+    ("trustType", 589960, 'j', ColumnType::Long),
+    ("trustAttributes", 590294, 'j', ColumnType::Long),
+    ("versionNumber", 589965, 'j', ColumnType::Long),
+    ("msFVE-RecoveryGuid", 591788, 'k', ColumnType::LongBinary),
+    ("msFVE-VolumeGuid", 591822, 'k', ColumnType::LongBinary),
+    ("msFVE-KeyPackage", 591823, 'k', ColumnType::LongBinary),
+    ("dBCSPwd", 589879, 'k', ColumnType::LongBinary),
+    ("ntPwdHistory", 589918, 'k', ColumnType::LongBinary),
+    ("lmPwdHistory", 589984, 'k', ColumnType::LongBinary),
+    (
+        "supplementalCredentials",
+        589949,
+        'k',
+        ColumnType::LongBinary,
+    ),
+    ("trustAuthIncoming", 589953, 'k', ColumnType::LongBinary),
+    ("trustAuthOutgoing", 589959, 'k', ColumnType::LongBinary),
     // Added to the schema after the forest was made: its column has the msDS-IntId.
     (
         "msFVE-RecoveryPassword",
@@ -311,6 +354,11 @@ pub fn objects() -> Vec<Object> {
     ]
 }
 
+/// [`link`], marked inactive at `at` as when one end of it is deleted.
+pub fn inactive_link(group: i32, member: i32, at: u64) -> Record {
+    link(group, member, 0).tagged(258, at.to_le_bytes())
+}
+
 /// A link of `group` to `member`, removed at `removed` when that is not zero.
 pub fn link(group: i32, member: i32, removed: u64) -> Record {
     let mut meta = Vec::new();
@@ -371,6 +419,7 @@ pub fn link_table(links: Vec<Record>) -> TableBuilder {
             (3, ColumnType::Long, "link_base"),
             (256, ColumnType::LongBinary, "link_metadata"),
             (257, ColumnType::Currency, "link_deltime"),
+            (258, ColumnType::Currency, "link_deactivetime"),
         ],
     )
     .with_rows(links)

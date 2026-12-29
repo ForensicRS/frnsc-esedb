@@ -33,8 +33,8 @@ fn rows() -> Vec<Object> {
 }
 
 /// The database's bytes, dirty, its pages at dbtime 5, signed for the log.
-fn bytes(log_signature: [u8; 28], rows: &[Object]) -> Vec<u8> {
-    let mut bytes = database(rows, vec![link(11, 10, 0), link(11, 5, 0)])
+fn bytes(log_signature: [u8; 28], rows: &[Object], second: i32) -> Vec<u8> {
+    let mut bytes = database(rows, vec![link(11, 10, 0), link(11, second, 0)])
         .build()
         .unwrap();
     let pages: Vec<u32> = {
@@ -65,6 +65,11 @@ fn delete_link(line: u16) -> Vec<u8> {
 }
 
 fn run(test: &str, records: &[Vec<u8>]) -> (Vec<ForensicData>, Vec<String>) {
+    run_with(test, records, 5)
+}
+
+/// [`run`], the group's second member being `second`.
+fn run_with(test: &str, records: &[Vec<u8>], second: i32) -> (Vec<ForensicData>, Vec<String>) {
     let mut log = crate::fixtures::logs::LogBuilder::new(1, 8);
     log.attach(DBID, SIGNATURE)
         .attached_from("C:\\Windows\\NTDS\\ntds.dit");
@@ -78,7 +83,7 @@ fn run(test: &str, records: &[Vec<u8>]) -> (Vec<ForensicData>, Vec<String>) {
     let signature = EseLogSet::discover(&dir).unwrap()[0].log_signature;
     let _ = std::fs::remove_dir_all(&dir);
     let fs = InMemoryVirtualFileSystem::new()
-        .with_file(format!("{DIR}/ntds.dit"), bytes(signature, &rows()))
+        .with_file(format!("{DIR}/ntds.dit"), bytes(signature, &rows(), second))
         .with_file(format!("{DIR}/edb00001.log"), log);
     let sources = TriageSources::builder()
         .vfs(std::sync::Arc::new(fs))
@@ -114,11 +119,19 @@ fn removed(found: &[ForensicData]) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// The errors other than the schema rows these few leave out.
+fn unexpected(errors: &[String]) -> Vec<&String> {
+    errors
+        .iter()
+        .filter(|e| !e.contains("no schema row for"))
+        .collect()
+}
+
 #[test]
 fn a_deleted_link_is_a_removed_membership() {
     let (found, errors) = run("link", &[begin(), delete_link(0), commit()]);
     assert_eq!(removed(&found), [("membership", "ana")]);
-    assert!(errors.is_empty(), "{errors:?}");
+    assert!(unexpected(&errors).is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -128,7 +141,18 @@ fn a_deleted_row_is_still_an_account_and_names_its_links() {
     let delete = versioned(32, line, 5, 3);
     let (found, errors) = run("row", &[begin(), delete, delete_link(0), commit()]);
     assert_eq!(removed(&found), [("user", "ana"), ("membership", "ana")]);
-    assert!(errors.is_empty(), "{errors:?}");
+    assert!(unexpected(&errors).is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_removed_link_that_is_also_current_says_so() {
+    let (found, _) = run_with("again", &[begin(), delete_link(0), commit()], 10);
+    let marked: Vec<bool> = found
+        .iter()
+        .filter(|d| d.field("ese.log.deleted").is_some())
+        .map(|d| d.field("ntds.still_present").is_some())
+        .collect();
+    assert_eq!(marked, [true]);
 }
 
 #[test]

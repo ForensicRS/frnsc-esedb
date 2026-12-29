@@ -51,7 +51,9 @@ The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed ag
 * A membership says when it was added and, where the forest keeps removed links, removed. A user's primary group is not a link: see `ntds.primary_group_id`.
 * `last_logon_time` is this controller's own; `last_logon_replicated_time` is shared between controllers and can be two weeks old.
 * `@timestamp` is when an object was created or deleted, or a member added or removed; `ntds.timestamp_from` says which.
-* Rows a committed delete in the logs removed are records too (`ese.log.deleted`).
+* A link the database marks inactive (`ntds.member_deactivated_time`), as happens when one end is deleted with the Recycle Bin on, is not a current membership. Not seen in a sample.
+* Rows a committed delete in the logs removed are records too (`ese.log.deleted`); `ntds.still_present` marks one the database has again or still.
+* Names the schema has no row for, or numbers in two ways, are reported: what needs them is missing from the records.
 * Tried on one domain controller, where account values and member links matched a second ESE reader. It has no trust, BitLocker entry or removed member: those are tested on invented data only.
 * The names and places of all objects are held in memory, at most 512 MiB; past it some names are partial and an error says so.
 

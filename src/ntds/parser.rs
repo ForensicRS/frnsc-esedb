@@ -10,7 +10,7 @@ use forensic_rs::{dictionary, prelude::*};
 
 use super::{
     ATTRIBUTE_ID, DATA, GOVERNS_ID, INT_ID, LDAP_NAME, LINK_ID, LINKS, account_flags,
-    column_number, filetime, guid, link_metadata, metadata, sid,
+    column_number, filetime, guid, link_metadata, metadata, metadata_whole, sid,
 };
 use crate::ese::column::OwnedColumnValue;
 use crate::ese::db::{EseDb, Row};
@@ -36,6 +36,10 @@ const MAX_DEPTH: usize = 128;
 const MAX_DN: usize = 4096;
 /// The most characters one name is kept to.
 const MAX_NAME: usize = 1024;
+/// The number of the root of the tree, which no name is taken from.
+const ROOT_DNT: i64 = 2;
+/// The most removed objects and links looked for among the current ones.
+const MAX_REMOVED: usize = 1 << 20;
 
 /// The attributes read, by their LDAP name.
 const ATTRIBUTES: &[&str] = &[
@@ -91,6 +95,18 @@ const ATTRIBUTES: &[&str] = &[
     "trustAuthIncoming",
     "trustAuthOutgoing",
     "pekList",
+];
+
+/// The classes told apart, by their LDAP name.
+const CLASSES: &[&str] = &[
+    "computer",
+    "user",
+    "group",
+    "domainDNS",
+    "trustedDomain",
+    "groupPolicyContainer",
+    "msFVE-RecoveryInformation",
+    "nTDSDSA",
 ];
 
 /// The most classes of the schema that are named: a large forest has a few thousand.
@@ -166,6 +182,10 @@ struct Schema {
     classes: HashMap<i64, String>,
     /// The `link_base` of the links from a group to its members.
     member_base: Option<i64>,
+    /// Names looked for that no schema row has.
+    missing: Vec<&'static str>,
+    /// Names looked for that two schema rows number differently.
+    conflicting: Vec<&'static str>,
 }
 
 /// A column's values, one or several.
@@ -177,11 +197,13 @@ fn values(value: &OwnedColumnValue) -> Vec<&OwnedColumnValue> {
     }
 }
 
-fn cut(mut text: String) -> String {
+pub(super) fn cut(mut text: String) -> String {
     text.truncate(text.trim_end_matches('\0').len());
     if let Some((end, _)) = text.char_indices().nth(MAX_NAME) {
         text.truncate(end);
     }
+    // What is kept is what is counted.
+    text.shrink_to_fit();
     text
 }
 
@@ -201,6 +223,8 @@ impl Schema {
         let mut schema = Schema::default();
         let name_column = present.get(&LDAP_NAME);
         let mut member_link = None;
+        // The number each name looked for has, as the first row with it says.
+        let mut said: HashMap<&'static str, u32> = HashMap::new();
         let mut rows = handle.iter_rows();
         for row in rows.by_ref() {
             let Some(name) = name_column.and_then(|c| row.get_str(c)) else {
@@ -213,6 +237,17 @@ impl Schema {
                     .and_then(|c| row.get_i64(c))
                     .map(|n| n as u32)
             };
+            let wanted = ATTRIBUTES.iter().chain(CLASSES).find(|w| **w == name);
+            if let (Some(&wanted), Some(own)) =
+                (wanted, number(GOVERNS_ID).or(number(ATTRIBUTE_ID)))
+            {
+                if *said.entry(wanted).or_insert(own) != own {
+                    if !schema.conflicting.contains(&wanted) {
+                        schema.conflicting.push(wanted);
+                    }
+                    continue;
+                }
+            }
             if let Some(governs) = number(GOVERNS_ID) {
                 if schema.classes.len() < MAX_CLASSES {
                     schema
@@ -245,6 +280,8 @@ impl Schema {
             }
         }
         schema.member_base = member_link.map(|id| id / 2);
+        let names = ATTRIBUTES.iter().chain(CLASSES);
+        schema.missing = names.filter(|n| !said.contains_key(**n)).copied().collect();
         Ok((schema, rows.incomplete_scan()))
     }
 
@@ -334,6 +371,23 @@ struct Tree {
     full: bool,
 }
 
+/// A name as a part of a distinguished name (RFC 4514), its newline as ESE shows a deleted one.
+fn escaped(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let last = name.chars().count().saturating_sub(1);
+    for (i, c) in name.chars().enumerate() {
+        match c {
+            '\n' => out.push_str("\\0A"),
+            '\r' => out.push_str("\\0D"),
+            '\\' | ',' | '+' | '"' | '<' | '>' | ';' => out.extend(['\\', c]),
+            '#' if i == 0 => out.push_str("\\#"),
+            ' ' if i == 0 || i == last => out.push_str("\\ "),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// A distinguished name, and whether part of it is missing.
 struct Dn {
     text: String,
@@ -364,7 +418,12 @@ impl Tree {
                 .bytes(&row, "invocationId")
                 .and_then(|b| <[u8; 16]>::try_from(b).ok());
             if let Some(invocation) = invocation.filter(|_| settings.len() < 1 << 16) {
-                settings.push((invocation, row.get_i64("PDNT_col").unwrap_or_default()));
+                // A deleted settings object is no longer under its server.
+                let server = match schema.deleted(&row) {
+                    true => schema.number(&row, "lastKnownParent"),
+                    false => row.get_i64("PDNT_col"),
+                };
+                settings.push((invocation, server.unwrap_or_default()));
             }
             tree.add(&row, schema);
         }
@@ -412,18 +471,15 @@ impl Tree {
             Some((node.name.as_str(), node.rdn, node.parent))
         });
         partial |= next.is_none();
+        let mut current = dnt;
         seen.insert(dnt);
         while let Some((name, rdn, parent)) = next {
-            if name == "$ROOT_OBJECT$" {
+            if current == ROOT_DNT {
                 break;
             }
-            let escaped = name
-                .replace('\\', "\\\\")
-                .replace(',', "\\,")
-                .replace('\n', "\\0A");
             let part = match rdn_prefix(rdn) {
-                Some(prefix) => format!("{prefix}={escaped}"),
-                None => format!("ATT{rdn}={escaped}"),
+                Some(prefix) => format!("{prefix}={}", escaped(name)),
+                None => format!("ATT{rdn}={}", escaped(name)),
             };
             length += part.len() + 1;
             if parts.len() >= MAX_DEPTH || length > MAX_DN {
@@ -435,12 +491,13 @@ impl Tree {
                 partial = true;
                 break;
             }
+            current = parent;
             next = self
                 .nodes
                 .get(&parent)
                 .map(|n| (n.name.as_str(), n.rdn, n.parent));
             // The tree's top is the root object; anything else that ends it is missing.
-            partial |= next.is_none();
+            partial |= next.is_none() && parent != ROOT_DNT;
         }
         Dn {
             text: parts.join(","),
@@ -609,8 +666,15 @@ impl Context<'_> {
             "trust" => trust(&mut data, row, schema),
             "group_policy" => policy(&mut data, row, schema),
             "bitlocker" => {
-                let computer = tree.dn(None, parent);
-                data.set("ntds.bitlocker.computer", computer.text);
+                // A deleted entry has been moved: its parent is then not its computer.
+                let computer = match schema.deleted(row) {
+                    true => schema.number(row, "lastKnownParent"),
+                    false => Some(parent),
+                };
+                if let Some(computer) = computer {
+                    let fields = ("ntds.bitlocker.computer", "ntds.bitlocker.computer_partial");
+                    name_of(&mut data, fields, tree.dn(None, computer));
+                }
                 recovery(&mut data, row, schema);
             }
             _ => {}
@@ -618,7 +682,8 @@ impl Context<'_> {
         if schema.deleted(row) {
             data.set("ntds.deleted", true);
             if let Some(last) = schema.number(row, "lastKnownParent") {
-                data.set("ntds.last_known_parent", tree.dn(None, last).text);
+                let fields = ("ntds.last_known_parent", "ntds.last_known_parent_partial");
+                name_of(&mut data, fields, tree.dn(None, last));
             }
             timestamp(&mut data, deleted.map(|t| (t, "deleted")));
         } else {
@@ -644,7 +709,11 @@ impl Context<'_> {
         tree: &Tree,
     ) -> Option<u64> {
         let mut deleted = None;
-        for change in metadata(schema.bytes(row, "replPropertyMetaData")?) {
+        let bytes = schema.bytes(row, "replPropertyMetaData")?;
+        if !metadata_whole(bytes) {
+            data.set("ntds.replication_metadata_incomplete", true);
+        }
+        for change in metadata(bytes) {
             let known = HISTORY
                 .iter()
                 .find(|(a, _)| schema.numbers.get(a) == Some(&change.attribute));
@@ -679,30 +748,23 @@ impl Context<'_> {
         let ends = [
             (
                 "link_DNT",
-                [
-                    "ntds.group.dn",
-                    "ntds.group.sid",
-                    "ntds.group.sam_account_name",
-                ],
+                "ntds.group.dnt",
+                ("ntds.group.dn", "ntds.group.dn_partial"),
+                ["ntds.group.sid", "ntds.group.sam_account_name"],
             ),
             (
                 "backlink_DNT",
-                [
-                    "ntds.member.dn",
-                    "ntds.member.sid",
-                    "ntds.member.sam_account_name",
-                ],
+                "ntds.member.dnt",
+                ("ntds.member.dn", "ntds.member.dn_partial"),
+                ["ntds.member.sid", "ntds.member.sam_account_name"],
             ),
         ];
-        for (column, [dn_field, sid_field, account_field]) in ends {
+        for (column, dnt_field, dn_fields, [sid_field, account_field]) in ends {
             let Some(dnt) = row.get_i64(column) else {
                 continue;
             };
-            let dn = tree.dn(None, dnt);
-            data.set(dn_field, dn.text);
-            if dn.partial {
-                data.set("ntds.dn_partial", true);
-            }
+            data.set(dnt_field, dnt);
+            name_of(&mut data, dn_fields, tree.dn(None, dnt));
             let node = tree.nodes.get(&dnt);
             if let Some(sid) = node.and_then(|n| n.sid.clone()) {
                 data.set(sid_field, sid);
@@ -713,6 +775,9 @@ impl Context<'_> {
         }
         let change = row.get_bytes("link_metadata").and_then(link_metadata);
         let added = change.as_ref().and_then(|c| filetime(c.created));
+        if change.is_none() && row.get_bytes("link_metadata").is_some() {
+            data.set("ntds.replication_metadata_incomplete", true);
+        }
         if let Some(change) = &change {
             data.set("ntds.version", i64::from(change.version));
             data.set("ntds.controller", tree.controller(&change.controller));
@@ -723,18 +788,37 @@ impl Context<'_> {
         if let Some(time) = added {
             date(&mut data, "ntds.member_added_time", time);
         }
-        let gone = row
-            .get_i64("link_deltime")
-            .and_then(|t| filetime(u64::try_from(t).ok()?));
-        if let Some(time) = gone {
+        let time = |column| {
+            row.get_i64(column)
+                .and_then(|t| filetime(u64::try_from(t).ok()?))
+        };
+        let removed = time("link_deltime");
+        if let Some(time) = removed {
             date(&mut data, "ntds.member_removed_time", time);
+        }
+        // Set on a link of an object that was deleted and can be restored.
+        let inactive = time("link_deactivetime");
+        if let Some(time) = inactive {
+            date(&mut data, "ntds.member_deactivated_time", time);
         }
         timestamp(
             &mut data,
-            gone.map(|t| (t, "removed"))
+            removed
+                .map(|t| (t, "removed"))
+                .or_else(|| inactive.map(|t| (t, "deactivated")))
                 .or_else(|| added.map(|t| (t, "added"))),
         );
         data
+    }
+}
+
+/// A name read for another record, and whether it is whole.
+fn name_of(data: &mut ForensicData, fields: (&'static str, &'static str), dn: Dn) {
+    if !dn.text.is_empty() {
+        data.set(fields.0, dn.text);
+    }
+    if dn.partial {
+        data.set(fields.1, true);
     }
 }
 
@@ -851,6 +935,20 @@ fn database_records(
         let said = context.error("no directory schema was found: nothing can be named");
         return out.emit(Err(said)).is_stop();
     }
+    for (names, what) in [
+        (&schema.missing, "no schema row for"),
+        (&schema.conflicting, "schema rows disagree about"),
+    ] {
+        if !names.is_empty() {
+            let said = context.error(&format!(
+                "{what} {}: records and fields that need them may be missing",
+                names.join(", ")
+            ));
+            if out.emit(Err(said)).is_stop() {
+                return true;
+            }
+        }
+    }
     if tree.full {
         let said = context.error("too many objects to name: some distinguished names are partial");
         if out.emit(Err(said)).is_stop() {
@@ -930,6 +1028,11 @@ fn database_records(
     }
 }
 
+/// The group and member of a link row.
+fn ends(row: &Row) -> Option<(i64, i64)> {
+    Some((row.get_i64("link_DNT")?, row.get_i64("backlink_DNT")?))
+}
+
 /// Emits what a committed delete in the logs removed. `true` once the run wants no more.
 #[allow(clippy::too_many_arguments)]
 fn deleted(
@@ -944,6 +1047,9 @@ fn deleted(
 ) -> bool {
     let (mut without, mut unread, mut held) = (0u64, 0u64, 0u64);
     // First the removed objects are named: links and other objects may point at them.
+    let mut gone_objects: HashSet<i64> = HashSet::new();
+    let mut gone_links: HashSet<(i64, i64)> = HashSet::new();
+    let mut here: HashSet<i64> = HashSet::new();
     logs.changes(db, &mut |entry| {
         if !of_table(&entry, DATA) && !of_table(&entry, LINKS) {
             return;
@@ -951,7 +1057,18 @@ fn deleted(
         match entry.before.as_ref().and_then(|v| v.row.as_ref()) {
             Some(row) if logs.is_record(&entry) => {
                 if of_table(&entry, DATA) {
+                    if let Some(dnt) = row.get_i64("DNT_col") {
+                        // Known before it was added for a removed row: a current object.
+                        if tree.nodes.contains_key(&dnt) && !gone_objects.contains(&dnt) {
+                            here.insert(dnt);
+                        }
+                        if gone_objects.len() < MAX_REMOVED {
+                            gone_objects.insert(dnt);
+                        }
+                    }
                     tree.add(row, schema);
+                } else if let Some(ends) = ends(row).filter(|_| gone_links.len() < MAX_REMOVED) {
+                    gone_links.insert(ends);
                 }
             }
             Some(_) => held += 1,
@@ -959,6 +1076,19 @@ fn deleted(
             None => without += 1,
         }
     });
+
+    let mut linked: HashSet<(i64, i64)> = HashSet::new();
+    if !gone_links.is_empty() {
+        // What kept this scan from being whole was said by the first one.
+        if let Ok(handle) = db.table(LINKS) {
+            let current = handle.iter_rows().filter(|row| member(row));
+            linked.extend(
+                current
+                    .filter_map(|row| ends(&row))
+                    .filter(|e| gone_links.contains(e)),
+            );
+        }
+    }
 
     let mut stopped = false;
     logs.changes(db, &mut |entry| {
@@ -982,6 +1112,13 @@ fn deleted(
         } else {
             return;
         };
+        let still = match data_row {
+            true => row.get_i64("DNT_col").is_some_and(|d| here.contains(&d)),
+            false => ends(row).is_some_and(|e| linked.contains(&e)),
+        };
+        if still {
+            data.set("ntds.still_present", true);
+        }
         mark_record(&mut data, &entry, version);
         stopped = out.emit(Ok(data)).is_stop();
     });

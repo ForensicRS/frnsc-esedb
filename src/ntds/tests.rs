@@ -4,7 +4,7 @@ use forensic_rs::{dictionary, prelude::*};
 use super::*;
 use crate::fixtures::EseDbBuilder;
 use crate::fixtures::ntds::{
-    CHANGED, CREATED, Object, REMOVED, Value, database, link, objects, schema,
+    CHANGED, CREATED, Object, REMOVED, Value, database, inactive_link, link, objects, schema,
 };
 
 fn parse(builder: EseDbBuilder) -> (Vec<ForensicData>, Vec<String>) {
@@ -197,6 +197,126 @@ fn hostile_trees_and_metadata_end() {
     let (found, _) = parse(database(&rows, vec![link(999, 998, 0)]));
     let user = of(&found, "user")[0];
     assert_eq!(user.field("ntds.dn_partial"), Some(&Field::Bool(true)));
+}
+
+/// The fixture's rows with `change` made to them.
+fn changed(change: impl FnOnce(&mut Vec<Object>)) -> Vec<Object> {
+    let mut rows = schema();
+    rows.extend(objects());
+    change(&mut rows);
+    rows
+}
+
+#[test]
+fn an_inactive_link_is_not_a_current_membership() {
+    let (found, _) = parse(database(
+        &changed(|_| {}),
+        vec![inactive_link(11, 10, REMOVED)],
+    ));
+    let link = of(&found, "membership")[0];
+    assert_eq!(seconds(link, "ntds.member_deactivated_time"), Some(REMOVED));
+    assert_eq!(text(link, "ntds.timestamp_from"), "deactivated");
+}
+
+#[test]
+fn a_deleted_recovery_entry_names_the_computer_it_was_under() {
+    let (found, _) = parse(database(
+        &changed(|rows| {
+            let entry = rows.iter_mut().find(|o| o.dnt == 13).unwrap();
+            entry.parent = 5;
+            *entry = entry
+                .clone()
+                .with("isDeleted", Value::Int(1))
+                .with("lastKnownParent", Value::Int(12));
+        }),
+        vec![link(11, 10, 0)],
+    ));
+    let entry = of(&found, "bitlocker")[0];
+    assert_eq!(
+        text(entry, "ntds.bitlocker.computer"),
+        "CN=PC1,DC=corp,DC=test"
+    );
+}
+
+#[test]
+fn a_schema_row_that_is_missing_is_said() {
+    let (_, errors) = parse(database(
+        &changed(|rows| rows.retain(|o| !o.named("user") && !o.named("isDeleted"))),
+        vec![link(11, 10, 0)],
+    ));
+    let said = errors.join("\n");
+    assert!(
+        said.contains("user") && said.contains("isDeleted"),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_end_of_a_link_that_is_not_there_keeps_its_number() {
+    let (found, _) = parse(database(&changed(|_| {}), vec![link(11, 9999, 0)]));
+    let link = of(&found, "membership")[0];
+    assert_eq!(link.field("ntds.member.dnt"), Some(&Field::I64(9999)));
+    assert_eq!(link.field("ntds.member.dn"), None);
+    assert_eq!(
+        link.field("ntds.member.dn_partial"),
+        Some(&Field::Bool(true))
+    );
+    assert_eq!(link.field("ntds.group.dn_partial"), None);
+}
+
+#[test]
+fn a_name_cannot_end_a_distinguished_name() {
+    let (found, _) = parse(database(
+        &changed(|rows| {
+            let users = rows.iter_mut().find(|o| o.dnt == 5).unwrap();
+            users.values[0].1 = Value::Text("$ROOT_OBJECT$".into());
+        }),
+        vec![link(11, 10, 0)],
+    ));
+    assert_eq!(
+        text(of(&found, "user")[0], "ntds.dn"),
+        "CN=Ana,CN=$ROOT_OBJECT$,DC=corp,DC=test"
+    );
+}
+
+#[test]
+fn a_distinguished_name_escapes_what_would_change_it() {
+    let (found, _) = parse(database(
+        &changed(|rows| {
+            let ana = rows.iter_mut().find(|o| o.dnt == 10).unwrap();
+            ana.values[0].1 = Value::Text("#a,DC=x+b\"<c>;".into());
+        }),
+        vec![link(11, 10, 0)],
+    ));
+    assert_eq!(
+        text(of(&found, "user")[0], "ntds.dn"),
+        "CN=\\#a\\,DC=x\\+b\\\"\\<c\\>\\;,CN=Users,DC=corp,DC=test"
+    );
+}
+
+#[test]
+fn replication_metadata_that_is_not_whole_is_marked() {
+    let (found, _) = parse(database(
+        &changed(|rows| {
+            let ana = rows.iter_mut().find(|o| o.dnt == 10).unwrap();
+            ana.values.retain(|v| v.0 != "replPropertyMetaData");
+            *ana = ana
+                .clone()
+                .with("replPropertyMetaData", Value::Bytes(vec![0xFF; 70]));
+        }),
+        vec![link(11, 10, 0)],
+    ));
+    let ana = of(&found, "user")[0];
+    assert_eq!(
+        ana.field("ntds.replication_metadata_incomplete"),
+        Some(&Field::Bool(true))
+    );
+}
+
+#[test]
+fn a_cut_name_keeps_no_more_than_it_counts() {
+    let text = super::parser::cut("a".repeat(1 << 20));
+    assert!(text.capacity() <= 4 * 1024, "{}", text.capacity());
 }
 
 #[test]
