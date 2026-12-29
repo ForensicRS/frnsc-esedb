@@ -40,6 +40,7 @@ pub mod search;
 pub mod shapes;
 pub mod srum;
 pub mod ual;
+pub mod update_history;
 pub mod webcache;
 
 use std::collections::BTreeMap;

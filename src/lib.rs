@@ -24,6 +24,7 @@ pub mod ntds;
 pub mod search;
 pub mod srum;
 pub mod ual;
+pub mod update_history;
 pub mod webcache;
 
 /// Synthetic ESE databases built from the on-disk layout, for tests and readiness checks.

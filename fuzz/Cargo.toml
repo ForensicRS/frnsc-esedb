@@ -47,6 +47,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ese_update_history"
+path = "fuzz_targets/ese_update_history.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ese_ntds"
 path = "fuzz_targets/ese_ntds.rs"
 test = false

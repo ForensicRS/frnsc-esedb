@@ -38,6 +38,8 @@ fn parser_for(db: &EseDb) -> Option<&'static str> {
         Some(crate::bits::PARSER_ID)
     } else if has(crate::ntds::DATA) && has(crate::ntds::LINKS) {
         Some(crate::ntds::PARSER_ID)
+    } else if has(crate::update_history::HISTORY) {
+        Some(crate::update_history::PARSER_ID)
     } else {
         None
     }
@@ -67,6 +69,9 @@ fn reads(parser: &str, table: &str) -> bool {
         return [crate::ntds::DATA, crate::ntds::LINKS]
             .iter()
             .any(|t| t.eq_ignore_ascii_case(table));
+    }
+    if parser == crate::update_history::PARSER_ID {
+        return table.eq_ignore_ascii_case(crate::update_history::HISTORY);
     }
     let srum = [
         crate::srum::ID_MAP_TABLE,
@@ -116,6 +121,12 @@ pub fn default_key(db: &EseDb, table: &str) -> &'static [&'static str] {
     if parser_for(db) == Some(crate::ntds::PARSER_ID) {
         return match table.eq_ignore_ascii_case(crate::ntds::DATA) {
             true => &["DNT_col"],
+            false => &[],
+        };
+    }
+    if parser_for(db) == Some(crate::update_history::PARSER_ID) {
+        return match table.eq_ignore_ascii_case(crate::update_history::HISTORY) {
+            true => &["IdEvent"],
             false => &[],
         };
     }
@@ -208,6 +219,14 @@ mod tst {
         assert_eq!(found.parser, "windows.ntds");
         assert_eq!(found.unparsed_tables, [""; 0]);
         assert_eq!(default_key(&db, "datatable"), ["DNT_col"]);
+    }
+
+    #[test]
+    fn an_update_database_is_covered() {
+        let db = EseDb::from_bytes(crate::fixtures::update_history::sample().unwrap()).unwrap();
+        let found = coverage(&db).unwrap();
+        assert_eq!(found.parser, "windows.update_history");
+        assert_eq!(default_key(&db, "tbHistory"), ["IdEvent"]);
     }
 
     #[test]

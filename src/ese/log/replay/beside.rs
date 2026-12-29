@@ -12,20 +12,40 @@ use crate::ese::lgpos::Lgpos;
 use crate::ese::log::EseLogSet;
 use crate::ese::log::set::unreadable_logs;
 
-/// The log set in the folder of the database at `path` whose logs are `db`'s, by signature and
-/// never by name. `None` when the folder holds none.
+/// The folder some databases keep their logs in, under their own: Windows Update's does.
+const LOG_FOLDER: &str = "Logs";
+
+/// The folders a database's logs can be in: its own, and [`LOG_FOLDER`] under it when there is
+/// one.
+fn log_folders(fs: &Arc<dyn FileSystem>, path: &FPath) -> Vec<FPathBuf> {
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let below = dir.join(LOG_FOLDER);
+    let mut folders = vec![dir.to_owned()];
+    if fs.metadata(below.as_path()).is_ok_and(|m| m.is_dir()) {
+        folders.push(below);
+    }
+    folders
+}
+
+/// The log set in the folder of the database at `path`, or in `Logs` under it, whose logs are
+/// `db`'s, by signature and never by name. `None` when neither holds one.
 pub fn logs_beside(
     db: &EseDb,
     fs: &Arc<dyn FileSystem>,
     path: &FPath,
 ) -> ForensicResult<Option<EseLogSet>> {
-    let Some(dir) = path.parent() else {
-        return Ok(None);
-    };
-    let sets = EseLogSet::discover_in(fs, dir.to_owned())?;
-    Ok(sets
-        .into_iter()
-        .find(|set| set.log_signature == db.header().log_signature.raw))
+    for dir in log_folders(fs, path) {
+        let sets = EseLogSet::discover_in(fs, dir)?;
+        let own = sets
+            .into_iter()
+            .find(|set| set.log_signature == db.header().log_signature.raw);
+        if own.is_some() {
+            return Ok(own);
+        }
+    }
+    Ok(None)
 }
 
 /// A database read with its logs, for the parsers: a dirty one for its rows and deletes, a
@@ -100,15 +120,14 @@ pub(crate) fn problems(
         Ok(None) => {
             said.extend(rows.unreplayed_logs(artifact, path.as_str()));
             // Only a database that needs its logs is missing anything here.
-            if let Some(dir) = path
-                .parent()
-                .filter(|_| rows.header().requires_log_replay())
-            {
-                said.extend(
-                    unreadable_logs(fs.as_ref(), dir)
-                        .ok()
-                        .and_then(|n| unread(&n)),
-                );
+            if rows.header().requires_log_replay() {
+                for dir in log_folders(fs, path) {
+                    said.extend(
+                        unreadable_logs(fs.as_ref(), dir.as_path())
+                            .ok()
+                            .and_then(|n| unread(&n)),
+                    );
+                }
             }
         }
         Err(e) => {

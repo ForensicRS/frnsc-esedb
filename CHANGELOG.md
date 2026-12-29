@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Windows Update history (`DataStore.edb`): the `windows.update_history` parser: one record per
+  update tried, with its title, id, result, error code, time and requester.
+- Logs kept in a `Logs` folder under the database's own are found, matched by signature as
+  before.
 - Active Directory (`ntds.dit`): the `windows.ntds` parser: users, computers, groups and their
   members, trusts, group policies, BitLocker recovery entries and deleted objects, with when key
   attributes last changed. Its output holds secrets: encrypted values as their bytes, recovery
