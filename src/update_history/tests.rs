@@ -3,6 +3,7 @@ use forensic_rs::{dictionary, prelude::*};
 
 use super::*;
 use crate::ese::column::ColumnType;
+use crate::ese::page::entries::table_value::TAGGED_MULTI_VALUE;
 use crate::fixtures::update_history::{DAY_UNIX, sample};
 use crate::fixtures::{EseDbBuilder, Record, TableBuilder};
 
@@ -82,4 +83,89 @@ fn a_database_without_the_history_table_says_so() {
     let (found, errors) = parse(EseDbBuilder::new().with_table(other).build().unwrap());
     assert!(found.is_empty());
     assert!(errors.iter().any(|e| e.contains("tbHistory")), "{errors:?}");
+}
+
+/// A history of one row, its columns as `columns` types them.
+fn one(columns: &[(u16, ColumnType, &str)], row: Record) -> Vec<u8> {
+    let mut table = TableBuilder::new("tbHistory", columns);
+    for &(id, kind, _) in columns {
+        if kind == ColumnType::LongText {
+            table = table.codepage(id, 1200);
+        }
+    }
+    EseDbBuilder::new()
+        .with_table(table.with_row(row))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_date_that_is_none_is_no_time_and_is_still_given() {
+    let columns = [
+        (1, ColumnType::Long, "IdEvent"),
+        (256, ColumnType::DateTime, "Date"),
+    ];
+    for stored in [0.0f64, f64::NAN] {
+        let row = Record::new().long(1, 1).tagged(256, stored.to_le_bytes());
+        let (found, _) = parse(one(&columns, row));
+        assert_eq!(found[0].field(dictionary::TIMESTAMP), None, "{stored}");
+        assert!(
+            found[0].field("update_history.column.Date").is_some(),
+            "{stored}"
+        );
+    }
+}
+
+#[test]
+fn a_column_of_another_type_or_name_is_not_dropped() {
+    let columns = [
+        (1, ColumnType::Long, "IdEvent"),
+        (256, ColumnType::LongBinary, "Title"),
+        (257, ColumnType::LongLong, "MappedResult"),
+        (258, ColumnType::Long, "Unheard"),
+        (259, ColumnType::Bit, "IsServiceIsAdditional"),
+    ];
+    let row = Record::new()
+        .long(1, 1)
+        .tagged(256, vec![0xAA, 0xBB])
+        .tagged(257, (1i64 << 32).to_le_bytes())
+        .tagged(258, 7i32.to_le_bytes())
+        .tagged(259, vec![0xFF]);
+    let (found, _) = parse(one(&columns, row));
+    let found = &found[0];
+    assert_eq!(text(found, "update_history.column.Title"), "aabb");
+    assert_eq!(found.field("update_history.error_code"), None);
+    assert_eq!(
+        found.field("update_history.column.MappedResult"),
+        Some(&Field::I64(1 << 32))
+    );
+    assert_eq!(
+        found.field("update_history.column.Unheard"),
+        Some(&Field::I64(7))
+    );
+    assert_eq!(
+        found.field("update_history.service_is_additional"),
+        Some(&Field::Bool(true))
+    );
+}
+
+#[test]
+fn a_text_that_was_cut_says_so() {
+    let (text, cut) = super::parser::cut("a".repeat(9000));
+    assert!(cut && text.len() == 8192);
+    assert!(!super::parser::cut("a\0".to_string()).1);
+}
+
+#[test]
+fn several_categories_are_each_given() {
+    let columns = [(256, ColumnType::LongText, "Categories")];
+    // Two values: where each starts, then their UTF-16 text.
+    let mut several = vec![4, 0, 6, 0];
+    several.extend([b'a', 0, b'b', 0]);
+    let row = Record::new().tagged_with_flags(256, TAGGED_MULTI_VALUE, several);
+    let (found, _) = parse(one(&columns, row));
+    assert_eq!(
+        found[0].field("update_history.categories"),
+        Some(&Field::Array(vec!["a".into(), "b".into()]))
+    );
 }

@@ -1,10 +1,12 @@
 //! [`ArtifactParserFactory`] over every `DataStore.edb`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use forensic_rs::{dictionary, prelude::*};
 
 use super::HISTORY;
+use crate::ese::column::OwnedColumnValue;
 use crate::ese::db::{EseDb, Row};
 use crate::ese::log::replay::{
     Logged, Options as Replaying, held_deletes, lost_deletes, mark_record,
@@ -21,6 +23,19 @@ const BUILTIN_GLOB: &str = "Windows/SoftwareDistribution/DataStore/DataStore.edb
 const ARTIFACT: &str = "UpdateHistory";
 /// The most characters one text is kept to.
 const MAX_TEXT: usize = 8192;
+/// The most current rows a removed one is looked for among.
+const MAX_ROWS: usize = 1 << 20;
+
+/// What makes two rows the same event: its number and its update.
+type Event = (Option<i64>, Option<Vec<u8>>);
+
+fn event(row: &Row) -> Event {
+    let update = row.get_bytes("UpdateId");
+    (
+        row.get_i64("IdEvent"),
+        update.map(|b| b[..b.len().min(64)].to_vec()),
+    )
+}
 
 const TEXTS: &[(&str, &str)] = &[
     ("Title", "update_history.title"),
@@ -71,13 +86,36 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn cut(mut text: String) -> String {
+/// The text as it is kept, and whether part of it was left out.
+pub(super) fn cut(mut text: String) -> (String, bool) {
     text.truncate(text.trim_end_matches('\0').len());
-    if let Some((end, _)) = text.char_indices().nth(MAX_TEXT) {
+    let end = text.char_indices().nth(MAX_TEXT).map(|(end, _)| end);
+    if let Some(end) = end {
         text.truncate(end);
     }
     text.shrink_to_fit();
-    text
+    (text, end.is_some())
+}
+
+/// The first bytes of a value as hex, and whether there were more.
+fn hex_cut(bytes: &[u8]) -> (String, bool) {
+    let kept = bytes.len().min(MAX_TEXT / 2);
+    (hex(&bytes[..kept]), kept < bytes.len())
+}
+
+/// A value no field of its own could be made from.
+fn stored(value: &OwnedColumnValue) -> Option<(Field, bool)> {
+    let text = |(text, cut): (String, bool)| (Field::Text(text.into()), cut);
+    Some(match value {
+        OwnedColumnValue::Nil => return None,
+        OwnedColumnValue::Bit(v) => (Field::Bool(*v), false),
+        OwnedColumnValue::DateTime(v) => text((format!("0x{:016x}", v.raw()), false)),
+        other => match (other.as_i64(), other.as_bytes()) {
+            (Some(number), _) => (Field::I64(number), false),
+            (None, Some(bytes)) => text(hex_cut(bytes)),
+            _ => text(cut(other.as_string().unwrap_or_else(|| other.to_string()))),
+        },
+    })
 }
 
 /// What every record of one database shares.
@@ -95,19 +133,32 @@ impl Context<'_> {
         data.set(dictionary::ARTIFACT_LOCATED_BY, self.found_by.as_str());
         data.set(dictionary::ARTIFACT_DEFINITION, DEFINITION);
         data.set(dictionary::EVENT_ACTION, "windows-update-history");
-        if let Some(time) = row.get("Date").and_then(|v| v.as_datetime()) {
-            data.set(dictionary::TIMESTAMP, time);
+        // The columns a field was made from; the rest are given as they are stored.
+        let mut used: HashSet<&str> = HashSet::new();
+        let mut shortened: Vec<&'static str> = Vec::new();
+        // A column of zero is no date, though it reads as the first day of OLE's calendar.
+        if let Some(OwnedColumnValue::DateTime(date)) = row.get("Date") {
+            if let Some(time) = date.ole().filter(|_| date.raw() != 0) {
+                data.set(dictionary::TIMESTAMP, time);
+                used.insert("Date");
+            }
         }
         for &(column, field) in TEXTS {
-            if let Some(value) = row.get_str(column).map(|t| cut(t.to_string())) {
+            if let Some(value) = row.get_str(column) {
+                let (value, was_cut) = cut(value.to_string());
                 if !value.is_empty() {
                     data.set(field, value);
                 }
+                if was_cut {
+                    shortened.push(field);
+                }
+                used.insert(column);
             }
         }
         for &(column, field) in NUMBERS {
             if let Some(value) = row.get_i64(column) {
                 data.set(field, value);
+                used.insert(column);
             }
         }
         // The two outcomes seen to agree with what Windows lists.
@@ -117,18 +168,34 @@ impl Context<'_> {
             _ => {}
         }
         for &(column, field) in CODES {
-            if let Some(code) = row.get_i64(column).filter(|&c| c != 0) {
-                data.set(field, format!("0x{:08x}", code as u32));
+            // A code is 32 bits, signed or not: a wider number is not one.
+            let code = row
+                .get_i64(column)
+                .filter(|c| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(c));
+            if let Some(code) = code {
+                if code != 0 {
+                    data.set(field, format!("0x{:08x}", code as u32));
+                }
+                used.insert(column);
             }
         }
         for &(column, field) in IDS {
-            if let Some(id) = row.get_guid(column) {
-                data.set(field, guid(&id).unwrap_or_default());
+            let id = if let Some(id) = row.get_guid(column) {
+                guid(&id).map(|id| (id, false))
             } else if let Some(text) = row.get_str(column) {
-                data.set(field, cut(text.to_string()));
-            } else if let Some(bytes) = row.get_bytes(column) {
-                let id = guid(bytes).unwrap_or_else(|| hex(&bytes[..bytes.len().min(64)]));
+                Some(cut(text.to_string()))
+            } else {
+                row.get_bytes(column).map(|bytes| match guid(bytes) {
+                    Some(id) => (id, false),
+                    None => hex_cut(bytes),
+                })
+            };
+            if let Some((id, was_cut)) = id {
                 data.set(field, id);
+                if was_cut {
+                    shortened.push(field);
+                }
+                used.insert(column);
             }
         }
         // The update's GUID, then its revision.
@@ -141,11 +208,56 @@ impl Context<'_> {
                     data.set("update_history.update_id", id);
                     data.set("update_history.revision", u64::from(revision));
                 }
-                None => data.set(
-                    "update_history.update_id_raw",
-                    hex(&bytes[..bytes.len().min(64)]),
-                ),
+                None => {
+                    let (raw, was_cut) = hex_cut(bytes);
+                    data.set("update_history.update_id_raw", raw);
+                    if was_cut {
+                        shortened.push("update_history.update_id_raw");
+                    }
+                }
             }
+            used.insert("UpdateId");
+        }
+        if let Some(OwnedColumnValue::Bit(value)) = row.get("IsServiceIsAdditional") {
+            data.set("update_history.service_is_additional", *value);
+            used.insert("IsServiceIsAdditional");
+        }
+        if let Some(OwnedColumnValue::MultiValue(many)) = row.get("Categories") {
+            let values: Vec<_> = many.values.iter().filter_map(|v| v.as_string()).collect();
+            if values.len() == many.values.len() {
+                let values = values.into_iter().map(|v| {
+                    let (value, was_cut) = cut(v);
+                    if was_cut {
+                        shortened.push("update_history.categories");
+                    }
+                    Text::from(value)
+                });
+                let values = values.collect();
+                data.insert(
+                    Text::Borrowed("update_history.categories"),
+                    Field::Array(values),
+                );
+                used.insert("Categories");
+            }
+        }
+        for (column, value) in row.iter() {
+            if used.contains(column) {
+                continue;
+            }
+            if let Some((value, was_cut)) = stored(value) {
+                let field = format!("update_history.column.{column}");
+                data.insert(Text::Owned(field), value);
+                if was_cut {
+                    shortened.push("update_history.column");
+                }
+            }
+        }
+        if !shortened.is_empty() {
+            let shortened = shortened.into_iter().map(Text::Borrowed).collect();
+            data.insert(
+                Text::Borrowed("update_history.truncated"),
+                Field::Array(shortened),
+            );
         }
         let unread: Vec<Text> = row.not_read().map(|c| Text::from(c.to_string())).collect();
         if !unread.is_empty() {
@@ -179,6 +291,7 @@ fn database_records(
         }
     }
     let logs = logs.as_ref().ok().and_then(Option::as_ref);
+    let mut current: HashSet<Event> = HashSet::new();
     match db.table(HISTORY) {
         Ok(handle) => {
             let mut rows = handle.iter_rows();
@@ -190,6 +303,9 @@ fn database_records(
                     true => Recovery::LogReplayed,
                     false => Recovery::Allocated,
                 };
+                if logs.is_some() && current.len() < MAX_ROWS {
+                    current.insert(event(&row));
+                }
                 let data = context.record(mint(recovery), &row);
                 if out.emit(Ok(data)).is_stop() {
                     return true;
@@ -235,6 +351,9 @@ fn database_records(
         {
             Some((version, row)) if logs.is_record(&entry) => {
                 let mut data = context.record(mint(Recovery::LogReplayed), row);
+                if current.contains(&event(row)) {
+                    data.set("update_history.still_present", true);
+                }
                 mark_record(&mut data, &entry, version);
                 stopped = out.emit(Ok(data)).is_stop();
             }

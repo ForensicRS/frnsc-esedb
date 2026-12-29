@@ -38,7 +38,15 @@ fn parser_for(db: &EseDb) -> Option<&'static str> {
         Some(crate::bits::PARSER_ID)
     } else if has(crate::ntds::DATA) && has(crate::ntds::LINKS) {
         Some(crate::ntds::PARSER_ID)
-    } else if has(crate::update_history::HISTORY) {
+    } else if db
+        .catalog()
+        .table(crate::update_history::HISTORY)
+        .is_some_and(|t| {
+            ["UpdateId", "Date"]
+                .iter()
+                .all(|name| t.columns.iter().any(|c| c.name == *name))
+        })
+    {
         Some(crate::update_history::PARSER_ID)
     } else {
         None

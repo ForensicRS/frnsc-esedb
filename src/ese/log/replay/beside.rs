@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use forensic_rs::err::ForensicResult;
 use forensic_rs::prelude::*;
+use forensic_rs::traits::vfs::VFileType;
 
 use super::history::{Entry, Fate, Followed, Version, read_logs};
 use super::{ChangeKind, Options, ReplayError};
@@ -15,18 +16,62 @@ use crate::ese::log::set::unreadable_logs;
 /// The folder some databases keep their logs in, under their own: Windows Update's does.
 const LOG_FOLDER: &str = "Logs";
 
-/// The folders a database's logs can be in: its own, and [`LOG_FOLDER`] under it when there is
-/// one.
+/// The folders a database's logs can be in: its own, then [`LOG_FOLDER`] under it, whatever its
+/// case. A link is not followed: it can lead out of the evidence.
 fn log_folders(fs: &Arc<dyn FileSystem>, path: &FPath) -> Vec<FPathBuf> {
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
-    let below = dir.join(LOG_FOLDER);
     let mut folders = vec![dir.to_owned()];
-    if fs.metadata(below.as_path()).is_ok_and(|m| m.is_dir()) {
-        folders.push(below);
-    }
+    // A folder that cannot be listed says so where its logs are looked for.
+    let Ok(entries) = fs.read_dir(dir) else {
+        return folders;
+    };
+    let mut below: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type == VFileType::Directory)
+        .filter_map(|e| e.file_name().map(str::to_string))
+        .filter(|n| n.eq_ignore_ascii_case(LOG_FOLDER))
+        .collect();
+    below.sort_unstable();
+    folders.extend(below.iter().map(|name| dir.join(name)));
     folders
+}
+
+/// The set read, and the folders whose set for the same database was not.
+struct Found {
+    set: Option<EseLogSet>,
+    others: Vec<FPathBuf>,
+}
+
+/// How far a set reaches: its last generation, then how many of them it has.
+fn reach(set: &EseLogSet) -> (u32, usize) {
+    let last = set.entries.iter().map(|e| e.header.generation).max();
+    (last.unwrap_or_default(), set.entries.len())
+}
+
+/// The set that reaches furthest; of two as long, the one in [`LOG_FOLDER`], where the engine
+/// that keeps one there writes.
+fn find_set(db: &EseDb, fs: &Arc<dyn FileSystem>, path: &FPath) -> ForensicResult<Found> {
+    let mut chosen: Option<(EseLogSet, FPathBuf)> = None;
+    let mut others = Vec::new();
+    for dir in log_folders(fs, path) {
+        let sets = EseLogSet::discover_in(fs, dir.clone())?;
+        let Some(set) = sets
+            .into_iter()
+            .find(|set| set.log_signature == db.header().log_signature.raw)
+        else {
+            continue;
+        };
+        match &chosen {
+            Some((held, _)) if reach(held) > reach(&set) => others.push(dir),
+            _ => others.extend(chosen.replace((set, dir)).map(|(_, dir)| dir)),
+        }
+    }
+    Ok(Found {
+        set: chosen.map(|(set, _)| set),
+        others,
+    })
 }
 
 /// The log set in the folder of the database at `path`, or in `Logs` under it, whose logs are
@@ -36,16 +81,19 @@ pub fn logs_beside(
     fs: &Arc<dyn FileSystem>,
     path: &FPath,
 ) -> ForensicResult<Option<EseLogSet>> {
-    for dir in log_folders(fs, path) {
-        let sets = EseLogSet::discover_in(fs, dir)?;
-        let own = sets
-            .into_iter()
-            .find(|set| set.log_signature == db.header().log_signature.raw);
-        if own.is_some() {
-            return Ok(own);
-        }
-    }
-    Ok(None)
+    Ok(find_set(db, fs, path)?.set)
+}
+
+/// Whether a file is named as an ESE log: three characters, then nothing, `tmp` or a
+/// generation. `Logs` is a common name for a folder, and other programs' logs are not ours.
+fn named_as_a_log(name: &str) -> bool {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let Some((_, rest)) = stem.split_at_checked(3) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.eq_ignore_ascii_case("tmp")
+        || ((4..=8).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// A database read with its logs, for the parsers: a dirty one for its rows and deletes, a
@@ -61,6 +109,8 @@ pub(crate) struct Logged {
     pub refused: Option<ReplayError>,
     /// Where reading the logs stopped short of their end.
     pub stopped_at: Vec<Lgpos>,
+    /// Folders holding another set for this database, which was not read.
+    pub others: Vec<FPathBuf>,
 }
 
 impl Logged {
@@ -101,6 +151,15 @@ pub(crate) fn problems(
     match logs {
         Ok(Some(logs)) => {
             said.extend(unread(&logs.set.unread));
+            for other in &logs.others {
+                said.push(ForensicError::invalid_format(
+                    artifact,
+                    format!(
+                        "{path}: two log sets match it; the one that reaches further was read, \
+                         and not the one in {other}"
+                    ),
+                ));
+            }
             if let Some(why) = &logs.refused {
                 said.push(ForensicError::invalid_format(
                     artifact,
@@ -121,12 +180,14 @@ pub(crate) fn problems(
             said.extend(rows.unreplayed_logs(artifact, path.as_str()));
             // Only a database that needs its logs is missing anything here.
             if rows.header().requires_log_replay() {
-                for dir in log_folders(fs, path) {
-                    said.extend(
-                        unreadable_logs(fs.as_ref(), dir.as_path())
-                            .ok()
-                            .and_then(|n| unread(&n)),
-                    );
+                for (i, dir) in log_folders(fs, path).into_iter().enumerate() {
+                    let Ok(mut names) = unreadable_logs(fs.as_ref(), dir.as_path()) else {
+                        continue;
+                    };
+                    if i > 0 {
+                        names.retain(|name| named_as_a_log(name));
+                    }
+                    said.extend(unread(&names));
                 }
             }
         }
@@ -222,9 +283,12 @@ pub(crate) fn recover(
         None => file,
     };
     let clean = !file.header().requires_log_replay();
-    let set = match logs_beside(&file, fs, path) {
-        Ok(Some(set)) => set,
-        Ok(None) => return (file, Ok(None)),
+    let (set, others) = match find_set(&file, fs, path) {
+        Ok(Found {
+            set: Some(set),
+            others,
+        }) => (set, others),
+        Ok(_) => return (file, Ok(None)),
         Err(e) => return (file, Err(e)),
     };
     let read = read_logs(&file, &set, options);
@@ -235,6 +299,7 @@ pub(crate) fn recover(
         changed: Vec::new(),
         refused: None,
         stopped_at: read.stopped_at,
+        others,
     };
     match read.replayed {
         // A clean database's rows are the file's, and logs that are not its own say nothing.
@@ -308,5 +373,29 @@ mod tst {
         assert!(found("own", true, true));
         assert!(!found("foreign", true, false));
         assert!(!found("none", false, true));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use std::sync::Arc;
+
+    use forensic_rs::core::fs::StdVirtualFS;
+    use forensic_rs::prelude::*;
+
+    use super::log_folders;
+
+    #[test]
+    fn a_link_named_logs_is_not_followed() {
+        let dir = std::env::temp_dir().join(format!("esedb-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::fs::create_dir_all(dir.join("evidence")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("evidence/Logs")).unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(StdVirtualFS::new());
+        let database = dir.join("evidence/DataStore.edb");
+        let path = FPathBuf::from(database.to_str().unwrap());
+        let folders = log_folders(&fs, path.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(folders.len(), 1, "{folders:?}");
     }
 }

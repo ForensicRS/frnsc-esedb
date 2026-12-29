@@ -65,7 +65,8 @@ The logs' records can be read (`ese::log::stream::RecordStream`) and surveyed ag
 * `update_history.result` is `succeeded` or `failed` for the two `status` values seen; any other is left as `status`.
 * **An install is not told apart from an uninstall.** No column is known to say which; the sample had only installs. `update_history.flags` is given as stored.
 * The history is the computer's record of what its update client did. Updates installed some other way (`wusa`, DISM) may not be in it.
-* Its logs are in the `Logs` folder beside it: collect that too.
+* Its logs are in the `Logs` folder beside it: collect that too. Where the database's own folder also holds a set for it, the one that reaches further is read and an error names the other.
+* Columns with no field of their own are given as `update_history.column.<Name>`.
 * Tried on one Windows 11 machine.
 
 ### Windows Search
