@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Active Directory (`ntds.dit`): the `windows.ntds` parser: users, computers, groups and their
+  members, trusts, group policies, BitLocker recovery entries and deleted objects, with when key
+  attributes last changed. Its output holds secrets: encrypted values as their bytes, recovery
+  passwords as stored.
 - BITS (`qmgr.db`): the `windows.bits` parser, one record per transfer with its job's name,
   owner, state, times, error and notify command, completed and cancelled jobs included (flagged
   rows and the transaction logs). Encrypted custom headers are given as bytes. `ese::coverage`

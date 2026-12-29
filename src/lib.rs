@@ -20,6 +20,7 @@
 
 pub mod bits;
 pub mod ese;
+pub mod ntds;
 pub mod search;
 pub mod srum;
 pub mod ual;
